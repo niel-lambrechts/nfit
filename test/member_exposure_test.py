@@ -606,7 +606,7 @@ class MemberExposureTests(unittest.TestCase):
         self.assertIn('Review before applying: 1 cut on 1 LPAR (vmB)', section)
         actions = re.sub(r'\s+', ' ', log[log.index('Recommended Actions'):])
         self.assertIn('vmB (pool 7): review the cut from 1.00 to 0.90 before applying it', actions)
-        self.assertIn('No additional action identified by the checks run.', actions)
+        self.assertIn('No additional action identified by the pool and VP-count checks.', actions)
 
     @staticmethod
     def latest(r, suffix):

@@ -23,7 +23,7 @@ my $code = '';
 for my $name (qw(_rationale_assemble _plan_lpar_records _plan_lpar_status_text _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines
                  _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _cycle_frame_attention _cycle_attention_lines
                  _rationale_lpar_split _rationale_lpar_context _rationale_lpar_derived _rationale_lpar_layout _rationale_profiles_path _rationale_align_labels
-                 _plan_lpar_summary_blocks _pool_units_text))
+                 _plan_lpar_summary_blocks _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -39,6 +39,7 @@ use List::Util qw(sum sum0 min max uniq);
 use Time::Piece;
 our \$FLOAT_EPSILON = 1e-9;
 our \$MIN_ENT_PER_VP = 0.05;
+our \$RATIONALE_LINE_WIDTH = 118;
 our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P';
 our \$RATIONALE_LPAR_MARK = "\\x01nfit-lpar:";
 our \@LPAR_CONTEXT_LABELS = ($context_labels);
@@ -104,8 +105,8 @@ unlike($seasonal, qr/CPU and Pool Plan/, 'and announces no plan');
                          '# Rationale for VM: two', 'LPAR context (the same for every profile of this LPAR)', 'BODY two G1' ],
               'layout: the other profiles, whole and in the order written, under the same banner and context, in the profiles file');
     like($profiles, qr/# Rationale for VM: two\n# CPU Forecasting Model: X\n/, 'layout: a banner of more than one line is kept whole');
-    like($main, qr/Other profiles: table one\n  In the profiles file without a pair in the saved plan: Peak_P, G1\.\n/, 'layout: a profile the table does not list is named after it');
-    unlike($main, qr/# Rationale for VM: two.*without a pair in the saved plan/s, 'layout: and nothing is added where no table was derived');
+    like(flat($main), qr/Other profiles: table one Reference profiles, not in the CSV or the saved plan \(csv_output = false\): Peak_P, G1; their derivation is in the profiles file\./, 'layout: a profile the table does not list is named after it');
+    unlike($main, qr/# Rationale for VM: two.*Reference profiles, not in the CSV/s, 'layout: and nothing is added where no table was derived');
     # Every body line is in exactly one of the two files.
     foreach my $body ('PEAK one', 'BODY one G1', 'BODY one G3', 'BODY two G3', 'BODY two G1', 'BODY three G1')
     {
@@ -212,14 +213,16 @@ is_deeply([ @{$n}{qw(lpars historic ent_increase ent_reduce ent_none vps_increas
 is($n->{ent_increase} + $n->{ent_reduce} + $n->{ent_none} + $n->{ent_unknown}, $n->{lpars}, 'the entitlement tallies add up to the LPARs');
 is_deeply([ @{$n}{qw(pools pool_holds pool_short pool_unknown pool_candidates)} ], [ 3, 1, 1, 1, 1 ], 'pool counts: user-defined pools only');
 my $summary = flat(UUT::_plan_summary_lines($doc, $footprint, $records));
-like($summary, qr/CPU and Pool Plan =+ Period 2026-09-01 to 2026-09-30; model hybrid-state-decay; 7 LPARs analysed \(1 more no longer on the frame, not counted\)\. Planning cycle C1: provisional until the cycle is finalised \(1 PowerHA standby floor set then\)\./,
-     'summary: period, model, LPARs, cycle state');
-like($summary, qr/Shared-capacity check: SHORTFALL: the guaranteed entitlements exceed the shared capacity of 12 by 0\.50 this cycle\. Scope: the guaranteed entitlements of the LPARs analysed against the shared capacity the frame reports;/,
+like($summary, qr/CPU and Pool Plan =+ Period : 2026-09-01 to 2026-09-30; model hybrid-state-decay Planning cycle : C1: provisional until the cycle is finalised \(1 PowerHA standby floor set then\) LPARs : 7 analysed; 1 no longer on the frame \(not counted\)/,
+     'summary: period, model, cycle state and LPARs, each under its label');
+like($summary, qr/Shared capacity : SHORTFALL: the guaranteed entitlements exceed the shared capacity of 12 by 0\.50 this cycle Scope of that check : the guaranteed entitlements of the LPARs analysed against the shared capacity the frame reports;/,
      'summary: the shared-capacity check, with its scope');
 unlike($summary, qr/can be configured/, 'the plan never says it can be configured');
-like($summary, qr/entitlement raised on 1, reduced on 3, unchanged on 3; VPs added on 1, removed on 1, unchanged on 5\. Held 1; for review 1; with evidence not assessed 2\./, 'summary: the counts of the records');
-like($summary, qr/User-defined pools: 3; maximum holds on 1, short on 1, maximum not known on 1; reduction candidates for review 1\./, 'summary: the pools');
-like($summary, qr/installed 14\.00, this cycle 12\.50, full recommendation 10\.70\./, 'summary: the entitlement of the LPARs analysed');
+like($summary, qr/Entitlement change : raised 1; reduced 3; unchanged 3 \(LPARs, this cycle against installed\) VP change : added 1; removed 1; unchanged 5 For attention : held 1; for review 1; not assessed 2; not applicable 0 /,
+     'summary: the counts of the records, each beside its name');
+like($summary, qr/User-defined pools : 3; maximum holds 1; short 1; maximum not known 1; reduction candidates for review 1 /, 'summary: the pools');
+like($summary, qr/Entitlement : installed 14\.00; this cycle 12\.50; full recommendation 10\.70 \(processing units\)/, 'summary: the entitlement of the LPARs analysed');
+is(scalar(grep { /^  \S.{0,18} : / } UUT::_plan_summary_lines($doc, $footprint, $records)), 11, 'summary: eleven labelled lines, their colons in one column');
 my @summary_lines = UUT::_plan_summary_lines($doc, $footprint, $records);
 is(scalar(grep { $_ eq '' } @summary_lines[1 .. $#summary_lines - 1]), 0, 'the summary is one block without an empty line');
 is($summary_lines[-1], '', 'and ends with one');
@@ -277,6 +280,56 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     is($blocks->{down}{profiles}, undef, 'an LPAR with one profile has no table');
 }
 
+# --- B9c: the frame's action, what does not apply, and long values ----------------------------
+{
+    # A shortfall of the frame is the first of the recommended actions; where there is none, nothing is placed.
+    my @frame = UUT::_plan_frame_action_lines($footprint);
+    like(flat(@frame), qr/^ ?Frame: SHORTFALL: the guaranteed entitlements exceed the shared capacity of 12 by 0\.50 this cycle\. Resolve before applying the plan: more shared capacity, or fewer or smaller guarantees\. No figure has been reduced to fit \(Default Pool and Frame Check\)\.$/,
+         'frame action: the shortfall, what to do, and that no figure was reduced');
+    is_deeply([ UUT::_plan_frame_action_lines({ %$footprint, uncommitted => { CurrentCycle => 1, Full => 2 } }) ], [], 'frame action: none where the entitlements are within the capacity');
+    is_deeply([ UUT::_plan_frame_action_lines({ assessment => 'not assessed: x' }) ], [], 'frame action: none where the capacity is not assessed');
+    my $rule = '=' x 70;
+    my $actions = "\n$rule\nRecommended Actions (planning profile of each LPAR)\n$rule\n  1. Pool 1: trial.\n  No additional action identified by the pool and VP-count checks.\n";
+    my $placed = UUT::_plan_place_frame_action($actions, \@frame);
+    like($placed, qr/\n$rule\n  Frame: SHORTFALL.*\n(?:    .*\n)+  1\. Pool 1: trial\.\n/, 'frame action: placed first, under the banner');
+    is(UUT::_plan_place_frame_action($placed, \@frame), $placed, 'frame action: placing it again changes nothing');
+    is(UUT::_plan_place_frame_action($placed, []), $actions, 'frame action: taken out again where the final plan has no shortfall');
+    my ($file) = UUT::_rationale_assemble("HEAD\n${M}actions$actions${M}plan-summary\nSUMMARY\n${M}plan-frame-action\n" . join("\n", @frame) . "\n${M}tail\nTAIL\n");
+    like($file, qr/SUMMARY\n$rule\nRecommended Actions[^\n]*\n$rule\n  Frame: SHORTFALL/, 'frame action: in the file, at the head of the actions');
+    is(scalar(() = $file =~ /Frame: SHORTFALL/g), 1, 'and stated there once');
+
+    # A capped LPAR: cut protection does not apply to it. Not a gap in the evidence, and counted apart.
+    my $capped_doc = { %$doc, members => { %{ $doc->{members} }, capd => { %{ $member->(ent => 1.00, vp => 2, cycle => 0.60, full => 0.60) }, capped => 1 } } };
+    my %c = map { ($_->{lpar} => $_) } @{ UUT::_plan_lpar_records($capped_doc) };
+    is_deeply([ $c{capd}{na}, $c{capd}{evidence} ], [ [ 'cut protection (capped LPAR: it cannot borrow from the pool)' ], [] ], 'capped: not applicable, with its cause; nothing "not assessed"');
+    is(UUT::_plan_lpar_status_text($c{capd}), 'reduce entitlement; not applicable: cut protection (capped LPAR: it cannot borrow from the pool)', 'capped: the status says so');
+    is_deeply($c{blind}{evidence}, ['cut protection not evaluated for its own target'], 'an uncapped LPAR without a record is still not assessed');
+    my $cn = UUT::_plan_counts(UUT::_plan_lpar_records($capped_doc), $footprint);
+    is_deeply([ @{$cn}{qw(evidence na)} ], [ 2, 1 ], 'capped: counted as not applicable, apart from what was not assessed');
+    like(flat(UUT::_plan_summary_lines($capped_doc, $footprint, UUT::_plan_lpar_records($capped_doc))), qr/For attention : held 1; for review 1; not assessed 2; not applicable 1 /, 'and the summary states both counts');
+
+    # The LPAR summary: the role once; what the VP count did, in the right direction.
+    my $blocks = UUT::_plan_lpar_summary_blocks($doc, $footprint);
+    my $vios = join("\n", @{ $blocks->{vios}{summary} });
+    is(scalar(() = $vios =~ /match_larger with viosA/g), 1, 'LPAR summary: the role of a VIOS is stated once, on its own line');
+    like($vios, qr/^  Status       : raise entitlement$/m, 'and its status is the change alone');
+    $doc->{members}{mixed}{profiles}{G3}{currentCycle}{binding} = ['VP_WIDTH'];
+    like(join("\n", @{ UUT::_plan_lpar_summary_blocks($doc, $footprint)->{mixed}{summary} }), qr/^  This cycle   : VPs raised to carry the entitlement$/m, 'VPs raised from 2 to 4: said as a raise, not as a limit');
+    $doc->{members}{down}{profiles}{G3}{currentCycle}{binding} = [ 'VP_WIDTH', 'POOL_SIZE' ];
+    like(join("\n", @{ UUT::_plan_lpar_summary_blocks($doc, $footprint)->{down}{summary} }), qr/^  This cycle   : limited by what its VPs can carry; the pool maximum$/m, 'VPs not raised: the entitlement is limited by what they carry');
+
+    # A long value is continued under its own column; one that is already continued keeps its lines.
+    my $long = "  Label one : " . join(' ', ('word') x 40) . "\n  Second    : short\n";
+    my $wrapped = UUT::_rationale_align_labels($long);
+    my @w = split /\n/, $wrapped;
+    ok(@w == 3 && !grep { length($_) > 118 } @w, 'a long value is wrapped within the line width') or diag($wrapped);
+    like($w[1], qr/^ {14}word/, 'and continued under the column its value began in');
+    (my $one = $wrapped) =~ s/\s+/ /g;
+    (my $two = $long) =~ s/\s+/ /g;
+    is($one, $two, 'no word is added, dropped or moved by the wrapping');
+    is(UUT::_rationale_align_labels($wrapped), $wrapped, 'and a second pass changes nothing');
+}
+
 # --- The table ----------------------------------------------------------------------------
 my @table = UUT::_plan_lpar_table_lines($records);
 my @rows = grep { /^  (?:mixed|down|blind|same|held|vios|stby)\s/ } @table;
@@ -291,6 +344,7 @@ is_deeply([ UUT::_cycle_frame_attention($footprint, 'final') ], [ 'frame shortfa
 is_deeply([ UUT::_cycle_frame_attention({ %$footprint, uncommitted => { CurrentCycle => 2, Full => 2 }, pools => [] }, 'final') ], ['none'], 'attention: none');
 is_deeply([ UUT::_cycle_frame_attention({ pools => [] }, 'standbys unresolved') ], [ 'shared capacity not assessed', 'standbys unresolved' ], 'attention: what is incomplete');
 is_deeply([ UUT::_cycle_frame_attention(undef, 'not analysed') ], ['not analysed'], 'attention: a frame that was not analysed');
+is_deeply([ UUT::_cycle_frame_attention({ %$footprint, uncommitted => { CurrentCycle => 2, Full => 2 }, pools => [], trials => 2 }, 'final') ], ['2 pool trial increases'], 'attention: a trial increase of a pool is named (v10 B9c)');
 my @attention = UUT::_cycle_attention_lines([ { frame => 'F1', state => 'final', footprint => $footprint }, { frame => 'F2', state => 'not analysed' } ]);
 like($attention[2], qr/^  F1\s+12\s+14\.00\s+12\.50\s+10\.70\s+-0\.50  frame shortfall; 1 pool maximum to raise$/, 'the attention table: a frame, its figures and its balance this cycle');
 like($attention[3], qr/^  F2\s+-\s+-\s+-\s+-\s+-  not analysed$/, 'and a frame without a footprint');

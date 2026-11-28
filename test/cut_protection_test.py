@@ -155,7 +155,7 @@ class CutProtectionTest(unittest.TestCase):
         gates, rows, log = self.gates()
         self.assertEqual(gates['vmA'], {'applied (contested)'})
         self.assertEqual(gates['vmS'], {'withheld (no contested minute)'})
-        self.assertIn('not applied: no pool competition observed (100.0% of the profile hours classified); the profile figure stands', log)
+        self.assertIn('not applied: no pool competition observed (100.0% of the profile hours classified); the profile figure stands', ' '.join(log.split()))
         self.assertIn('applies: the pool was contested in', log)
         # Switched off, or without pool evidence, the rule applies everywhere as before.
         off_gates, off_rows, _ = self.gates('--no-uplift-exemption')
@@ -214,7 +214,7 @@ class CutProtectionTest(unittest.TestCase):
             self.assertEqual(row[name], held[name], name)
         # That switch is not the supported exemption: its N/A still holds the VPs.
         self.assertEqual((held['G3-95W15_rVCPU_Tactical'], held['NFIT - VCPU']), ('6', '6'))
-        self.assertIn('strategic guarantee invariant not positively proven (N/A)', held_log)
+        self.assertIn('strategic guarantee invariant not positively proven (N/A)', ' '.join(held_log.split()))
         self.assertNotIn('guarantee check of the strategic pair exempt', held_log)
         self.assertNotIn('Strategic capacity check : Exempt', ' '.join(held_log.split()))
         self.assertIn('Strategic capacity check : N/A', ' '.join(held_log.split()))

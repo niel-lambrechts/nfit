@@ -157,7 +157,7 @@ class CycleFinaliseTests(unittest.TestCase):
         # The plan itself is made again from the final plan: it states the cycle as final and carries the final pair.
         import rationale_parts
         summary_block = rationale_parts.section(rationale, 'CPU and Pool Plan')
-        self.assertIn('Planning cycle %s: final.' % done['cycle'], ' '.join(summary_block.split()))
+        self.assertIn('Planning cycle : %s: final ' % done['cycle'], ' '.join(summary_block.split()) + ' ')
         self.assertNotIn('provisional until the cycle is finalised', rationale_parts.plan(rationale).split('Cycle Finalisation')[0])
         self.assertRegex(rationale_parts.section(rationale, 'LPARs of the Plan'),
                          r'\n  hanodeA\s+\S+\s+\S+ / \d+\s+%s / %s\s' % (row['NFIT - ENT'], row['NFIT - VCPU']))
@@ -231,7 +231,7 @@ class CycleFinaliseTests(unittest.TestCase):
         for serial in ('SYSHA1', 'SYSHA2'):
             rationale = P.text(outputs(root, serial)['rationale'])
             summary_block = ' '.join(rationale_parts.section(rationale, 'CPU and Pool Plan').split())
-            self.assertIn('Planning cycle %s: final.' % cycle_id, summary_block, serial)
+            self.assertRegex(summary_block, r'Planning cycle +: %s: final\b' % re.escape(cycle_id), serial)
             self.assertNotIn('provisional until the cycle is finalised', summary_block, serial)
             frame = ' '.join(rationale_parts.section(rationale, 'Default Pool and Frame Check').split())
             self.assertIn('Made on the finalised plan of the planning cycle.', frame, serial)

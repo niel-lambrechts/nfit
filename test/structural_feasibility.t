@@ -393,7 +393,7 @@ like(flat($buffer), qr/Pool 44: review these entitlement cuts together before ap
     'cuts in one pool are reviewed together');
 like(flat($buffer), qr/x3 \(pool 46\): review the cut from 1\.00 to 0\.42 before applying it - it removes the guarantee in 163 of the 390 minutes/,
     'a single cut is reviewed with its count and denominator');
-like(flat($buffer), qr/No additional action identified by the checks run\./, 'the list is closed');
+like(flat($buffer), qr/No additional action identified by the pool and VP-count checks\./, 'the list is closed, and names the checks it holds');
 like(flat($buffer), qr/Observed \(no action\): - Pool 24 was at its maximum in 312 minutes of the period; no entitlement cut in it needs review\./,
     'a pool at its maximum without a cut is an observation, not an action');
 unlike($buffer, qr/Pool 0 was at its maximum/, 'the default pool is not reported as a pool at its maximum');
@@ -401,7 +401,7 @@ $buffer = '';
 open $log, '>', \$buffer or die;
 is(UUT::_log_recommended_actions($log, { Findings => { Valid => 1, Pools => [], VmFindings => [] } }, undef), 0, 'nothing to do: no actions');
 close $log;
-like(flat($buffer), qr/No action identified by the checks run\. Pool competition for entitlement cuts was not checked \(add --pool-exposure\)\./,
+like(flat($buffer), qr/No action identified by the pool and VP-count checks\. Pool competition for entitlement cuts was not checked \(add --pool-exposure\)\./,
     'without --pool-exposure the skipped check is named');
 
 # v10 stage 3.1: with the current-cycle pair resolved, the check reads that

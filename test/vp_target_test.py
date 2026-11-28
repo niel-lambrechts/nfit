@@ -69,7 +69,7 @@ class VpTargetTest(unittest.TestCase):
             cls.rows = {r['VM']: r for r in csv.DictReader(fh)}
         log, = [f for f in glob.glob(os.path.join(cls.root, 'output', '*.log')) if 'state-based' in f]
         import rationale_parts
-        cls.log = re.sub(r'[ \t]+', ' ', rationale_parts.whole(log))        # every profile: with the profiles file (v10 B9b)
+        cls.log = ' '.join(rationale_parts.whole(log).split())   # a long value is continued (v10 B9c); every profile: with the profiles file (v10 B9b)
 
     @classmethod
     def tearDownClass(cls):

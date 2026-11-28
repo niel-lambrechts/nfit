@@ -101,7 +101,7 @@ class RatioPolicyTests(unittest.TestCase):
         # The guarantee the tier's pool-borrowing rule asks for at 5 VPs: the published entitlement is that figure, rounded up.
         self.assertGreater(floor['floor'], floor['own'])
         self.assertTrue(floor['floor'] <= sized['entitlement'] < floor['floor'] + 0.051)
-        self.assertRegex(self.rationale, r"tier 'G3' budget 60%: applicable demand 4\.\d\d cores, reachable 5\.00\. Guarantee must be >= 3\.\d\d")
+        self.assertRegex(' '.join(self.rationale.split()), r"tier 'G3' budget 60%: applicable demand 4\.\d\d cores, reachable 5\.00\. Guarantee must be >= 3\.\d\d")
         self.assertIn('guarantee raised the planning entitlement', self.rationale)
         # 0.05 a VP is met with room: the raise is not the PowerVM minimum, and no ratio is named as its cause.
         self.assertGreaterEqual(floor['own'], 0.05 * 5)

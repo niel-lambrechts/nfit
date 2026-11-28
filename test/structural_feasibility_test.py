@@ -262,7 +262,7 @@ class StructuralFeasibilityTests(unittest.TestCase):
             found = False
             for b in blocks:
                 block = text[b:text.index('\n\n', b)]
-                block = re.sub(r' +: ', ' : ', block)                         # one label width a block (v10 B9b)
+                block = ' '.join(block.split())                               # one label width a block (v10 B9b); a long value is continued (B9c)
                 if f"Current-cycle action : {own}" in block:
                     vps = int(row['NFIT - VCPU'])
                     self.assertIn(f"Current cycle : {float(row['NFIT - ENT']):.2f} entitlement on "

@@ -164,7 +164,7 @@ class CappedXrqTests(unittest.TestCase):
         self.assertEqual(self.proc.returncode, 0, self.proc.stderr[-1500:])
 
     def test_the_limit_of_a_capped_lpar_is_its_entitlement(self):
-        self.assertIn("above today's physical CPU limit 0.40 (capped: the entitlement): raising the entitlement to", self.log)
+        self.assertIn("above today's physical CPU limit 0.40 (capped: the entitlement): raising the entitlement to", ' '.join(self.log.split()))
         self.assertNotIn('Dispatch width reference', self.log)       # width gives a capped LPAR no reach
         self.assertNotIn('not applied: no pool competition observed', self.log)   # a capped LPAR keeps the rule
 

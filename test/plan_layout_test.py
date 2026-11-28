@@ -99,9 +99,9 @@ class PlanLayoutTest(unittest.TestCase):
         table = rp.section(self.log, 'LPARs of the Plan')
         rows = {m.group(1): m for m in re.finditer(r'^  (\S+)\s+(\S+)\s+(\S+) / (\d+)\s+(\S+) / (\d+)\s+(\S+) / (\d+)\s+(.*)$', table, re.M) if m.group(1) in self.rows}
         self.assertEqual(sorted(rows), ['app', 'viosA', 'viosB'])
-        self.assertIn('model state-based; 3 LPARs analysed. Not part of a planning cycle.', summary)
-        counted = re.search(r'entitlement raised on (\d+), reduced on (\d+), unchanged on (\d+); VPs added on (\d+), removed on (\d+), unchanged on (\d+)\. '
-                            r'Held (\d+); for review (\d+); with evidence not assessed (\d+)\.', summary)
+        self.assertIn('model state-based Planning cycle : not part of a planning cycle LPARs : 3 analysed', summary)
+        counted = re.search(r'Entitlement change : raised (\d+); reduced (\d+); unchanged (\d+) .*?VP change : added (\d+); removed (\d+); unchanged (\d+) '
+                            r'For attention : held (\d+); for review (\d+); not assessed (\d+); not applicable (\d+) ', summary)
         self.assertIsNotNone(counted, summary)
         status = {vm: m.group(9) for vm, m in rows.items()}
         up = sum(1 for m in rows.values() if float(m.group(5)) > float(m.group(3)) + 0.005)
@@ -110,10 +110,11 @@ class PlanLayoutTest(unittest.TestCase):
         fewer = sum(1 for m in rows.values() if int(m.group(6)) < int(m.group(4)))
         self.assertEqual([int(v) for v in counted.groups()],
                          [up, down, 3 - up - down, more, fewer, 3 - more - fewer, sum('held' in s for s in status.values()),
-                          sum('review:' in s for s in status.values()), sum('not assessed:' in s for s in status.values())])
+                          sum('review:' in s for s in status.values()), sum('not assessed:' in s for s in status.values()),
+                          sum('not applicable:' in s for s in status.values())])
         self.assertEqual((up, down), (1, 2))                                           # the VIOS raised to its partner is an increase, not a cut
-        self.assertIn('User-defined pools: 1; maximum holds on 1, short on 0; reduction candidates for review 1.', summary)
-        self.assertRegex(summary, r'Shared-capacity check: not assessed \(no LPAR of the default pool reports the shared capacity of the frame\)\. Scope: ')
+        self.assertIn('User-defined pools : 1; maximum holds 1; short 0; reduction candidates for review 1 ', summary)
+        self.assertRegex(summary, r'Shared capacity : not assessed \(no LPAR of the default pool reports the shared capacity of the frame\) Scope of that check : ')
         self.assertNotIn('can be configured', summary)                                # a check with a scope, never that verdict
         # Each row is the CSV row.
         for vm, m in rows.items():
@@ -122,7 +123,7 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertRegex(status['viosB'], r'^raise entitlement; VIOS, match_larger with viosA$')
         self.assertRegex(status['viosA'], r'^reduce entitlement and VPs; more in later cycles; VIOS, match_larger with viosB$')
         total = sum(float(r['NFIT - ENT']) for r in self.rows.values())
-        self.assertIn('installed 4.50, this cycle %.2f, full recommendation' % total, summary)
+        self.assertIn('Entitlement : installed 4.50; this cycle %.2f; full recommendation' % total, summary)
 
     def test_each_lpar_opens_with_its_summary_and_its_planning_profile(self):
         # v10 B9b: under each banner the resolved recommendation, as the LPAR table and the CSV state it; then the planning profile in full.
@@ -138,7 +139,8 @@ class PlanLayoutTest(unittest.TestCase):
             self.assertEqual((m.group(2), m.group(5), m.group(3), m.group(6), m.group(4), m.group(7)), row.group(3, 4, 5, 6, 7, 8), vm)     # the LPAR table
             self.assertEqual((m.group(3), m.group(6)), (self.rows[vm]['NFIT - ENT'], self.rows[vm]['NFIT - VCPU']), vm)                  # the CSV
             summary = ' '.join(detail[:detail.index('\n\n', 1)].split())
-            self.assertIn('Status : ' + ' '.join(row.group(9).split()), summary)                                                        # the status of the table
+            # The status of the table; a role is stated once, on its own line of the summary (v10 B9c).
+            self.assertIn('Status : ' + re.sub(r'; VIOS, .*$', '', ' '.join(row.group(9).split())), summary)
             self.assertIn('Action : ' + ' '.join(self.rows[vm]['NFIT - Action'].split()), summary)
             self.assertRegex(summary, r'VP target : \d+ VPs?( for its own workload, before the role)?; governed by \S')                     # recorded, never invented
             # The order: summary, context, the planning profile in full, the sizing hint, the other profiles.
@@ -174,7 +176,7 @@ class PlanLayoutTest(unittest.TestCase):
             table = main[vm][main[vm].index('Other profiles:'):]
             self.assertRegex(table, r'\n  Profile +Full target +This cycle *\n')
             listed = re.findall(r'^  ([A-Z]\S+) +\d+\.\d\d / \d+ +\S+ / \S+$', table, re.M)
-            unlisted = re.search(r'In the profiles file without a pair in the saved plan: ([^.]*)\.', ' '.join(table.split()))
+            unlisted = re.search(r'Reference profiles, not in the CSV or the saved plan \(csv_output = false\): ([^;]*); their derivation is in the profiles file\.', ' '.join(table.split()))
             named = listed + (unlisted.group(1).split(', ') if unlisted else []) + ['Peak_P-99W1']
             self.assertEqual(sorted(named), sorted(there), vm)                       # every profile of the profiles file is accounted for in the rationale
             self.assertRegex(table, r'\n  Peak_P-99W1 +measurement only: the peak the sizing refers to, not a recommendation')
@@ -188,7 +190,7 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertNotIn('\x01', self.profiles)
 
     def test_the_detail_refers_to_the_plan_and_nothing_contradicts_it(self):
-        self.assertRegex(self.log, r'Frame, pool and role checks +: see CPU and Pool Plan \(LPARs of the Plan\) for the resolved recommendation of the planning profile')
+        self.assertRegex(' '.join(self.log.split()), r'Frame, pool and role checks : see CPU and Pool Plan \(LPARs of the Plan\) for the resolved recommendation of the planning profile')
         checks = ' '.join(rp.section(self.log, 'Entitlement and VP Count').split())
         self.assertNotIn('the default pool (0) is not assessed', self.log)
         self.assertIn('is tagged in the CSV (VM_Comments) as [VP_MISMATCH]. A pool short at its maximum is in Pools of the Plan, tagged [POOL_SHORTFALL].', checks)   # a standard run writes the tags

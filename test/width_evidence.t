@@ -123,7 +123,7 @@ ok(!grep({ exists $_->{comparison} } @{ $short->{widths} }), 'no comparison verd
 is($short->{widths}[0]{support}, 'sufficient', 'the support is recorded as counted');
 is(UUT::_width_review_verdict({ %$t, to => 20 * 86400 }), 'insufficient', 'and the review of a VP increase is not corroborated from it');
 my $short_text = join(' ', map { s/^\s+//r } UUT::_width_lines('s', $short, ''));
-like($short_text, qr/^s \(4 VPs, all hours\)\. Limited history: 20 days in the current configuration, 28 needed for a comparison; PhysC and PhysB both present in \d+% of the profile minutes\. The minutes observed are shown; no verdict is drawn from them\. At the installed 4 VPs: \d+ minutes on \d+ days at 90% of it or more/,
+like($short_text, qr/^s \(4 VPs, all hours\)\. Limited history: 20 days in the current configuration, 28 needed for a comparison; PhysC and PhysB both present in \d+% of the profile minutes\. The minutes observed are shown; no verdict is drawn from them\. At the installed 4 VPs: near width \(90% of it or more\): [\d,]+ min on \d+ days, [\d,]+ at or above it; busy share/,
      'the lines: limited history, then what was observed');
 unlike($short_text, qr/rose|did not rise|disagree|sufficient minutes|reference minute/, 'with no wording of a verdict or a comparison');
 # No minute with both PhysC and PhysB: still not assessed, whatever the length.
@@ -154,7 +154,7 @@ is_deeply([ $low->{cap}{relation}, $low->{cap}{support}, $low->{cap}{near}{minut
           [ 'belowWidth', 'sufficient', 120, 3, 'none' ], 'cap 2.00 on 4 VPs: near the cap, never near the VP count');
 ok(!exists $low->{widths}[0]{comparison}, 'no comparison is drawn for a capped LPAR');
 like(join(' ', map { s/^\s+//r } UUT::_width_lines('c', $low, '')),
-     qr/At the entitlement cap of 2\.00: sufficient minutes near the cap\. 120 minutes on 3 days at 90% of the cap or more: busy share 87%.* The cap lies below the VP count \(2\.00 on 4 VPs\): consumption cannot approach the VP count, so unused width is not evidence that the workload is unconstrained\. The findings for uncapped LPARs are not applied to a capped one; its figures are unchanged\.$/,
+     qr/At the entitlement cap of 2\.00: sufficient minutes near the cap\. Near the cap \(90% of it or more\): 120 min on 3 days; busy share 87%.* The cap lies below the VP count \(2\.00 on 4 VPs\): consumption cannot approach the VP count, so unused width is not evidence that the workload is unconstrained\. The findings for uncapped LPARs are not applied to a capped one; its figures are unchanged\.$/,
      'cap below the width: unused width is not evidence of an unconstrained workload');
 my $cap_same = $tracker->(capped => 1, entitlement => 2.0, vp => 2);
 $fill->($cap_same, 600, [ 1 .. 30 ], 0.80, 0.30, 0.5);

@@ -192,7 +192,7 @@ class WidthEvidenceTest(unittest.TestCase):
         self.assertEqual((ev['capped'], ev['cap']['relation'], ev['cap']['support'], ev['cap']['near']['minutes'], ev['cap']['near']['days']),
                          (True, 'belowWidth', 'sufficient', 120, 3))
         self.assertEqual(self.installed('capLow')['support'], 'none')                                # 1.96 cores never nears 4 VPs
-        self.assertIn('At the entitlement cap of 2.00: sufficient minutes near the cap. 120 minutes on 3 days at 90% of the cap or more: busy share 87%', self.section)
+        self.assertIn('At the entitlement cap of 2.00: sufficient minutes near the cap. Near the cap (90% of it or more): 120 min on 3 days; busy share 87%', self.section)
         self.assertIn('The cap lies below the VP count (2.00 on 4 VPs): consumption cannot approach the VP count, so unused width is not evidence that '
                       'the workload is unconstrained. The findings for uncapped LPARs are not applied to a capped one; its figures are unchanged.', self.section)
 
