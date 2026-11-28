@@ -20,6 +20,7 @@ import subprocess
 import shutil
 import unittest
 from one_entry_point_test import mx, run
+import rationale_parts
 
 
 @unittest.skipUnless(mx.perl_ready(), 'Perl modules required')
@@ -53,7 +54,8 @@ class CutProtectionTest(unittest.TestCase):
         run(str(self.root), str(self.cache), '--config', str(self.cfg), '--enddate', '2026-09-01', *flags)
         log, = self.outputs('.log')
         csvs = [p for p in self.outputs('.csv') if '.decisions.' not in p.name]
-        return log.read_text(encoding='utf-8'), csvs[0].read_text(encoding='utf-8')
+        # Every profile of every LPAR: the rationale with its profiles file (v10 B9b).
+        return rationale_parts.whole(log), csvs[0].read_text(encoding='utf-8')
 
     def snapshot(self):
         snaps = glob.glob(str(self.cache / '.nfit.store' / 'proposals' / 'v1' / '*' / '*.json'))
@@ -93,7 +95,7 @@ class CutProtectionTest(unittest.TestCase):
         log, csv_on = self.standard()
         self.assertIn('\nCut Protection\n', log)
         self.assertIn('The CSV carries the protected figures.', log)
-        self.assertIn('Cut protection                 : profile ', log)
+        self.assertRegex(log, r'Cut protection +: profile ')                 # one label width a block (v10 B9b)
         snap = self.snapshot()
         data = json.loads(snap.read_text())
         records = {p: v['cutProtection'] for p, v in data['members']['vmA']['profiles'].items() if 'cutProtection' in v}
@@ -192,8 +194,10 @@ class CutProtectionTest(unittest.TestCase):
         self.assertEqual((row['Current - ENT'], row['Current - VCPU']), ('1.50', '6'))
         # The false block is gone: the planning profile's VPs take a step, and the reason for the exemption is stated.
         self.assertEqual((row['G3-95W15_rVCPU_Tactical'], row['NFIT - VCPU']), ('5', '5'))
-        self.assertIn('guarantee check of the strategic pair exempt: the pool-borrowing budget is the only condition not met, and it is not '
+        # Stated once, under its own label (v10 B9b): the note of the step no longer repeats it.
+        self.assertIn('Strategic capacity check : Exempt - the pool-borrowing budget is the only condition not met, and it is not '
                       'applied because no competition for the pool was observed', ' '.join(log.split()))
+        self.assertNotIn('guarantee check of the strategic pair exempt', log)
         self.assertNotIn('not positively proven (N/A)', log)
         # In the rationale the check reads as exempt with its reason, not as the N/A of a check that could not be evaluated.
         self.assertRegex(' '.join(log.split()), r'Strategic capacity check : Exempt - the pool-borrowing budget is the only condition not met')

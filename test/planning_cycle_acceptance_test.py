@@ -93,7 +93,18 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
         self.assertRegex(report, r'\[ok\] standbys whose primary is on the other frame: 1')
         self.assertRegex(report, r'\[ok\] vm_[0-9a-f]{6} on %s, primary vm_[0-9a-f]{6}: \S+ / \d+ provisional, now \S+ / \d+; set from the primary\'s analysis'
                          % self.standby)
-        self.assertIn('[ok] second finalisation: no output changed (6 files compared)', report)
+        self.assertIn('[ok] second finalisation: no output changed (8 files compared)', report)
+        # The detail of each LPAR and the profiles file (v10 B9b), checked on every frame of both cycles.
+        for wording in (r'the summary of each LPAR states the entitlement and VPs of its table row and its CSV row \(\d+ of \d+\)',
+                        r'each summary is followed by the planning profile in full',
+                        r'every other profile is whole in the profiles file, and no profile is written twice',
+                        r"every profile of the profiles file is named in its LPAR's detail \(\d+\)",
+                        r'the two files carry the same report identity and name each other',
+                        r'the profiles file repeats no resolved recommendation and holds no marker',
+                        r'one VP is written "1 VP"'):
+            self.assertEqual(len(re.findall(r'\[ok\] frame sys_[0-9a-f]{6}: ' + wording, report)), 4, wording)
+        self.assertRegex(report, r'Files: rationale \d+\.\d\d MB, \d+ lines; profiles file \d+\.\d\d MB, \d+ lines, \d+ profile blocks of \d+ LPARs\.')
+        self.assertRegex(report, r'Detail of the LPARs: \d+ LPARs, \d+ open with a summary; VP target governor stated for \d+, not recorded for 0\.')
         self.assertIn('[ok] both orders give the same final entitlement, VPs and action for 1 standby', report)
         self.assertRegex(report, r'Planning cycle \S+: finalised')
         self.assertRegex(report, r'Cycle on disk: \d+ KB in \d+ files')

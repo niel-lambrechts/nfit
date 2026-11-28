@@ -132,7 +132,12 @@ class WidthEvidenceTest(unittest.TestCase):
         with open(plan) as fh:
             cls.bare = json.load(fh)['members']['rose']
         import rationale_parts
-        cls.section = re.sub(r'\s+', ' ', rationale_parts.section(cls.log, 'VP Width Evidence (planning profile of each LPAR)'))
+        # The section of the plan (reviews of an increase, what was not assessed, the counts) and, after it, the evidence
+        # that stands with each LPAR's planning profile, in its detail (v10 B9b).
+        cls.plan_section = re.sub(r'\s+', ' ', rationale_parts.section(cls.log, 'VP Width Evidence (planning profile of each LPAR)'))
+        with_lpar = re.findall(r'^VP width evidence \(planning profile; diagnostic, changes no figure; Key Terminology, Width evidence\)\n((?:.+\n)+)', cls.log, re.M)
+        cls.with_lpar = len(with_lpar)
+        cls.section = cls.plan_section + ' ' + re.sub(r'\s+', ' ', ' '.join(with_lpar))
 
     @classmethod
     def tearDownClass(cls):
@@ -151,9 +156,9 @@ class WidthEvidenceTest(unittest.TestCase):
         self.assertEqual((row['support'], row['comparison'], row['near']['minutes'], row['near']['days']), ('sufficient', 'rose', 120, 3))
         self.assertEqual((row['near']['busyShare'], row['reference']['busyShare'], row['near']['runQueuePerVP'], row['reference']['runQueuePerVP']),
                          (0.9, 0.35, 3.5, 0.5))
-        self.assertIn('At the installed 4 VPs: busy share and queue rose near width. 120 minutes on 3 days at 90% of it or more (0 at or above it): '
-                      'busy share 90%, idle within consumed 0.38 cores a minute, run queue per installed VP 3.50, highest busy reading 3.42', self.section)
-        self.assertIn('in the 43080 reference minutes: busy share 35%, run queue per installed VP 0.50. Pool in those minutes: room 120.', self.section)
+        self.assertIn('At the installed 4 VPs: busy share and queue rose near width. Near width (90% of it or more): 120 min on 3 days, 0 at or above it; '
+                      'busy share 90% (reference 35%); run queue per installed VP 3.50 (reference 0.50); idle within consumed 0.38 cores a minute; '
+                      'highest busy reading 3.42; reference: 43,080 min. Pool spare capacity: 120/120 min.', self.section)
         self.assertNotRegex(self.section, r'(?i)busy throughout|spare usable|unnecessary')            # a rise is reported as a rise, nothing more
 
     def test_no_rise_is_reported_as_no_rise(self):
@@ -165,7 +170,7 @@ class WidthEvidenceTest(unittest.TestCase):
         row = self.installed('brief')
         self.assertEqual((row['support'], row['near']['minutes'], row['near']['days']), ('limited', 10, 1))
         self.assertNotIn('comparison', row)
-        self.assertIn('At the installed 4 VPs: limited evidence near width. 10 minutes on 1 day', self.section)
+        self.assertIn('At the installed 4 VPs: limited evidence near width. Near width (90% of it or more): 10 min on 1 day', self.section)
         self.assertNotIn('not approached', self.section)
 
     def test_no_minutes_near_width_and_the_proposed_widths_as_observed(self):
@@ -176,7 +181,7 @@ class WidthEvidenceTest(unittest.TestCase):
         for row in proposed:
             self.assertLess(row['width'], 8)
             if row['support'] != 'none':
-                self.assertIn(f"Observed on 8 VPs: this says which minutes of the period lay near {row['width']}, not how the LPAR would run on {row['width']}.",
+                self.assertIn(f"Historical consumption near {row['width']} VP{'' if row['width'] == 1 else 's'}, observed on 8 VPs: not a measurement after resizing.",
                               self.section)
         self.assertIn('At the installed 8 VPs: no observed minutes near width.', self.section)
         self.assertRegex(self.section, r'wide \(8 VPs, online hours \(08:00-17:00 UTC\), weekdays only, 30 days\): fewer VPs proposed \(\d+ this cycle, \d+ the full target\)')
@@ -196,7 +201,7 @@ class WidthEvidenceTest(unittest.TestCase):
         self.assertEqual((ev['cap']['relation'], ev['cap']['support']), ('coincides', 'sufficient'))
         row = self.installed('capSame')
         self.assertEqual((row['support'], 'comparison' in row), ('sufficient', False))             # observed figures, no comparison drawn
-        self.assertIn('capSame (capped at 2.00, 2 VPs, all hours, 30 days) At the installed 2 VPs: sufficient minutes near width. 120 minutes on 3 days', self.section)
+        self.assertIn('capSame (capped at 2.00, 2 VPs, all hours, 30 days) At the installed 2 VPs: sufficient minutes near width. Near width (90% of it or more): 120 min on 3 days', self.section)
         self.assertIn('The cap and the VP count coincide (2.00 on 2 VPs): the observations do not separate the two limits.', self.section)
         self.assertIn('For a capped LPAR these figures are shown as observed; no comparison is drawn from them.', self.section)
 

@@ -23,6 +23,7 @@ import unittest
 from pathlib import Path
 import member_exposure_test as mx
 from one_entry_point_test import run
+import rationale_parts
 
 STEP = 15
 
@@ -62,7 +63,7 @@ class CoarseRun:
                 w.writerow([vm, mx.SERIAL, role, 'pool', pool, ent, vp])
         run(str(self.root), str(self.cache), '--config', str(cfg), '--enddate', enddate, *extra)
         self.log = glob.glob(str(self.root / 'output' / '*.log'))[0]
-        self.log = Path(self.log).read_text(encoding='utf-8')
+        self.log = rationale_parts.whole(self.log)                        # with its profiles file (v10 B9b)
         self.flat = ' '.join(self.log.split())
         text = [p for p in glob.glob(str(self.root / 'output' / '*.csv')) if '.decisions.' not in p][0]
         self.rows = {r['VM']: r for r in csv.DictReader(Path(text).read_text(encoding='utf-8').splitlines())}

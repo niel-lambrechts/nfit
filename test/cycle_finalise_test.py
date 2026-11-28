@@ -256,7 +256,8 @@ class CycleFinaliseTests(unittest.TestCase):
         recorded = P.load(os.path.join(root, 'cycle', 'finalised.json'))['written']
         # The frame with a standby is rewritten; of the other frame the rationale alone, whose plan states the cycle as final (v10 B9).
         self.assertEqual(set(recorded), {'SYSHA1.state-based', 'SYSHA2.state-based'})
-        self.assertEqual(sorted(recorded['SYSHA1.state-based']['outputs'].values()), sorted(before['SYSHA1'].values()))
+        # The profiles file holds each profile's own-workload calculation, which no finalisation changes: it is not rewritten (v10 B9b).
+        self.assertEqual(sorted(recorded['SYSHA1.state-based']['outputs'].values()), sorted(v for k, v in before['SYSHA1'].items() if k != 'profiles'))
         registered = {o['kind']: o['sha256'] for o in P.registration(root, 'SYSHA1')['outputs']}
         self.assertNotEqual(registered['csv'], before['SYSHA1']['csv'])               # the row was replaced
         other = {o['kind']: o['sha256'] for o in P.registration(root, 'SYSHA2')['outputs']}

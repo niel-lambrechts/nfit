@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import rationale_parts
 import member_exposure_test as mx
 import width_evidence_test as we
 
@@ -76,8 +77,8 @@ class WidthStandingTest(unittest.TestCase):
             with open(path) as fh:
                 cls.rows[case] = {r['VM']: r for r in csv.DictReader(fh)}
             log, = [f for f in glob.glob(os.path.join(cls.root, 'output', '*.log')) if 'state-based' in f and serial in f]
-            with open(log, encoding='utf-8') as fh:
-                cls.log[case] = re.sub(r'[ \t]+', ' ', fh.read())
+            # Every profile of every LPAR: the rationale with its profiles file (v10 B9b).
+            cls.log[case] = re.sub(r'[ \t]+', ' ', rationale_parts.whole(log))
 
     @classmethod
     def tearDownClass(cls):

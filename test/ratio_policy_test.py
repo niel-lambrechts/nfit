@@ -80,8 +80,8 @@ class RatioPolicyTests(unittest.TestCase):
             raw = fh.read()
         cls.member = json.loads(gzip.decompress(raw) if raw[:2] == b'\x1f\x8b' else raw)['members']['app1']
         log, = glob.glob(os.path.join(cls.root, 'output', '*.log'))
-        with open(log) as fh:
-            cls.rationale = fh.read()
+        import rationale_parts
+        cls.rationale = rationale_parts.whole(log)                        # every profile: with the profiles file (v10 B9b)
 
     @classmethod
     def tearDownClass(cls):

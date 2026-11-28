@@ -112,7 +112,7 @@ class PlanningCycleTests(unittest.TestCase):
             self.assertEqual((reg['cycle'], reg['token'], reg['model']), (cycle['id'], marker['token'], 'state-based'))
             self.assertEqual(reg['capture']['kind'], 'size and time (weaker)')    # the fixture's manifest states no revisions
             self.assertEqual(reg['coverage']['end'], self.last)
-            self.assertEqual(sorted(o['kind'] for o in reg['outputs']), ['csv', 'plan', 'rationale'])
+            self.assertEqual(sorted(o['kind'] for o in reg['outputs']), ['csv', 'plan', 'profiles', 'rationale'])   # the profiles file is registered with its rationale (v10 B9b)
             for output in reg['outputs']:
                 self.assertEqual(sha(output['path']), output['sha256'], output['kind'])
             copy, = [o['path'] for o in reg['outputs'] if o['kind'] == 'plan']

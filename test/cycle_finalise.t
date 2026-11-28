@@ -43,7 +43,8 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold
                      _plan_refresh_text _plan_derived_blocks _plan_pool_lines _plan_pool_measured _plan_pool_notes _plan_lpar_records _plan_lpar_status_text
-                     _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines _structural_pool_lines _pool_shortfall_action))
+                     _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines _structural_pool_lines _pool_shortfall_action
+                     _plan_lpar_summary_blocks))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n";
@@ -53,7 +54,7 @@ my %constant = map { my ($v) = $src =~ /^my \$$_\s*=\s*([0-9.e-]+);/m or die "$_
 my ($grace) = $src =~ /^my \$PRESENCE_GRACE_DAYS\s*=\s*(\d+);/m or die "PRESENCE_GRACE_DAYS not found\n";
 my ($interval) = $src =~ /^my %EVIDENCE_INTERVAL\s*=\s*(\(.*?\));/m or die "EVIDENCE_INTERVAL not found\n";
 eval "package UUT; use JSON; use POSIX qw(ceil floor); use List::Util qw(sum sum0 min max uniq); use Scalar::Util qw(looks_like_number);\n"
-   . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval;\n"
+   . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval;\n"
    . "our %MEMBER_EXPOSURE_RULES = (localScarceAbsCores => 0.10, localScarceRel => 0.02); our %POOL_REDUCTION_RULE = (minDays => 28, minCoverage => 0.99, minDayCoverage => 0.90); our %JOINT_CHECK_RULE = (version => 'joint-check-1', maxReadings => 5000); our %FRAME_USE_RULE = (wholeTolerance => 0.02);\n$code 1;"
    or die "harness eval failed: $@\n";
 
@@ -332,7 +333,10 @@ like($pool_csv->[0], qr/"Status","Reduction_Verdict","Reduction_Candidate","Take
 my ($pool_row) = grep { /,"FA","7",/ } @$pool_csv;
 like($pool_row, qr/,"candidate","4","4","2","","reduce the members' entitlements first: installed they total 7\.00, so the maximum cannot go below 7 until then; confirm the pool reserve/,
      'the row keeps eligibility (no reason) apart from the prerequisites');
-like(join(' ', map { s/^\s+//r } @$fp_text), qr/Pool 7: reduction candidate, maximum 12 to 4 processing units\. For planner review, not an instruction/, 'cycle-footprint.txt carries the candidate as a review item');
+like(join(' ', map { s/^\s+//r } @$fp_text), qr/Pool 7 +maximum 12 .*: holds this cycle and the full requirement; reduction candidate for review: to 4, on conditions Pool reductions: for review, never an instruction\. The conditions and the reasons are in Pools of the Plan in the rationale of each frame, and in cycle-pools\.csv/,
+     'cycle-footprint.txt carries the candidate as a review item, in one line, and says where its conditions are');
+like(join(' ', map { s/^\s+//r } @$fp_text), qr/Known single-takeover check: 1 standby, requirement known for 1; largest increment 1\.80 this cycle, 1\.80 at the full recommendation\. The whole check: Default Pool and Frame Check, in the rationale of this frame\./,
+     'cycle-footprint.txt states the frame check in a few lines and refers to the rationale for the whole');
 # A plan without pool evidence: the footprint is as before.
 my $plain_fp = UUT::_cycle_footprint_frame({ window => { end => '2026-10-31' }, members => $pool_doc->({ poolMember => { pool_id => 7, pool_cpu => 12, current_ent => 3 } })->{members} });
 ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'no pool evidence in the plan: no candidate, the pool line as it was');
@@ -508,7 +512,11 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     my $block = sub { return join("\n", @_) . "\n"; };
     my $written = "HEAD\n" . $block->(@$summary) . $block->('', '=' x 70, 'Recommended Actions (planning profile of each LPAR)', '=' x 70, '  ACTIONS', '')
                 . $block->(UUT::_frame_check_lines($footprint->{frameCheck}, 'analysis')) . $block->(UUT::_plan_pool_lines($provisional, $footprint, \%measured))
-                . $block->(@$table) . $block->('', '=' x 70, 'VIOS Pairs', '=' x 70, '  ROLES', '') . "DETAIL\n";
+                . $block->(@$table) . $block->('', '=' x 70, 'VIOS Pairs', '=' x 70, '  ROLES', '');
+    # The detail: each LPAR's summary as the analysis wrote it, from the provisional plan (v10 B9b).
+    my $lpar_before = UUT::_plan_lpar_summary_blocks($provisional, $footprint);
+    my $banner = sub { return "\n" . ('#' x 70) . "\n# Rationale for VM: $_[0]\n" . ('#' x 70) . "\n\n"; };
+    $written .= join('', map { $banner->($_) . $block->(@{ $lpar_before->{$_}{summary} }) . "\nPROFILE of $_\n" } sort keys %$lpar_before) . "DETAIL\n";
     my @record = UUT::_cycle_finalise_lines('C1', $final, undef, 1);
     my $once = UUT::_plan_refresh_text($written, $final->{doc}, \@record);
     my $twice = UUT::_plan_refresh_text($once, $final->{doc}, \@record);
@@ -522,7 +530,17 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
        'plan refresh: each derived section once, with the record of the finalisation');
     ok(index($once, 'CPU and Pool Plan') < index($once, 'Cycle Finalisation') && index($once, 'Cycle Finalisation') < index($once, "\nRecommended Actions (planning"),
        'plan refresh: the record follows the summary');
-    like($once, qr/\AHEAD\n.*\n  ACTIONS\n.*\n  ROLES\n\nDETAIL\n\z/s, 'plan refresh: what the analysis alone can state is kept, in its place');
+    like($once, qr/\AHEAD\n.*\n  ACTIONS\n.*\n  ROLES\n\n.*DETAIL\n\z/s, 'plan refresh: what the analysis alone can state is kept, in its place');
+    # Each LPAR's summary is made again from the final plan: it states what the LPAR table and the CSV state.
+    my $lpar_after = UUT::_plan_lpar_summary_blocks($final->{doc}, (UUT::_plan_derived_blocks($final->{doc}))[2]);
+    my @changed = grep { join("\n", @{ $lpar_before->{$_}{summary} }) ne join("\n", @{ $lpar_after->{$_}{summary} }) } sort keys %$lpar_before;
+    ok(scalar(@changed), 'plan refresh: the finalisation changes the summary of at least one LPAR (' . scalar(@changed) . ')');
+    foreach my $lpar (sort keys %$lpar_after)
+    {
+        my $want = $banner->($lpar) . $block->(@{ $lpar_after->{$lpar}{summary} }) . "\nPROFILE of $lpar\n";
+        ok(index($once, $want) >= 0, "plan refresh: the summary of $lpar is the one of the final plan, and what follows it is kept");
+    }
+    is(scalar(() = $once =~ /^Summary \(planning profile/mg), scalar(keys %$lpar_after), 'plan refresh: one summary an LPAR');
     SKIP:
     {
         skip 'no user-defined pool in this fixture', 3 unless (defined $pool_id);

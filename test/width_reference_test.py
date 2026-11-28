@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import rationale_parts
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..'))
@@ -80,8 +81,7 @@ def run(ent, vps, capped, physc, runq, tier, *extra):
                 row = next(r for r in csv.DictReader(io.StringIO(fh.read().split('\n\n')[0])) if r.get('VM') == 'lp1')
         logs = glob.glob(os.path.join(root, 'output', '*.log'))
         if logs:
-            with open(logs[0], encoding='utf-8') as fh:
-                log = fh.read()
+            log = rationale_parts.whole(logs[0])                          # every profile: with the profiles file (v10 B9b)
         return proc, row, log
     finally:
         shutil.rmtree(root, ignore_errors=True)

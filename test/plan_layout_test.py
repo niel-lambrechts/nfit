@@ -53,6 +53,9 @@ class PlanLayoutTest(unittest.TestCase):
         log, = [f for f in glob.glob(os.path.join(cls.root, 'output', '*.log')) if 'state-based' in f]
         with open(log, encoding='utf-8') as fh:
             cls.log = fh.read()
+        cls.log_name = os.path.basename(log)
+        with open(rp.profiles_path(log), encoding='utf-8') as fh:
+            cls.profiles = fh.read()
         path, = [f for f in glob.glob(os.path.join(cls.root, 'output', '*.csv')) if 'state-based' in f and '.decisions.' not in f]
         with open(path) as fh:
             cls.rows = {r['VM']: r for r in csv.DictReader(fh)}
@@ -88,7 +91,7 @@ class PlanLayoutTest(unittest.TestCase):
             self.assertNotIn('\n' + title + '\n', self.log, title)                     # a pool is explained in its block only
         # The plan stands before the long detail: within the first hundred lines of the file.
         self.assertLess(self.log[:self.log.index('\nCPU and Pool Plan\n')].count('\n'), 100)
-        self.assertGreater(self.log[:self.log.index('\nKey Terminology Reference')].count('\n'), 1000)
+        self.assertGreater(self.log[:self.log.index('\nKey Terminology Reference')].count('\n'), 500)
         self.assertIn('Key Terminology (definitions and methodology), at the end of this file', ' '.join(self.log[:4000].split()))
 
     def test_the_counts_of_the_summary_are_those_of_the_table(self):
@@ -121,11 +124,74 @@ class PlanLayoutTest(unittest.TestCase):
         total = sum(float(r['NFIT - ENT']) for r in self.rows.values())
         self.assertIn('installed 4.50, this cycle %.2f, full recommendation' % total, summary)
 
+    def test_each_lpar_opens_with_its_summary_and_its_planning_profile(self):
+        # v10 B9b: under each banner the resolved recommendation, as the LPAR table and the CSV state it; then the planning profile in full.
+        table = rp.section(self.log, 'LPARs of the Plan')
+        rows = {m.group(1): m for m in re.finditer(r'^  (\S+)\s+(\S+)\s+(\S+) / (\d+)\s+(\S+) / (\d+)\s+(\S+) / (\d+)\s+(.*)$', table, re.M) if m.group(1) in self.rows}
+        details = dict(re.findall(r'\n#{70}\n# Rationale for VM: (\S+)\n#{70}\n(.*?)(?=\n#{70}\n# Rationale for VM: |\nKey Terminology Reference)', self.log, re.S))
+        self.assertEqual(sorted(details), ['app', 'viosA', 'viosB'])
+        for vm, detail in details.items():
+            m = re.match(r'\nSummary \(planning profile (\S+?)[;)].*\n +Installed +This cycle +Full recommendation\n'
+                         r'  Entitlement +(\S+) +(\S+) +(\S+)\n  Virtual processors +(\S+) +(\S+) +(\S+)\n', detail)
+            self.assertIsNotNone(m, detail[:400])
+            row = rows[vm]
+            self.assertEqual((m.group(2), m.group(5), m.group(3), m.group(6), m.group(4), m.group(7)), row.group(3, 4, 5, 6, 7, 8), vm)     # the LPAR table
+            self.assertEqual((m.group(3), m.group(6)), (self.rows[vm]['NFIT - ENT'], self.rows[vm]['NFIT - VCPU']), vm)                  # the CSV
+            summary = ' '.join(detail[:detail.index('\n\n', 1)].split())
+            self.assertIn('Status : ' + ' '.join(row.group(9).split()), summary)                                                        # the status of the table
+            self.assertIn('Action : ' + ' '.join(self.rows[vm]['NFIT - Action'].split()), summary)
+            self.assertRegex(summary, r'VP target : \d+ VPs?( for its own workload, before the role)?; governed by \S')                     # recorded, never invented
+            # The order: summary, context, the planning profile in full, the sizing hint, the other profiles.
+            marks = ['Summary (planning profile', 'LPAR context (the same for every profile of this LPAR)', 'Profile Processed', 'Section A:', 'Section F:',
+                     'Overall Summary for Profile: ' + m.group(1), 'Sizing Hint Pressure Assessment (inputs of the tier and pattern hint', 'Other profiles:']
+            at = [detail.index(mark) for mark in marks]
+            self.assertEqual(at, sorted(at), vm)
+            self.assertEqual(re.findall(r'^Profile Processed\s+: (\S+)', detail, re.M), [m.group(1)], vm)                                # that profile only
+            self.assertEqual(detail.count('Overall Summary for Profile:'), 1, vm)
+        self.assertIn('Role : VIOS, match_larger with viosA', ' '.join(details['viosB'].split()))
+        self.assertIn('for its own workload, before the role', ' '.join(details['viosB'].split()))
+
+    def test_the_other_profiles_are_whole_in_the_profiles_file(self):
+        names = lambda text: re.findall(r'^# Rationale for VM: (\S+)\n#{70}\n(.*?)(?=\n#{70}\n# Rationale for VM: |\nKey Terminology Reference|\Z)', text, re.M | re.S)
+        main, beside = dict(names(self.log)), dict(names(self.profiles))
+        self.assertEqual(sorted(beside), sorted(main))
+        for vm in main:
+            here = re.findall(r'^Profile Processed\s+: (\S+)', main[vm], re.M)
+            there = re.findall(r'^Profile Processed\s+: (\S+)', beside[vm], re.M)
+            self.assertEqual(len(there), 16, vm)                                       # every other profile, the measurement-only peak among them
+            self.assertEqual(len(set(here + there)), 17, vm)                           # each profile once across the two files
+            self.assertRegex(beside[vm], r'Recommendation Path +: MEASUREMENT_ONLY')
+            # Each block is whole: its sections and its summary.
+            self.assertEqual(beside[vm].count('\nSection F: VCPU Recommendation'), 15, vm)
+            self.assertEqual(beside[vm].count('\nOverall Summary for Profile: '), 15, vm)
+            # The context of the LPAR stands in both files, so that the profiles file can be read alone.
+            context = re.search(r'LPAR context \(the same for every profile of this LPAR\)\n(?:  .*\n)+', main[vm]).group(0)
+            self.assertIn(context, beside[vm])
+            self.assertRegex(context, r'  VM Tier +: \S')
+            self.assertNotRegex(context, r'Dispatch Budget|Profile Tier Policy Applied|Event-Time')                # facts of a profile stay with the profile
+            self.assertEqual(len(re.findall(r'^Dispatch Budget +: ', beside[vm], re.M)), 15, vm)
+            # The table of the other profiles: named for what the figures are; the peak as a measurement.
+            table = main[vm][main[vm].index('Other profiles:'):]
+            self.assertRegex(table, r'\n  Profile +Full target +This cycle *\n')
+            listed = re.findall(r'^  ([A-Z]\S+) +\d+\.\d\d / \d+ +\S+ / \S+$', table, re.M)
+            unlisted = re.search(r'In the profiles file without a pair in the saved plan: ([^.]*)\.', ' '.join(table.split()))
+            named = listed + (unlisted.group(1).split(', ') if unlisted else []) + ['Peak_P-99W1']
+            self.assertEqual(sorted(named), sorted(there), vm)                       # every profile of the profiles file is accounted for in the rationale
+            self.assertRegex(table, r'\n  Peak_P-99W1 +measurement only: the peak the sizing refers to, not a recommendation')
+        # The pair: the same report identity, each naming the other; no resolved recommendation is repeated in the profiles file.
+        identity = self.log[:self.log.index('\nIn this file:')]
+        self.assertTrue(self.profiles.startswith(identity))
+        self.assertIn('are in the rationale, %s, with Key Terminology at its end' % self.log_name, ' '.join(self.profiles.split()))
+        self.assertIn('other profiles is in %s)' % os.path.basename(rp.profiles_path(self.log_name)), ' '.join(self.log[:6000].split()))
+        self.assertNotIn('Summary (planning profile', self.profiles)
+        self.assertNotIn('CPU and Pool Plan\n', self.profiles.replace('see CPU and Pool Plan', ''))
+        self.assertNotIn('\x01', self.profiles)
+
     def test_the_detail_refers_to_the_plan_and_nothing_contradicts_it(self):
-        self.assertIn('Frame, pool and role checks    : see CPU and Pool Plan (LPARs of the Plan) for the resolved recommendation of the planning profile', self.log)
+        self.assertRegex(self.log, r'Frame, pool and role checks +: see CPU and Pool Plan \(LPARs of the Plan\) for the resolved recommendation of the planning profile')
         checks = ' '.join(rp.section(self.log, 'Entitlement and VP Count').split())
         self.assertNotIn('the default pool (0) is not assessed', self.log)
-        self.assertIn('are also tagged in the CSV (VM_Comments) as [POOL_SHORTFALL] and [VP_MISMATCH].', checks)   # a standard run writes the tags
+        self.assertIn('is tagged in the CSV (VM_Comments) as [VP_MISMATCH]. A pool short at its maximum is in Pools of the Plan, tagged [POOL_SHORTFALL].', checks)   # a standard run writes the tags
 
     def test_each_pool_is_explained_in_one_block(self):
         pools = rp.section(self.log, 'Pools of the Plan')
@@ -151,9 +217,14 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertNotIn(': reduce entitlement from', exposure)
         self.assertIn('No pool competition observed for 2 (listed at -v).', ' '.join(protection.split()))
         self.assertNotIn('no pool competition observed (', protection)
-        self.assertIn('viosB P-99W1: 1.00 -> 0.50; not evaluated: no current uncapped shared-pool state.', protection)     # not assessed is not clean
+        self.assertIn('viosB P-99W1: 1.00 -> 0.50; not applicable: capped LPAR (it cannot borrow from the pool; this check concerns pool competition only).', protection)   # the known cause, stated     # not assessed is not clean
         self.assertIn('Fewer VPs proposed, with no minute observed near the installed or a proposed width: 2 LPARs (their lines at -v).', width)
-        self.assertIn('viosB (capped at 1.00, 2 VPs', width)                           # a capped LPAR keeps its lines
+        # A capped LPAR keeps its lines: with its planning profile, in its detail (v10 B9b); the plan says where.
+        self.assertNotIn('viosB (capped at 1.00, 2 VPs', width)
+        self.assertIn('Assessed, with no VP increase under review: 1 LPAR; the width evidence of each is with its planning profile, in its detail.', width)
+        detail = self.log[self.log.index('# Rationale for VM: viosB'):]
+        self.assertRegex(detail, r'Overall Summary for Profile: P-99W1\n(?:.*\n)*?VP width evidence \(planning profile; diagnostic, changes no figure; Key Terminology, '
+                                 r'Width evidence\)\nviosB \(capped at 1\.00, 2 VPs')
         self.assertNotIn('    app (4 VPs', width)
         # With -v every block is written, and no figure differs.
         exposure_v, protection_v, width_v = (rp.section(self.log_v, t) for t in ('Entitlement Cut Exposure', 'Cut Protection', 'VP Width Evidence'))

@@ -3,8 +3,30 @@
 The rationale is written in its reading order: the report identity, the CPU and Pool Plan (summary,
 actions, frame, pools, LPARs), VIOS Pairs and PowerHA Roles, the detail of each LPAR, and Key
 Terminology last. A test reads a section by its title, never by what happens to follow it.
+
+The full derivation of each LPAR's other profiles is in the profiles file written beside the rationale
+(v10 B9b): a test that reads what any profile states reads the two together, with whole().
 """
+import os
+
 RULE = '=' * 70
+
+
+def profiles_path(path):
+    """The profiles file of a rationale: the same name, .profiles.txt for .log."""
+    path = str(path)
+    return (path[:-4] if path.endswith('.log') else path) + '.profiles.txt'
+
+
+def whole(path):
+    """The rationale with its profiles file after it, where one was written: every profile of every LPAR."""
+    with open(str(path), encoding='utf-8') as fh:
+        text = fh.read()
+    beside = profiles_path(path)
+    if os.path.exists(beside):
+        with open(beside, encoding='utf-8') as fh:
+            text += fh.read()
+    return text
 
 
 def section(text, title):

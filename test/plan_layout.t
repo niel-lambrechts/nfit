@@ -21,18 +21,27 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_rationale_assemble _plan_lpar_records _plan_lpar_status_text _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines
-                 _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _cycle_frame_attention _cycle_attention_lines))
+                 _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _cycle_frame_attention _cycle_attention_lines
+                 _rationale_lpar_split _rationale_lpar_context _rationale_lpar_derived _rationale_lpar_layout _rationale_profiles_path _rationale_align_labels
+                 _plan_lpar_summary_blocks _pool_units_text))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
 }
 my ($grace) = $src =~ /^my \$PRESENCE_GRACE_DAYS\s*=\s*(\d+);/m or die "PRESENCE_GRACE_DAYS not found\n";
 my ($plan_parts) = $src =~ /^my \@RATIONALE_PLAN_PARTS = qw\(([^)]*)\);/m or die "RATIONALE_PLAN_PARTS not found\n";
+my ($context_labels) = $src =~ /^my \@LPAR_CONTEXT_LABELS = \(([^;]*)\);/m or die "LPAR_CONTEXT_LABELS not found\n";
 my ($role_parts) = $src =~ /^my \@RATIONALE_ROLE_PARTS = qw\(([^)]*)\);/m or die "RATIONALE_ROLE_PARTS not found\n";
 eval qq{
 package UUT;
 use Scalar::Util qw(looks_like_number);
+use List::Util qw(sum sum0 min max uniq);
 use Time::Piece;
+our \$FLOAT_EPSILON = 1e-9;
+our \$MIN_ENT_PER_VP = 0.05;
+our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P';
+our \$RATIONALE_LPAR_MARK = "\\x01nfit-lpar:";
+our \@LPAR_CONTEXT_LABELS = ($context_labels);
 our \$STRUCTURAL_ENT_TOLERANCE = 0.005;
 our \$PRESENCE_GRACE_DAYS = $grace;
 our \$RATIONALE_PART_MARK = "\\x01nfit-part:";
@@ -58,6 +67,91 @@ is(UUT::_rationale_assemble("no parts at all\n"), "no parts at all\n", 'a text w
 my $seasonal = UUT::_rationale_assemble("HEAD\n${M}terms\nTERMS\n${M}detail\nDETAIL\n${M}checks\nCHECKS\n${M}tail\nTAIL\n");
 is_deeply([ grep { /^[A-Z]+$/ } split /\n/, $seasonal ], [qw(HEAD DETAIL CHECKS TERMS TAIL)], 'a run without a plan keeps its order, Key Terminology last');
 unlike($seasonal, qr/CPU and Pool Plan/, 'and announces no plan');
+
+# --- The detail of each LPAR in its reading order (v10 B9b) ----------------------------------
+{
+    my $L = "\x01nfit-lpar:";
+    my ($B, $R, $D) = ('#' x 70, '=' x 70, '-' x 70);
+    my $block = sub
+    {
+        my ($vm, $profile, $tier, $budget, $body, $measure) = @_;
+        return "\n$R\nVM Name            : $vm\nVM Tier            : $tier\nVM Planning Profile  : G3\nProfile Processed  : $profile (described)\n"
+             . ($measure ? "Recommendation Path : MEASUREMENT_ONLY\n" : "Dispatch Budget    : $budget\nPool Availability Status : UNKNOWN\n")
+             . "$D\n$body\n$R\n\n";
+    };
+    my $detail = "PREFIX\n\n$B\n# Rationale for VM: one\n$B\n\nHINT one\n"
+               . $block->('one', 'Peak_P', 'G3', '', 'PEAK one', 1) . $block->('one', 'G1', 'G3', '15%', 'BODY one G1') . $block->('one', 'G3', 'G3', '60%', 'BODY one G3')
+               . "\n$B\n# Rationale for VM: two\n# CPU Forecasting Model: X\n$B\n\nHINT two\n"
+               . $block->('two', 'G3', 'G3', '60%', 'BODY two G3') . $block->('two', 'G1', 'G1', '15%', 'BODY two G1')
+               . "\n$B\n# Rationale for VM: three\n$B\n\nHINT three\n\n$R\nVM Name   : three\nVM Planning Profile : G9\nProfile Processed : G1 (x)\n$D\nBODY three G1\n$R\n";
+    my $derived = "${L}summary\tone\nSummary (planning profile G3)\n  Entitlement 1.00\n${L}profiles\tone\nOther profiles: table one\n${L}summary\ttwo\nSummary (planning profile G3)\n  Entitlement 2.00\n";
+    my $split = UUT::_rationale_lpar_split($detail);
+    is($split->{prefix}, "PREFIX\n\n", 'split: the text before the first LPAR');
+    is_deeply([ map { [ $_->{name}, $_->{planning}, [ map { $_->{profile} } @{ $_->{blocks} } ] ] } @{ $split->{lpars} } ],
+              [ [ 'one', 'G3', [qw(Peak_P G1 G3)] ], [ 'two', 'G3', [qw(G3 G1)] ], [ 'three', 'G9', ['G1'] ] ], 'split: each LPAR, its planning profile and its blocks in the order written');
+    ok($split->{lpars}[0]{blocks}[0]{measurement} && !$split->{lpars}[0]{blocks}[1]{measurement}, 'split: a measurement-only block is known as one');
+    is(join('', $split->{prefix}, map { ($_->{banner}, $_->{pre}, map { $_->{text} } @{ $_->{blocks} }) } @{ $split->{lpars} }), $detail, 'split: no text is changed or dropped');
+
+    my ($main, $profiles) = UUT::_rationale_lpar_layout($detail, $derived);
+    my @seen = grep { /^(?:PREFIX|# Rationale|Summary|LPAR context|HINT|BODY|PEAK|Other profiles)/ } split /\n/, $main;
+    is_deeply(\@seen, [ 'PREFIX', '# Rationale for VM: one', 'Summary (planning profile G3)', 'LPAR context (the same for every profile of this LPAR)', 'BODY one G3', 'HINT one',
+                        'Other profiles: table one',
+                        '# Rationale for VM: two', 'Summary (planning profile G3)', 'LPAR context (the same for every profile of this LPAR)', 'BODY two G3', 'HINT two',
+                        '# Rationale for VM: three', 'LPAR context (the same for every profile of this LPAR)', 'HINT three', 'BODY three G1' ],
+              'layout: summary, context, the planning profile, the hint and the table; an LPAR whose planning profile has no block keeps its order');
+    my @moved = grep { /^(?:# Rationale|LPAR context|BODY|PEAK|HINT|Summary)/ } split /\n/, $profiles;
+    is_deeply(\@moved, [ '# Rationale for VM: one', 'LPAR context (the same for every profile of this LPAR)', 'PEAK one', 'BODY one G1',
+                         '# Rationale for VM: two', 'LPAR context (the same for every profile of this LPAR)', 'BODY two G1' ],
+              'layout: the other profiles, whole and in the order written, under the same banner and context, in the profiles file');
+    like($profiles, qr/# Rationale for VM: two\n# CPU Forecasting Model: X\n/, 'layout: a banner of more than one line is kept whole');
+    like($main, qr/Other profiles: table one\n  In the profiles file without a pair in the saved plan: Peak_P, G1\.\n/, 'layout: a profile the table does not list is named after it');
+    unlike($main, qr/# Rationale for VM: two.*without a pair in the saved plan/s, 'layout: and nothing is added where no table was derived');
+    # Every body line is in exactly one of the two files.
+    foreach my $body ('PEAK one', 'BODY one G1', 'BODY one G3', 'BODY two G3', 'BODY two G1', 'BODY three G1')
+    {
+        is(scalar(() = "$main$profiles" =~ /^\Q$body\E$/mg), 1, "layout: '$body' is written once");
+    }
+    # The context: a fact of the LPAR is stated once where every profile agrees, and stays in each header where they differ.
+    my ($context_one) = $main =~ /(LPAR context[^\n]*\n(?:  [^\n]*\n)+)\n(?:.*?)BODY one G3/s;
+    like($context_one, qr/^  VM Tier\s+: G3$/m, 'context: the tier all profiles of the LPAR state');
+    like($context_one, qr/^  Pool Availability Status\s+: UNKNOWN$/m, 'context: a setting only some blocks state, where those agree');
+    unlike($context_one, qr/Dispatch Budget/, 'context: a setting of the profile is never taken into it');
+    like($main, qr/Profile Processed : G3 \(described\)\nDispatch Budget   : 60%\n$D\nBODY one G3/, 'context: the header keeps what belongs to the profile');
+    my ($context_two) = $main =~ /# Rationale for VM: two.*?(LPAR context[^\n]*\n(?:  [^\n]*\n)+)/s;
+    unlike($context_two, qr/VM Tier/, 'context: a label the profiles state differently is not taken into it');
+    like($main, qr/VM Tier           : G3\nProfile Processed : G3 \(described\)\nDispatch Budget   : 60%\n$D\nBODY two G3/, 'and stays in each header');
+    unlike("$main$profiles", qr/^VM Name\s/m, 'the name is on the banner, not in each header');
+    unlike("$main$profiles", qr/\x01/, 'no marker is left in either file');
+    # One label width a block (v10 B9b): only the spaces before a colon and the indent of a value's continuation change.
+    my $ragged = "Head line\n  - Short                    : 1\n    A much longer label here : 2\n    Mid          : a value that is\n                   continued here\n"
+               . "      Deeper : x\n      Deeper still   : y\n\n  Next block                         : 3\n  Note: prose with a colon after a word is not a label\n"
+               . "  One : two : three\n" . ('=' x 70) . "\n  After a rule       : 4\n  X : 5\n  1 VPs and 11 VPs and 1 VP\n";
+    my $aligned = UUT::_rationale_align_labels($ragged);
+    is($aligned, "Head line\n  - Short                    : 1\n    A much longer label here : 2\n    Mid                      : a value that is\n                               continued here\n"
+               . "      Deeper       : x\n      Deeper still : y\n\n  Next block : 3\n  Note: prose with a colon after a word is not a label\n"
+               . "  One        : two : three\n" . ('=' x 70) . "\n  After a rule : 4\n  X            : 5\n  1 VPs and 11 VPs and 1 VP\n",
+       'labels: one width a block, a bulleted label with its sub-labels, a continued value moved with its label; prose and other lines untouched');
+    is(UUT::_rationale_align_labels($aligned), $aligned, 'labels: aligning twice changes nothing');
+    (my $words = $ragged) =~ s/\s+/ /g;
+    (my $words_after = $aligned) =~ s/\s+/ /g;
+    is($words_after, $words, 'labels: no word is added, dropped or moved');
+    my ($tidied, $tidied_beside) = UUT::_rationale_assemble("HEAD 1 VPs\n${M}plan-summary\nPLAN of 1 VPs\n${M}detail\n$B\n# Rationale for VM: v\n$B\n\n  needs 1 VPs, not 11 VPs or 0.1 VPs or 2,1 VPs\n${M}tail\nTAIL\n");
+    like($tidied, qr/needs 1 VP, not 11 VPs or 0\.1 VPs or 2,1 VPs/, 'one VP is written "1 VP" in the detail');
+    like($tidied, qr/HEAD 1 VP\n.*PLAN of 1 VP\n/s, 'and in every other part of the file');
+    my ($none, $no_file) = UUT::_rationale_lpar_layout("PREFIX\n\n$B\n# Rationale for VM: solo\n$B\n\nHINT\n" . $block->('solo', 'G3', 'G3', '60%', 'BODY'), '');
+    is($no_file, undef, 'layout: no profiles file where no block was moved');
+
+    # The whole file: the detail laid out, the profiles file with the same identity, each naming the other.
+    my ($file, $beside) = UUT::_rationale_assemble("HEAD identity\n${M}terms\nTERMS\n${M}detail\n$detail${M}plan-summary\nSUMMARY\n${M}lpar-summaries\n$derived${M}tail\nTAIL\n",
+                                                   { rationale => 'r.log', profiles => 'r.profiles.txt' });
+    like(flat($file), qr/the detail of each LPAR \(its summary and its planning profile in full; the full derivation of its other profiles is in r\.profiles\.txt\)/, 'the rationale names the profiles file');
+    like($beside, qr/\AHEAD identity\nProfiles file of this analysis/, 'the profiles file opens with the same report identity');
+    like(flat($beside), qr/are in the rationale, r\.log, with Key Terminology at its end/, 'and names the rationale');
+    unlike($file, qr/\x01|table one.*table one/s, 'the derived part is placed once and leaves no marker');
+    ok(index($file, 'SUMMARY') < index($file, '# Rationale for VM: one') && index($file, 'BODY one G3') < index($file, 'TERMS'), 'the plan, then the detail, then Key Terminology');
+    is(scalar(UUT::_rationale_assemble("HEAD\n${M}detail\n$detail${M}tail\nTAIL\n")), "HEAD\n$detail" . "TAIL\n", 'a run without a plan keeps its detail as written');
+    is(UUT::_rationale_profiles_path('/x/nfit-profile.S.state-based.20261128.log'), '/x/nfit-profile.S.state-based.20261128.profiles.txt', 'the path of the profiles file');
+}
 
 # --- The records -------------------------------------------------------------------------
 my $member = sub
@@ -136,6 +230,52 @@ is(UUT::_plan_capacity_text({ %$footprint, uncommitted => { CurrentCycle => -5.4
    'SHORTFALL: the guaranteed entitlements exceed the shared capacity of 12 by 5.45 this cycle and by 4.84 at the full recommendation', 'a shortfall this cycle and in full');
 is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the default pool reports the shared capacity of the frame' }),
    'not assessed (no LPAR of the default pool reports the shared capacity of the frame)', 'not assessed, with the reason');
+
+# --- The summary that opens each LPAR's detail (v10 B9b) ------------------------------------
+{
+    $doc->{members}{mixed}{profiles}{G3}{vpGovernor} = 'run-queue dispatch width';
+    $doc->{members}{mixed}{profiles}{G3}{currentCycle}{binding} = [ 'PLATFORM_MINIMUM', 'TIER_FLOOR' ];
+    $doc->{members}{mixed}{profiles}{G1} = { entitlement => 1.80, recommendedVPs => 3, currentCycle => { entitlement => 1.90, VPs => 4 } };
+    $doc->{members}{mixed}{profiles}{Peak_P} = { entitlement => 2.40 };
+    $doc->{members}{mixed}{published}{action} = 'Reduce entitlement 2.00 to 1.50.';
+    $doc->{members}{mixed}{tier} = 'G3';
+    $doc->{members}{same}{poolMember}{pool_id} = 9;
+    $doc->{members}{blind}{poolMember}{pool_id} = 0;
+    my $blocks = UUT::_plan_lpar_summary_blocks($doc, $footprint);
+    is_deeply([ sort keys %$blocks ], [ sort keys %{ $doc->{members} } ], 'a summary for each LPAR of the plan, the historic one too');
+    my @mixed = @{ $blocks->{mixed}{summary} };
+    is($mixed[0], 'Summary (planning profile G3; tier G3)', 'summary: the planning profile and the tier');
+    like($mixed[1], qr/^\s+Installed\s+This cycle\s+Full recommendation$/, 'summary: the three columns');
+    like($mixed[2], qr/^  Entitlement\s+2\.00\s+1\.50\s+1\.20$/, 'summary: the entitlement, installed, this cycle (the CSV) and full');
+    like($mixed[3], qr/^  Virtual processors\s+2\s+4\s+4$/, 'summary: the VPs likewise');
+    is(length($mixed[1]), length($mixed[2]), 'summary: the figures stand under their headings');
+    my $text = join("\n", @mixed);
+    like($text, qr/^  Pool         : 7, maximum not known: the maximum holds this cycle and for the full recommendation$/m, 'summary: the pool and its verdict');
+    like($text, qr/^  Status       : reduce entitlement, add VPs; more in later cycles$/m, 'summary: the status of the LPAR table');
+    like($text, qr/^  Action       : Reduce entitlement 2\.00 to 1\.50\.$/m, 'summary: the action as published');
+    like($text, qr/^  VP target    : 4 VPs; governed by run-queue dispatch width$/m, 'summary: what governs the VP target, as recorded');
+    like(flat($text), qr/ This cycle : limited by the PowerVM minimum of 0\.05 entitlement per VP; the tier's pool-borrowing limit Detail/, 'summary: what limited this cycle');
+    is(scalar(grep { $_ eq '' } @mixed), 0, 'summary: one block without an empty line');
+    like(join("\n", @{ $blocks->{down}{summary} }), qr/^  VP target    : 2 VPs; governor not recorded$/m, 'a plan saved before the governor was recorded says so, and invents none');
+    like(join("\n", @{ $blocks->{down}{summary} }), qr/^  This cycle   : no limit applied to the pair$/m, 'no limit is stated as none');
+    like(join("\n", @{ $blocks->{same}{summary} }), qr/^  Pool         : 9, maximum not known: SHORT: the maximum is below this cycle$/m, 'a pool that is short is stated as short');
+    like(join("\n", @{ $blocks->{blind}{summary} }), qr/^  Pool         : 0, the default pool; shared-capacity check of the frame: SHORTFALL$/m,
+         'the default pool refers to the shared-capacity check');
+    my $vios = join("\n", @{ $blocks->{vios}{summary} });
+    like($vios, qr/^  Entitlement\s+1\.00\s+1\.40\s+1\.40$/m, 'a VIOS: the resolved figures, after the pair');
+    like($vios, qr/^  Role         : VIOS, match_larger with viosA$/m, 'its role');
+    like($vios, qr/^  VP target    : 2 VPs for its own workload, before the role; governor not recorded$/m, 'and its own VP target named as its own');
+    unlike($vios, qr/^  This cycle   :/m, 'what limited its own pair is not stated against the role figure');
+    like(flat(@{ $blocks->{gone}{summary} }), qr/ Status : historic record: not on the frame at the analysis end, its figures are not an action; /, 'a historic LPAR is a record');
+    like(join("\n", @{ $blocks->{stby}{summary} }), qr/provisional until the planning cycle is finalised/, 'a provisional standby says so');
+    my @table = @{ $blocks->{mixed}{profiles} };
+    like(join(' ', @table), qr/Other profiles: .* own workload, entitlement \/ VPs, before any VIOS pairing, PowerHA role or pool check\. Alternatives for comparison, not recommendations of this plan\./,
+         'other profiles: what the figures are');
+    like($table[-3], qr/^  Profile\s+Full target\s+This cycle\s*$/, 'other profiles: the columns named for what they are');
+    like($table[-2], qr/^  G1\s+1\.80 \/ 3\s+1\.90 \/ 4\s*$/, 'other profiles: a row');
+    like($table[-1], qr/^  Peak_P\s+measurement only: the peak the sizing refers to, not a recommendation$/, 'other profiles: the measurement-only profile is no recommendation');
+    is($blocks->{down}{profiles}, undef, 'an LPAR with one profile has no table');
+}
 
 # --- The table ----------------------------------------------------------------------------
 my @table = UUT::_plan_lpar_table_lines($records);

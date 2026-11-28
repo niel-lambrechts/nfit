@@ -138,10 +138,10 @@ is_deeply([ map { "$_->{basis}:$_->{width}" } @{ $record->{widths} } ], [ 'insta
 is_deeply([ map { "$_->{basis}:$_->{width}" } @{ UUT::_width_evidence($t, { cycle => 3, target => 2 })->{widths} } ], [ 'installed:4', 'cycle:3', 'target:2' ], 'both proposed widths');
 my @lines = UUT::_width_lines('a', $record, ': fewer VPs proposed (4 this cycle, 2 the full target)');
 my $text = join(' ', map { s/^\s+//r } @lines);
-like($text, qr/^a \(4 VPs, all hours, 30 days\): fewer VPs proposed \(4 this cycle, 2 the full target\) At the installed 4 VPs: busy share and queue rose near width\. 130 minutes on 4 days at 90% of it or more \(5 at or above it\): busy share 90%/,
+like($text, qr/^a \(4 VPs, all hours, 30 days\): fewer VPs proposed \(4 this cycle, 2 the full target\) At the installed 4 VPs: busy share and queue rose near width\. Near width \(90% of it or more\): 130 min on 4 days, 5 at or above it; busy share 90% \(reference \d+%\); run queue per installed VP \S+ \(reference \S+\); idle within consumed \S+ cores a minute; highest busy reading \S+; reference: [\d,]+ min\./,
      'the lines: what was observed near the installed width');
-like($text, qr/Pool in those minutes: room 125, full with others busy 5\./, 'only the pool states that occurred');
-like($text, qr/At 2 VPs \(the full target\): .* Observed on 4 VPs: this says which minutes of the period lay near 2, not how the LPAR would run on 2\.$/,
+like($text, qr/Pool spare capacity: 125\/130 min; full with others busy 5\./, 'the pool: spare capacity in so many of the minutes, and only the other states that occurred');
+like($text, qr/At 2 VPs \(the full target\): .* Historical consumption near 2 VPs, observed on 4 VPs: not a measurement after resizing\.$/,
      'a proposed width is described as observed at the installed VP count, not as a prediction');
 unlike($text, qr/after (?:the|a) (?:change|reduction)|would be|will be|unnecessary|spare usable/i, 'no prediction and no verdict on removable width');
 
