@@ -143,6 +143,8 @@ class ViosIndependentTest(unittest.TestCase):
         self.assertRegex(self.rows['independent']['viosB']['NFIT - Action'], r'It is capped and cannot borrow: a takeover of viosA \(combined estimate \d\.\d\d\) is not covered\.')
         log = self.log['independent']
         self.assertIn('independent (vios_sizing = independent for both): each sized on its own workload; no pair figure is applied.', log)
+        self.assertIn('independent sizing (vios_sizing = independent): sized on its own workload, not for the work of viosB (see VIOS Pairs)', log)
+        self.assertNotIn('three or more VIOS on this system without vios_peer', log)
         self.assertRegex(log, r'Takeover review, viosA: .* \(the sum of the two own targets; not a measured peak\).* Uncapped, it would have to borrow that, which needs capacity free in its pool and on the frame at the time')
         self.assertRegex(log, r'Takeover review, viosB: .* It is capped: it cannot borrow')
         self.assertRegex(log, r'for comparison only \(illustrative; not a recommendation\): combined \d+\.\d\d, match_larger \d+\.\d\d, independent \d+\.\d\d\. In force: independent\.')
