@@ -71,8 +71,25 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
         spec = importlib.util.spec_from_loader(loader.name, loader)
         module = importlib.util.module_from_spec(spec)
         loader.exec_module(module)
+        cls.module = module
         name_of = module.namer()
         cls.standby, cls.primary = name_of('SYSHA1'), name_of('SYSHA2')
+
+    def test_a_status_continued_below_its_row_is_read_whole(self):
+        # acc10: a capped LPAR whose status ran onto a second line was not counted as "not applicable".
+        table = ('LPARs of the Plan\n'
+                 '  LPAR    Pool  Installed  This cycle  Full    Status\n'
+                 '  vm_a    4     1.00 / 2   0.80 / 2    0.80 / 1  reduce entitlement; review: a VP increase\n'
+                 '                                                   under review; not applicable: cut protection\n'
+                 '                                                   (capped LPAR: it cannot borrow from the pool)\n'
+                 '  vm_b    4     1.00 / 2   1.00 / 2    1.00 / 2  no change\n'
+                 '  Not on the frame at the analysis end (1, not counted): vm_c.')
+        rows = self.module.table_rows(table, {'vm_a': 1, 'vm_b': 1})
+        self.assertEqual(sorted(rows), ['vm_a', 'vm_b'])
+        self.assertEqual(rows['vm_a'][1], 'reduce entitlement; review: a VP increase under review; not applicable: cut protection '
+                                          '(capped LPAR: it cannot borrow from the pool)')
+        self.assertEqual(rows['vm_b'][1], 'no change')                                         # the note after the table is not a continuation
+        self.assertEqual(rows['vm_a'][0].group(5), '0.80')
 
     @classmethod
     def tearDownClass(cls):
