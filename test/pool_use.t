@@ -26,7 +26,7 @@ for my $name (qw(_pool_use_findings _pool_use_resolve _pool_use_report _pool_qua
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n\n";
 }
-eval "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(max min);\nmy \$FLOAT_EPSILON = 1e-9;\n$code\n1;"
+eval "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(max min);\nmy \$FLOAT_EPSILON = 1e-9;\nour \$PLAN_LAYOUT = 0;\n$code\n1;"
     or die "harness eval failed: $@\n";
 
 # A pool accumulator as _exposure_evaluate_window keeps it.

@@ -179,8 +179,18 @@ class PoolReductionTest(unittest.TestCase):
 
     def test_the_candidate_is_an_observation_never_an_action(self):
         log = self.log['SYNPR']
-        self.assertIn('\nPool Reduction Candidates\n', log)
-        self.assertLess(log.index('\nPool Use\n'), log.index('\nPool Reduction Candidates\n'))
+        # The candidate is stated in the block of its pool, after the pool's measured use (v10 B9); the actions name it briefly.
+        import rationale_parts
+        pools = rationale_parts.section(log, 'Pools of the Plan')
+        self.assertNotIn('\nPool Reduction Candidates\n', log)
+        self.assertEqual(pools.count('    Reduction candidate, maximum '), log.count('    Reduction candidate, maximum '))
+        self.assertGreater(pools.count('    Reduction candidate, maximum '), 0)
+        for block in re.findall(r'(?ms)^  Pool \S+: .*?(?=^  Pool |\Z)', pools):
+            self.assertEqual(block.count('    Measured use'), 1, block[:60])
+            self.assertLess(block.index('    Measured use'), block.index('    Joint check'), block[:60])
+            self.assertLess(block.index('    Joint check'), block.index('    Reduc'), block[:60])
+        self.assertRegex(' '.join(rationale_parts.section(log, 'Recommended Actions').split()),
+                         r'Pool \d+: reduction candidate, maximum \d+ to \d+ processing units\. For planner review, not an instruction; its conditions are in the block of the pool')
         actions = log[log.index('Recommended Actions'):]
         numbered = [line for line in actions.splitlines() if re.match(r'\s*\d+\.\s', line)]
         self.assertFalse([line for line in numbered if 'reduction' in line.lower()], 'no reduction among the numbered actions')

@@ -129,8 +129,8 @@ class PowerHARoleTests(unittest.TestCase):
 
     def section(self):
         log = self.with_peer['log']
-        start = log.index('\nPowerHA Roles\n')
-        return ' '.join(log[start:log.index('\nEntitlement Totals\n')].split())
+        import rationale_parts
+        return ' '.join(rationale_parts.section(log, 'PowerHA Roles').split())
 
     def test_runs_succeed(self):
         for r in (self.with_peer, self.without):

@@ -66,9 +66,10 @@ def standard_log(root, cache, *flags):
         return fh.read(), p.stderr
 
 
-def section(text, title, until='\nRecommended Actions'):
-    start = text.index('\n' + title)
-    return text[start:text.index(until, start)]
+def section(text, title, until=None):
+    # One section of the rationale by its title (the sections are in their reading order, v10 B9).
+    import rationale_parts
+    return rationale_parts.section(text, title)
 
 
 def month(root, serial, key):

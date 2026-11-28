@@ -94,7 +94,9 @@ class PoolReconciliationTest(unittest.TestCase):
             '--no-cut-protection')
         log, = [p for p in (cls.root / 'output').glob('*.log') if 'state-based' in p.name]
         text = log.read_text()
-        cls.section = text[text.index('Pool reconciliation'):text.index('\n=====', text.index('Pool reconciliation'))]
+        # The shadow reports end where the next part of the rationale begins: a section banner or the detail of the LPARs.
+        begin = text.index('Pool reconciliation')
+        cls.section = text[begin:min(e for e in (text.find('\n=====', begin), text.find('\n-----', begin), len(text)) if e >= 0)]
         snap, = cls.cache.glob('.nfit.store/proposals/v1/state-based/*.json')
         cls.snapshot = snap
         cls.members = json.loads(snap.read_bytes())['members']

@@ -148,6 +148,14 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
         self.assertRegex(again.stdout, r'PowerHA nodes of %s outside the fixed standby policy \(1\):\n\s+vm_[0-9a-f]{6} \(cluster with vm_[0-9a-f]{6}\): role active \(inferred; configured auto, inferred active\)' % self.primary)
         self.assertIn('Result: all checks passed', again.stdout)
         self.assertIn('The workload supports fewer VPs; the previous limit came from preserving installed entitlement.', run.stdout)
+        # The reading order of each rationale and its plan (v10 B9).
+        report = run.stdout
+        self.assertIn('Rationale layout and the CPU and Pool Plan (rationale, CSV; counts only):', report)
+        for check in ('the plan stands before the detail of the LPARs, and Key Terminology after it', 'the summary counts the rows of the LPAR table',
+                      'after finalisation the plan states the cycle as final', 'the frame check in the rationale is the one made on the finalised plans',
+                      'each row of the LPAR table shows the entitlement and VPs of its CSV row',
+                      'each pool is explained once, in its block (measured use, joint check, reduction), and in no section of its own'):
+            self.assertEqual(len(re.findall(r'\[ok\] frame sys_[0-9a-f]{6}: %s' % re.escape(check), report)), 2, check)   # the two frames
         self.assertIn('Result: all checks passed', run.stdout)
 
     def test_a_fixed_figure_that_cannot_carry_the_workloads_vps_is_reported_as_not_applied(self):

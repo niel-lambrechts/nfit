@@ -201,8 +201,11 @@ class IntervalEvidenceTest(unittest.TestCase):
         self.assertIn('busy demand and pressure in pool 7 observed in', self.shifted.rows['vmA']['NFIT - Action'])
 
     def test_a_full_pool_is_counted_in_intervals(self):
-        self.assertRegex(self.coarse.log, r'(?m)^\s+7\s+4\s+[\d. ]+\s\d+ of the 15-minute intervals on \d days?$')
-        self.assertNotIn('(longest', self.coarse.log[self.coarse.log.index('\nPool Use\n'):self.coarse.log.index('Recommended Actions')])
+        import rationale_parts
+        pools = rationale_parts.section(self.coarse.log, 'Pools of the Plan')
+        self.assertRegex(' '.join(pools.split()), r'Pool 7: maximum 4; .*? Measured use \(cores\): median [\d.]+, P95 [\d.]+, P99 [\d.]+, peak [\d.]+; '
+                                                  r'at its maximum in \d+ of the 15-minute intervals on \d days?\.')
+        self.assertNotIn('(longest', pools)
         self.assertIn('Resolution: pool observations arrive every 15 minutes.', self.coarse.flat)
         self.assertIn('Pool reduction not assessed: 15-minute data can hide short peaks. Collect one-minute data.', self.coarse.flat)
 

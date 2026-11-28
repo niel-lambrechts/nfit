@@ -127,7 +127,9 @@ class StructuralFeasibilityTests(unittest.TestCase):
         return next(h for h in self.header if h.startswith(label + '-') and '_r' not in h)
 
     def section(self):
-        return self.log[self.log.index('\nPool and VP Checks\n'):]
+        # The CPU and Pool Plan and the role sections after it (the reading order of v10 B9).
+        import rationale_parts
+        return rationale_parts.plan(self.log)
 
     @staticmethod
     def flat(text):
@@ -175,7 +177,7 @@ class StructuralFeasibilityTests(unittest.TestCase):
         units = '%d' % POOL_SIZE if float(POOL_SIZE).is_integer() else '%.2f' % POOL_SIZE
         if proposed > POOL_SIZE + 0.005:
             self.assertIn(f'Pool {POOL_ID} - the proposed entitlements do not fit', s)
-            self.assertIn(f'{proposed:.2f} cores proposed against a pool maximum of {units} '
+            self.assertIn(f'{proposed:.2f} processing units proposed against a pool maximum of {units} '
                           f'(installed today {installed:.2f}; 4 LPARs analysed).', s)
             need = math.floor(proposed - 1e-9) + 1
             self.assertRegex(s, rf"Action: (Raise the pool maximum from {units} to at least \d+ processing units before this cycle's "
@@ -189,7 +191,8 @@ class StructuralFeasibilityTests(unittest.TestCase):
                 change = re.escape(f'{value - VMS[vm][0]:+.2f}')
                 self.assertRegex(raw, rf'{vm}\s+{re.escape(self.planning_profile(vm))}( \(default\))?\s+'
                                       rf'{VMS[vm][0]:.2f}\s+{value:.2f}\s+{change}')
-            actions = self.flat(self.log[self.log.index('Recommended Actions'):])
+            import rationale_parts
+            actions = self.flat(rationale_parts.section(self.log, 'Recommended Actions'))
             self.assertRegex(actions, rf"Pool {POOL_ID}: (Raise the pool maximum from {units} to at least|This cycle's changes fit within)")
             # The planning action of a member whose entitlement rises names the pool change it waits for.
             waiting = [vm for vm in members if 'the maximum of pool %s' % POOL_ID in self.rows[vm]['NFIT - Action']]
@@ -199,7 +202,7 @@ class StructuralFeasibilityTests(unittest.TestCase):
             for vm in waiting:
                 self.assertIn('(check licensing)', self.rows[vm]['NFIT - Action'])
         else:
-            self.assertIn(f'Pool {POOL_ID} - fits: {proposed:.2f} cores proposed against a maximum of {units}', s)
+            self.assertIn(f'Pool {POOL_ID} - fits: {proposed:.2f} processing units proposed against a maximum of {units}', s)
         self.assertNotIn('Pool 0 -', s)                        # the default pool is not assessed
 
     def test_current_cycle_pair_and_nfit_columns(self):
@@ -271,10 +274,11 @@ class StructuralFeasibilityTests(unittest.TestCase):
         """The Entitlement Totals section adds up the CSV: installed, NFIT - ENT
         and the planning-profile target, an LPAR without a result at its
         installed entitlement (v10 stage 3.1)."""
-        start = self.log.index('\nEntitlement Totals\n')
-        self.assertLess(self.log.index('\nPool and VP Checks\n'), start)
-        self.assertLess(start, self.log.index('\nRecommended Actions'))
-        text = self.log[start:self.log.index('\nRecommended Actions')]
+        import rationale_parts
+        # The reading order: the plan's summary, the actions, the frame with the totals, then the pools.
+        order = [self.log.index(t) for t in ('\nCPU and Pool Plan\n', '\nRecommended Actions', '\nEntitlement Totals\n', '\nPools of the Plan\n')]
+        self.assertEqual(order, sorted(order))
+        text = rationale_parts.section(self.log, 'Entitlement Totals')
         cents = lambda v: int(round(float(v) * 100))
         installed = cycle = target = 0
         for vm in VMS:
@@ -301,7 +305,8 @@ class StructuralFeasibilityTests(unittest.TestCase):
         rows = {vm: self.rows[vm] for vm in VIOS}
         own = [round(float(rows[vm]['P-99W1']), 2) for vm in VIOS]
         combined = sum(int(round(v * 100)) for v in own) / 100
-        section = self.log[self.log.index('\nVIOS Pairs\n'):self.log.index('\nEntitlement Totals\n')]
+        import rationale_parts
+        section = rationale_parts.section(self.log, 'VIOS Pairs')
         own_vps = 0                                            # the strategic VPs are in the rationale only
         for vm in VIOS:
             m = re.search(rf'(?m)^      {vm}\s+P-99W1\s+own target {float(rows[vm]["P-99W1"]):.2f} on (\d+) VPs?;', section)
@@ -345,7 +350,8 @@ class StructuralFeasibilityTests(unittest.TestCase):
         self.assertIn('--excel-formulas was retired', p.stderr)
 
     def test_terms_used_are_defined_in_the_terminology_reference(self):
-        reference = self.log[self.log.index('Key Terminology Reference'):self.log.index('\nPool and VP Checks\n')]
+        import rationale_parts
+        reference = rationale_parts.terminology(self.log)
         for term in ('Planning profile', 'Pool entitlement', 'Entitlement and', 'Recommended', 'rENT_Tactical',
                      'rVCPU_Tactical', 'VP reduction step', 'MaxCPU', 'Planning Profile', 'NFIT - ENT /', 'NFIT - Action',
                      '[POOL_SHORTFALL]', '[VP_MISMATCH]', 'Totals'):

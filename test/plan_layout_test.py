@@ -1,0 +1,192 @@
+"""The reading order of a rationale and its CPU and Pool Plan (v10 B9), through real runs.
+
+  standard   three LPARs in one pool (two VIOS, one ordinary): the plan comes first, then the role
+             sections, the detail of each LPAR, and Key Terminology last; no part marker is left;
+             the counts of the summary are those of the LPAR table; each row of the table is the
+             CSV row; a VIOS raised to its partner counts as an increase, not as a cut; the
+             per-LPAR block refers to the plan; the default pool is not said to be unassessed.
+  seasonal   a seasonal run saves no such plan: its sections keep their order, Key Terminology
+             moves to the end, and its checks no longer say findings are tagged in the CSV (D-020).
+
+The plan of a finalised planning cycle is tested in cycle_finalise_test.py.
+"""
+import csv
+import glob
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+import member_exposure_test as mx
+import rationale_parts as rp
+import vios_independent_test as vi
+import width_evidence_test as we
+
+
+@unittest.skipUnless(mx.perl_ready(), 'Perl modules required')
+class PlanLayoutTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp(prefix='plan-layout-')
+        os.makedirs(os.path.join(cls.root, 'etc'))
+        os.makedirs(os.path.join(cls.root, 'output'))
+        for prog in ('nfit', 'nfit-profile'):
+            shutil.copy(os.path.join(mx.REPO, prog), cls.root)
+        for name in mx.TRACKED_ETC:
+            src = os.path.join(mx.REPO, 'etc', name)
+            if os.path.exists(src):
+                shutil.copy(src, os.path.join(cls.root, 'etc', name))
+        open(os.path.join(cls.root, 'etc', 'nfit.seasonality.cfg'), 'w').close()
+        with open(os.path.join(cls.root, 'etc', 'nfit.vms.cfg'), 'w') as fh:
+            fh.write(vi.BASE)
+        saved = we.minute_of
+        we.minute_of = vi.minute_of
+        try:
+            cache = we.build(cls.root, 'SYNPL', vi.LPARS)
+        finally:
+            we.minute_of = saved
+        proc = subprocess.run(['perl', os.path.join(cls.root, 'nfit-profile'), '--nmondir', cache, '--runq-perc-behavior=match'],
+                              cwd=cls.root, capture_output=True, text=True, timeout=280)
+        assert proc.returncode == 0, proc.stderr[-1500:]
+        log, = [f for f in glob.glob(os.path.join(cls.root, 'output', '*.log')) if 'state-based' in f]
+        with open(log, encoding='utf-8') as fh:
+            cls.log = fh.read()
+        path, = [f for f in glob.glob(os.path.join(cls.root, 'output', '*.csv')) if 'state-based' in f and '.decisions.' not in f]
+        with open(path) as fh:
+            cls.rows = {r['VM']: r for r in csv.DictReader(fh)}
+        # The same analysis with -v: every clean result is listed.
+        for old in glob.glob(os.path.join(cls.root, 'output', '*')):
+            os.remove(old)
+        shutil.rmtree(os.path.join(cache, '.nfit.store', 'proposals'), ignore_errors=True)
+        proc = subprocess.run(['perl', os.path.join(cls.root, 'nfit-profile'), '--nmondir', cache, '--runq-perc-behavior=match', '-v'],
+                              cwd=cls.root, capture_output=True, text=True, timeout=280)
+        assert proc.returncode == 0, proc.stderr[-1500:]
+        log, = [f for f in glob.glob(os.path.join(cls.root, 'output', '*.log')) if 'state-based' in f]
+        with open(log, encoding='utf-8') as fh:
+            cls.log_v = fh.read()
+        path, = [f for f in glob.glob(os.path.join(cls.root, 'output', '*.csv')) if 'state-based' in f and '.decisions.' not in f]
+        with open(path) as fh:
+            cls.rows_v = {r['VM']: r for r in csv.DictReader(fh)}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def test_the_file_is_in_its_reading_order(self):
+        self.assertNotIn('\x01', self.log)                                             # no part marker is left
+        marks = ['nFit Profile Rationale Log', '\nIn this file: CPU and Pool Plan', '\nCPU and Pool Plan\n', '\nRecommended Actions',
+                 '\nDefault Pool and Frame Check\n', '\nEntitlement Totals\n', '\nPools of the Plan\n', '\nLPARs of the Plan (planning profile)\n',
+                 '\nEntitlement and VP Count\n', '\nEntitlement Cut Exposure\n', '\nCut Protection\n', '\nVP Width Evidence', '\nVIOS Pairs\n', '\nAdaptive Threshold Calculation',
+                 '\nKey Terminology Reference', "\nAnalysis for System 'SYNPL' completed at:"]
+        at = [self.log.index(m) for m in marks]
+        self.assertEqual(at, sorted(at), [m.strip() for m in marks])
+        for title in ('CPU and Pool Plan', 'Recommended Actions', 'Pools of the Plan', 'Key Terminology Reference', 'Cut Protection\n'):
+            self.assertEqual(self.log.count('\n' + title), 1, title)                   # each once
+        for title in ('Pool and VP Checks', 'Pool Use', 'Joint Check of Entitlement Reductions', 'Pool Reduction Candidates'):
+            self.assertNotIn('\n' + title + '\n', self.log, title)                     # a pool is explained in its block only
+        # The plan stands before the long detail: within the first hundred lines of the file.
+        self.assertLess(self.log[:self.log.index('\nCPU and Pool Plan\n')].count('\n'), 100)
+        self.assertGreater(self.log[:self.log.index('\nKey Terminology Reference')].count('\n'), 1000)
+        self.assertIn('Key Terminology (definitions and methodology), at the end of this file', ' '.join(self.log[:4000].split()))
+
+    def test_the_counts_of_the_summary_are_those_of_the_table(self):
+        summary = ' '.join(rp.section(self.log, 'CPU and Pool Plan').split())
+        table = rp.section(self.log, 'LPARs of the Plan')
+        rows = {m.group(1): m for m in re.finditer(r'^  (\S+)\s+(\S+)\s+(\S+) / (\d+)\s+(\S+) / (\d+)\s+(\S+) / (\d+)\s+(.*)$', table, re.M) if m.group(1) in self.rows}
+        self.assertEqual(sorted(rows), ['app', 'viosA', 'viosB'])
+        self.assertIn('model state-based; 3 LPARs analysed. Not part of a planning cycle.', summary)
+        counted = re.search(r'entitlement raised on (\d+), reduced on (\d+), unchanged on (\d+); VPs added on (\d+), removed on (\d+), unchanged on (\d+)\. '
+                            r'Held (\d+); for review (\d+); with evidence not assessed (\d+)\.', summary)
+        self.assertIsNotNone(counted, summary)
+        status = {vm: m.group(9) for vm, m in rows.items()}
+        up = sum(1 for m in rows.values() if float(m.group(5)) > float(m.group(3)) + 0.005)
+        down = sum(1 for m in rows.values() if float(m.group(5)) < float(m.group(3)) - 0.005)
+        more = sum(1 for m in rows.values() if int(m.group(6)) > int(m.group(4)))
+        fewer = sum(1 for m in rows.values() if int(m.group(6)) < int(m.group(4)))
+        self.assertEqual([int(v) for v in counted.groups()],
+                         [up, down, 3 - up - down, more, fewer, 3 - more - fewer, sum('held' in s for s in status.values()),
+                          sum('review:' in s for s in status.values()), sum('not assessed:' in s for s in status.values())])
+        self.assertEqual((up, down), (1, 2))                                           # the VIOS raised to its partner is an increase, not a cut
+        self.assertIn('User-defined pools: 1; maximum holds on 1, short on 0; reduction candidates for review 1.', summary)
+        self.assertRegex(summary, r'Shared-capacity check: not assessed \(no LPAR of the default pool reports the shared capacity of the frame\)\. Scope: ')
+        self.assertNotIn('can be configured', summary)                                # a check with a scope, never that verdict
+        # Each row is the CSV row.
+        for vm, m in rows.items():
+            self.assertEqual((m.group(5), m.group(6)), (self.rows[vm]['NFIT - ENT'], self.rows[vm]['NFIT - VCPU']), vm)
+            self.assertEqual((float(m.group(3)), m.group(4)), (float(self.rows[vm]['Current - ENT']), self.rows[vm]['Current - VCPU']), vm)
+        self.assertRegex(status['viosB'], r'^raise entitlement; VIOS, match_larger with viosA$')
+        self.assertRegex(status['viosA'], r'^reduce entitlement and VPs; more in later cycles; VIOS, match_larger with viosB$')
+        total = sum(float(r['NFIT - ENT']) for r in self.rows.values())
+        self.assertIn('installed 4.50, this cycle %.2f, full recommendation' % total, summary)
+
+    def test_the_detail_refers_to_the_plan_and_nothing_contradicts_it(self):
+        self.assertIn('Frame, pool and role checks    : see CPU and Pool Plan (LPARs of the Plan) for the resolved recommendation of the planning profile', self.log)
+        checks = ' '.join(rp.section(self.log, 'Entitlement and VP Count').split())
+        self.assertNotIn('the default pool (0) is not assessed', self.log)
+        self.assertIn('are also tagged in the CSV (VM_Comments) as [POOL_SHORTFALL] and [VP_MISMATCH].', checks)   # a standard run writes the tags
+
+    def test_each_pool_is_explained_in_one_block(self):
+        pools = rp.section(self.log, 'Pools of the Plan')
+        blocks = re.findall(r'(?ms)^  Pool (\S+): (.*?)(?=^  Pool |^  Default pool |\Z)', pools)
+        self.assertEqual([b[0] for b in blocks], ['20'])
+        block = ' '.join(blocks[0][1].split())
+        self.assertRegex(block, r'^maximum 32; 3 LPARs; entitlements 4\.50 installed, \d\.\d\d this cycle, \d\.\d\d full\. The maximum holds: \d+ needed this cycle, '
+                                r'\d+ for the full recommendation\. Measured use \(cores\): median [\d.]+, P95 [\d.]+, P99 [\d.]+, peak [\d.]+; never at its maximum\. '
+                                r'Joint check: 2 entitlement reductions replayed together, evidence complete; no contested minute observed for them; no exposure this cycle '
+                                r'or at the full recommendation, in or outside profile hours\. Reduction candidate, maximum 32 to \d+ processing units\.')
+        # The pool is named in no other section of the plan but the actions, which refer to its block.
+        elsewhere = rp.plan(self.log).replace(pools, '').replace(rp.section(self.log, 'Recommended Actions'), '')
+        self.assertNotRegex(elsewhere, r'(?m)^\s*Pool 20\b')
+        # The methods are in Key Terminology, not in the plan.
+        self.assertNotIn('It is not a simulation of how PowerVM dispatches', rp.plan(self.log))
+        self.assertIn('Protected level (measured by cut protection in profile hours), against the final figures:', rp.section(self.log, 'LPARs of the Plan'))
+
+    def test_clean_results_are_counted_and_listed_with_v(self):
+        # Without -v: a reduction with no objection, a cut with no pool competition and an LPAR with nothing observed near a
+        # width are counted. What was not evaluated is never among them: it keeps its line.
+        exposure, protection, width = (rp.section(self.log, t) for t in ('Entitlement Cut Exposure', 'Cut Protection', 'VP Width Evidence'))
+        self.assertIn('  No objection from the pool evidence: 3 reductions (the detail of each at -v).', exposure)
+        self.assertNotIn(': reduce entitlement from', exposure)
+        self.assertIn('No pool competition observed for 2 (listed at -v).', ' '.join(protection.split()))
+        self.assertNotIn('no pool competition observed (', protection)
+        self.assertIn('viosB P-99W1: 1.00 -> 0.50; not evaluated: no current uncapped shared-pool state.', protection)     # not assessed is not clean
+        self.assertIn('Fewer VPs proposed, with no minute observed near the installed or a proposed width: 2 LPARs (their lines at -v).', width)
+        self.assertIn('viosB (capped at 1.00, 2 VPs', width)                           # a capped LPAR keeps its lines
+        self.assertNotIn('    app (4 VPs', width)
+        # With -v every block is written, and no figure differs.
+        exposure_v, protection_v, width_v = (rp.section(self.log_v, t) for t in ('Entitlement Cut Exposure', 'Cut Protection', 'VP Width Evidence'))
+        self.assertEqual(len(re.findall(r'(?m)^  \S+: reduce entitlement from [\d.]+ to [\d.]+ processing units \(', exposure_v)), 3)
+        self.assertNotIn('the detail of each at -v', exposure_v)
+        self.assertEqual(protection_v.count('no pool competition observed ('), 2)
+        self.assertIn('    app (4 VPs', width_v)
+        self.assertNotIn('their lines at -v', width_v)
+        self.assertEqual(self.rows_v, self.rows)
+        self.assertGreater(rp.plan(self.log_v).count('\n'), rp.plan(self.log).count('\n'))
+        # The summary, the pool blocks and the LPAR table are the same with and without -v.
+        for title in ('CPU and Pool Plan', 'Pools of the Plan', 'LPARs of the Plan'):
+            self.assertEqual(rp.section(self.log_v, title), rp.section(self.log, title), title)
+
+    def test_a_seasonal_run_keeps_its_order_with_key_terminology_last(self):
+        import event_window_vios_test as ev
+        fixture = mx.MemberExposureTests
+        fixture.roots = []
+        try:
+            log = ev.EventWindowViosTests.seasonal.__func__(type('Run', (), {'fixture': fixture}), '')['log']
+        finally:
+            fixture.tearDownClass()
+        self.assertNotIn('\x01', log)
+        self.assertNotIn('\nCPU and Pool Plan\n', log)
+        order = [log.index(m) for m in ('nFit Profile Rationale Log', '\nIn this file: the detail of each LPAR; Key Terminology', '\nPool and VP Checks\n',
+                                         '\nKey Terminology Reference', '\nAnalysis for System')]
+        self.assertEqual(order, sorted(order))
+        checks = ' '.join(rp.section(log, 'Pool and VP Checks').split())
+        self.assertIn('They change no figure in the CSV. ', checks)
+        self.assertNotIn('tagged in the CSV', checks)                                  # D-020: a seasonal run writes no such tags
+        self.assertIn('the default pool (0) is not assessed.', checks)                 # no frame check in a seasonal run
+        self.assertNotIn('Frame, pool and role checks', log)
+
+
+if __name__ == '__main__':
+    unittest.main()

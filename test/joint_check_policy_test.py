@@ -183,7 +183,9 @@ class JointCheckPolicyTest(unittest.TestCase):
         self.assertNotIn('pendingRole', self.provisional['members']['quiet'])         # a fixed standby is final at analysis
         # Nothing on this frame waits for the cycle (a fixed standby does not depend on its primary's plan): the
         # frame is final as analysed, and its outputs and plan, with the exception and the missing evidence, stand.
-        self.assertEqual(self.done['written'], {})
+        # Of its outputs the rationale alone is refreshed, so that its plan states the cycle as final (v10 B9).
+        self.assertEqual([sorted(k.rsplit('.', 1)[-1] for k in w['outputs']) for w in self.done['written'].values()], [['log']])
+        self.assertTrue(all('final' not in w for w in self.done['written'].values()))
         self.assertNotIn('Cycle Finalisation (planning cycle', self.log)
 
     def test_the_frame_check_reports_measured_use_and_the_known_takeover(self):

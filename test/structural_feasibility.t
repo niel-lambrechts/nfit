@@ -24,7 +24,7 @@ my @names = qw(
     _assess_ent_vp_pair _assess_pool_entitlement_feasibility
     _structural_shown_value _structural_tactical_vp _describe_ent_vp_pair
     _collect_structural_findings _structural_csv_tags
-    _log_structural_feasibility _resolve_vm_tier_pattern_policy
+    _log_structural_feasibility _structural_pool_lines _resolve_vm_tier_pattern_policy
     _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _log_recommended_actions
     _structural_planning_profile _lpar_role_hint _entitlement_totals _log_entitlement_totals _ha_standby_target
     _cycle_provisional_note
@@ -51,6 +51,8 @@ our \$STRUCTURAL_ENT_TOLERANCE = $tolerance;
 our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1';
 our \$MISSION_CRITICAL_PROFILE_NAME = 'P-99W1';
 our \$verbose = 0;
+our \$apply_seasonality_event;     # undef: a standard run
+our \$PLAN_LAYOUT = 0;              # the checks as a section of their own
 } . $code . "\n1;\n";
 eval $harness or die "harness eval failed: $@\n";
 
@@ -226,12 +228,12 @@ is($summary->{WidthMismatches}, 1, 'one LPAR with a width mismatch on its planni
 is($summary->{OrderNotes}, 1, 'one LPAR with an order-of-change note on its planning profile');
 
 like($buffer, qr/^Pool and VP Checks$/m, 'section heading written');
-like($buffer, qr/Pool 25 - the proposed entitlements do not fit\n\s+8\.20 cores proposed against a pool maximum of 7 \(installed today 6\.50; 4 LPARs analysed\)\./,
+like($buffer, qr/Pool 25 - the proposed entitlements do not fit\n\s+8\.20 processing units proposed against a pool maximum of 7 \(installed today 6\.50; 4 LPARs analysed\)\./,
     'pool verdict with proposed, maximum, installed and members (2.60 + 2.83 + 1.72 configured G1 + 1.05)');
 # No current-cycle pair in this map: this cycle keeps the installed entitlements, so only the targets need the pool.
 like(flat($buffer), qr/Action: This cycle's changes fit within the maximum of 7\. The targets need at least 9 processing units: raise the pool maximum before the later increases\. Confirm the pool's reserved capacity and check licensing\./,
     'shortfall action: the pool is raised to a whole-unit maximum that holds the targets; the members are not reduced');
-like(flat($buffer), qr/Structural minimum of the pool maximum: 7 processing units for this cycle's entitlements \(6\.50 cores\), 9 for the targets \(8\.20 cores\)\. Reserve not included\./,
+like(flat($buffer), qr/Structural minimum of the pool maximum: 7 processing units for this cycle's entitlements \(6\.50\), 9 for the full recommendation \(8\.20\)\. Reserve not included\./,
     'the structural minimum is given for this cycle and for the targets');
 unlike($buffer, qr/defer|TIER choice/, 'no member is asked to defer or to take a lower tier to fit the pool');
 like($buffer, qr/lparC\s+G1-99W5\s+1\.50\s+1\.72\s+\+0\.22\s+Yes/, 'configured TIER selects the planning profile');
@@ -268,9 +270,9 @@ $summary = UUT::_log_structural_feasibility($log, \%map2, [qw(f1 f2 c1 c2 t1 t2 
 close $log;
 is($summary->{PoolsAssessed}, 3, 'three pools assessed');
 is($summary->{PoolShortfalls}, 1, 'only the pool above its ceiling is a shortfall');
-like($buffer, qr/Pool 34 - fits: 5\.00 cores proposed against a maximum of 6 \(installed today 5\.00; 2 LPARs analysed\)\.\n    Pool 40/,
+like($buffer, qr/Pool 34 - fits: 5\.00 processing units proposed against a maximum of 6 \(installed today 5\.00; 2 LPARs analysed\)\.\n    Pool 40/,
     'a pool that fits is reported on one line with no member table');
-like($buffer, qr/Pool 12 - no verdict: its LPARs report different maximums \(5, 7\)\.\n\s+2\.00 cores proposed .*Confirm the pool maximum on the HMC\./,
+like($buffer, qr/Pool 12 - no verdict: its LPARs report different maximums \(5, 7\)\.\n\s+2\.00 processing units proposed .*Confirm the pool maximum on the HMC\./,
     'conflicting pool sizes are reported without a verdict');
 like(flat($buffer), qr/Pool 40 - the proposed entitlements do not fit.*?The targets need at least 3 processing units: raise the pool maximum before the later increases\./,
     'a shortfall is answered by the pool increase, whatever a lower tier would total');
@@ -279,7 +281,7 @@ like(flat($buffer), qr/w1 \(G3-95W15\): The proposed 0\.47 cores is too little f
 unlike($buffer, qr/Reduce VPs to 9/, 'no VP cut beyond the VP recommendation is proposed');
 is($summary->{WidthMismatches}, 1, '  and is counted');
 
-like($buffer, qr/PowerVM needs 0\.05 to 1\.00 cores of entitlement per VP\./, 'the per-VP range is stated');
+like($buffer, qr/PowerVM needs 0\.05 to 1\.00 processing units of entitlement per VP\./, 'the per-VP range is stated');
 like($buffer, qr/Reserved pool capacity and\n\s+LPARs outside this analysis are not counted/, 'what a fit leaves out is stated');
 
 # --- The pool plan, part 1: structural minimum and order of change ------------------

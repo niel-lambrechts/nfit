@@ -253,7 +253,11 @@ class CutProtectionTest(unittest.TestCase):
     def test_pool_use_and_the_trial_increase(self):
         # One day: pool 7 was at its maximum on that day only, which is too seldom to act on.
         log, text = self.standard()
-        self.assertIn('\nPool Use\n', log)
+        # The measured use of a pool is stated in its block of the plan (v10 B9).
+        self.assertIn('\nPools of the Plan\n', log)
+        self.assertNotIn('\nPool Use\n', log)
+        self.assertRegex(' '.join(log.split()), r'Pool 7: maximum 4; \d LPARs?; entitlements [\d.]+ installed, [\d.]+ this cycle, [\d.]+ full\. .*? Measured use \(cores\): '
+                         r'median [\d.]+, P95 [\d.]+, P99 [\d.]+, peak [\d.]+; at its maximum for \d+ minutes? on 1 day \(longest \d+\)\. Too seldom to act on\.')
         self.assertRegex(log, r'Pool 7 was at its maximum of 4 in \d+ minutes on 1 day: too seldom to act on\.')
         self.assertNotIn('trial increase of the pool', log + text)
         # Two days: it recurs, and vmA had busy work above its entitlement while it was full.

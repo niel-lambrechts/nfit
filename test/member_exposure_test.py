@@ -544,7 +544,7 @@ class MemberExposureTests(unittest.TestCase):
     def test_rationale_reports_the_exact_cut_and_leaves_the_csv_unchanged(self):
         plain = self.run_profile(self.root, '--no-cut-protection')
         csv_plain = self.latest(self.root, '.csv')
-        with_option = self.run_profile(self.root, '--pool-exposure', '--no-cut-protection')
+        with_option = self.run_profile(self.root, '--pool-exposure', '--no-cut-protection', '-v')    # -v: the block of every reduction
         csv_option = self.latest(self.root, '.csv')
         with open(csv_plain) as fh:
             plain_rows = fh.read().splitlines()
@@ -556,7 +556,7 @@ class MemberExposureTests(unittest.TestCase):
         with open(self.latest(self.root, '.log'), encoding='utf-8') as fh:
             log = fh.read()
         section = log[log.index('Entitlement Cut Exposure\n'):]
-        hit = re.search(r'\n  vmA: reduce entitlement from 2\.00 to ([0-9.]+) cores \((\S+), [^)]*\)\n', section)
+        hit = re.search(r'\n  vmA: reduce entitlement from 2\.00 to ([0-9.]+) processing units \((\S+), [^)]*\)\n', section)
         self.assertIsNotNone(hit, section[:1500])
         proposed = float(hit.group(1))
         self.assertLess(proposed, 2.0)
@@ -578,13 +578,14 @@ class MemberExposureTests(unittest.TestCase):
             self.assertNotIn(jargon, section.split('Recommended Actions')[0].split('Key Terminology')[0])
 
     def test_advisory_needs_newly_exposed_busy_scarcity_and_competition(self):
-        self.run_profile(self.root, '--pool-exposure', '--no-cut-protection')
+        # -v: the block of every reduction, also of those the pool evidence does not object to (counted without it, v10 B9).
+        self.run_profile(self.root, '--pool-exposure', '--no-cut-protection', '-v')
         with open(self.latest(self.root, '.log'), encoding='utf-8') as fh:
             log = fh.read()
         section = log[log.index('Entitlement Cut Exposure\n'):]
         advised = []
         for vm in ('vmA', 'vmB', 'vmS'):
-            hit = re.search(r'\n  ' + vm + r': reduce entitlement from ([0-9.]+) to ([0-9.]+) cores \((\S+), [^)]*\)\n', section)
+            hit = re.search(r'\n  ' + vm + r': reduce entitlement from ([0-9.]+) to ([0-9.]+) processing units \((\S+), [^)]*\)\n', section)
             self.assertIsNotNone(hit, vm)
             installed, proposed = float(hit.group(1)), float(hit.group(2))
             ref = reference(vm, self.populations[hit.group(3)], [proposed, installed])

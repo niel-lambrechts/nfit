@@ -90,9 +90,9 @@ class PoolStoreTests(unittest.TestCase):
         assert logs, os.listdir(os.path.join(root, 'output'))
         with open(logs[0], encoding='utf-8') as fh:
             text = fh.read()
-        start = text.index('\nEntitlement Cut Exposure')
-        end = text.index('\nRecommended Actions', start)
-        return text[start:end]
+        import rationale_parts
+        return rationale_parts.sections(text, 'Entitlement Cut Exposure', 'Cut Protection', 'Joint Check of Entitlement Reductions', 'Pool Use',
+                                        'Pool Reduction Candidates', 'VP Width Evidence')
 
     def pool_parts(self, month):
         keep = ('PoolHistory', 'MemberExposure')

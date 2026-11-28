@@ -145,13 +145,22 @@ class CycleFinaliseTests(unittest.TestCase):
         # The provisional plan stays in the cycle as it was registered.
         with gzip.open(os.path.join(root, 'cycle', 'plans', plan['cycle']['provisionalPlan'] + '.json.gz'), 'rt') as fh:
             self.assertEqual(json.load(fh)['cycle']['state'], 'provisional')
-        # The rationale: one block, after the analysis, naming the same pair.
+        # The rationale: one block, after the summary of the plan (v10 B9), naming the same pair.
         rationale = P.text(files['rationale'])
         self.assertEqual(rationale.count('Cycle Finalisation (planning cycle %s)' % done['cycle']), 1)
-        block = rationale[rationale.index('Cycle Finalisation (planning cycle'):]
-        self.assertIn('they replace the provisional figures above', block)
+        begin = rationale.index('Cycle Finalisation (planning cycle')
+        block = rationale[begin:rationale.index('[End of Cycle Finalisation]') + len('[End of Cycle Finalisation]')]
+        self.assertIn('they replace the provisional', block)
         self.assertRegex(block, r'hanodeA: \S+ / \d+ provisional, now %s / %s\.' % (row['NFIT - ENT'], row['NFIT - VCPU']))
-        self.assertTrue(block.rstrip().endswith('[End of Cycle Finalisation]'))
+        self.assertLess(rationale.index('\nCPU and Pool Plan\n'), begin)
+        self.assertLess(begin, rationale.index('\nRecommended Actions'))
+        # The plan itself is made again from the final plan: it states the cycle as final and carries the final pair.
+        import rationale_parts
+        summary_block = rationale_parts.section(rationale, 'CPU and Pool Plan')
+        self.assertIn('Planning cycle %s: final.' % done['cycle'], ' '.join(summary_block.split()))
+        self.assertNotIn('provisional until the cycle is finalised', rationale_parts.plan(rationale).split('Cycle Finalisation')[0])
+        self.assertRegex(rationale_parts.section(rationale, 'LPARs of the Plan'),
+                         r'\n  hanodeA\s+\S+\s+\S+ / \d+\s+%s / %s\s' % (row['NFIT - ENT'], row['NFIT - VCPU']))
         # The summary: each frame on its own, with what the registration and the block state.
         rows = {r['Frame']: r for r in summary(root)}
         self.assertEqual(set(rows), {'SYSHA1', 'SYSHA2'})
@@ -213,15 +222,47 @@ class CycleFinaliseTests(unittest.TestCase):
         self.assertEqual(finalise(root).returncode, 0)
         self.assertEqual({name: P.text(os.path.join(cycle, name), 'rb') for name in before}, before)
 
+    def test_the_plan_of_every_frame_is_final_after_finalisation(self):
+        # v10 B9: no rationale of the cycle still calls its plan provisional, also on the frame where no figure changed;
+        # the frame check of each is the one made on the finalised plans, as in the footprint.
+        import rationale_parts
+        root = self.roots['primary_first']
+        cycle_id = P.load(os.path.join(root, 'cycle', 'finalised.json'))['cycle']
+        for serial in ('SYSHA1', 'SYSHA2'):
+            rationale = P.text(outputs(root, serial)['rationale'])
+            summary_block = ' '.join(rationale_parts.section(rationale, 'CPU and Pool Plan').split())
+            self.assertIn('Planning cycle %s: final.' % cycle_id, summary_block, serial)
+            self.assertNotIn('provisional until the cycle is finalised', summary_block, serial)
+            frame = ' '.join(rationale_parts.section(rationale, 'Default Pool and Frame Check').split())
+            self.assertIn('Made on the finalised plan of the planning cycle.', frame, serial)
+            self.assertNotIn('The planning cycle makes it again on the finalised plans.', rationale, serial)
+            self.assertEqual(rationale.count('\nCPU and Pool Plan\n'), 1, serial)
+            self.assertEqual(rationale.count('\nDefault Pool and Frame Check\n'), 1, serial)
+            self.assertEqual(rationale.count('\nLPARs of the Plan (planning profile)\n'), 1, serial)
+            self.assertNotIn('\x01', rationale)
+            pools = rationale_parts.section(rationale, 'Pools of the Plan')
+            default = re.search(r'(?ms)^  Default pool \(0\): .*', pools)
+            self.assertIsNotNone(default, serial)                                     # the fixture's LPARs are in the default pool
+            self.assertIn('    Joint check', default.group(0), serial)                # its joint check is stated with the pools
+        self.assertNotIn('Cycle Finalisation (planning cycle', P.text(outputs(root, 'SYSHA2')['rationale']))   # no figure of that frame changed
+        # The footprint leads with the frames and what needs attention.
+        footprint = P.text(os.path.join(root, 'cycle', 'cycle-footprint.txt'))
+        self.assertIn('Frames and what needs attention (entitlement in processing units; balance = shared capacity less the entitlements):', footprint)
+        self.assertRegex(footprint, r'\n  SYSHA1\s+\d+\s+\d+\.\d\d\s+\d+\.\d\d\s+\d+\.\d\d\s+[+-]\d+\.\d\d  none\n')
+
     def test_a_second_finalisation_changes_nothing(self):
         root = self.roots['primary_first']
         before = {serial: hashes(root, serial) for serial in ('SYSHA1', 'SYSHA2')}
         recorded = P.load(os.path.join(root, 'cycle', 'finalised.json'))['written']
-        self.assertEqual(set(recorded), {'SYSHA1.state-based'})                       # only the frame with a standby is rewritten
+        # The frame with a standby is rewritten; of the other frame the rationale alone, whose plan states the cycle as final (v10 B9).
+        self.assertEqual(set(recorded), {'SYSHA1.state-based', 'SYSHA2.state-based'})
         self.assertEqual(sorted(recorded['SYSHA1.state-based']['outputs'].values()), sorted(before['SYSHA1'].values()))
         registered = {o['kind']: o['sha256'] for o in P.registration(root, 'SYSHA1')['outputs']}
         self.assertNotEqual(registered['csv'], before['SYSHA1']['csv'])               # the row was replaced
-        self.assertEqual({o['kind']: o['sha256'] for o in P.registration(root, 'SYSHA2')['outputs']}, before['SYSHA2'])
+        other = {o['kind']: o['sha256'] for o in P.registration(root, 'SYSHA2')['outputs']}
+        self.assertEqual({k: v for k, v in other.items() if k != 'rationale'}, {k: v for k, v in before['SYSHA2'].items() if k != 'rationale'})
+        self.assertEqual(list(recorded['SYSHA2.state-based']['outputs'].values()), [before['SYSHA2']['rationale']])
+        self.assertNotIn('final', recorded['SYSHA2.state-based'])
         summary_before = P.text(os.path.join(root, 'cycle', 'cycle-summary.csv'), 'rb')
         again = finalise(root)
         self.assertEqual(again.returncode, 0, again.stderr[-800:])

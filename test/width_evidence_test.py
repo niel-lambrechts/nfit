@@ -131,8 +131,8 @@ class WidthEvidenceTest(unittest.TestCase):
         plan, = glob.glob(os.path.join(bare, '.nfit.store', 'proposals', 'v1', 'state-based', '*.json'))
         with open(plan) as fh:
             cls.bare = json.load(fh)['members']['rose']
-        start = cls.log.index('\nVP Width Evidence (planning profile of each LPAR)\n')
-        cls.section = re.sub(r'\s+', ' ', cls.log[start:cls.log.index('\nRecommended Actions', start)])
+        import rationale_parts
+        cls.section = re.sub(r'\s+', ' ', rationale_parts.section(cls.log, 'VP Width Evidence (planning profile of each LPAR)'))
 
     @classmethod
     def tearDownClass(cls):
