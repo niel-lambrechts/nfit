@@ -18,7 +18,7 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $name (qw(_pool_whole_units _pool_reduction_members _pool_reduction_candidate _pool_reduction_text _exposure_tolerance _pool_units_text))
+for my $name (qw(_pool_whole_units _pool_reduction_members _pool_reduction_candidate _pool_reduction_text _pool_reduction_parts _exposure_tolerance _pool_units_text))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";

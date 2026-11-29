@@ -35,7 +35,7 @@ my $code = '';
 foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_plan_mismatch _ha_target_of_member _ha_standby_target
                      _ha_standby_action _resolve_current_cycle_pair _ceil_ratio _current_cycle_action_text _coarse_note_text
                      _coarse_review_text _coarse_review_advisories _coarse_review_action _assess_pool_entitlement_feasibility
-                     _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
+                     _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
                      _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
                      _plain_day _historic_action _cycle_membership
@@ -259,7 +259,7 @@ is($fp->{assessment}, 'the full requirement exceeds it by 1.50', 'an excess is n
 $fp = UUT::_cycle_footprint_frame($frame->({ status => 'conflict', reporters => 2, values => { 6 => 1, 8 => 1 } }));
 is_deeply([ $fp->{assessment}, $fp->{uncommitted} ], [ 'not assessed: the default-pool LPARs report different shared capacities (6 by 1, 8 by 1)', undef ], 'a conflict is not assessed');
 $fp = UUT::_cycle_footprint_frame($frame->(undef));
-like($fp->{assessment}, qr/^not assessed: no LPAR of the default pool reports the shared capacity of the frame$/, 'no capacity in the saved plan: not assessed');
+like($fp->{assessment}, qr/^not assessed: no LPAR of the default Shared Processor Pool reports the shared capacity of the managed system$/, 'no capacity in the saved plan: not assessed');
 
 my $good = UUT::_cycle_footprint_frame($frame->({ status => 'agreed', processors => 8, reporters => 1, values => { 8 => 1 } }));
 my %groups;
@@ -268,16 +268,16 @@ my ($frames, $pools, $text) = UUT::_cycle_footprint_lines('C1', [
     { model => 'state-based', frame => 'FB', state => 'standbys unresolved', lpars => 4, totals => \%groups, resolved => 1, unresolved => 2, footprint => $good },
     { model => 'state-based', frame => 'FC', state => 'not analysed' } ], [ 'Planning cycle C1: INCOMPLETE' ]);
 my $all = join("\n", @$text);
-is($text->[0], 'Planning cycle C1: INCOMPLETE', 'the footprint opens with the completeness of the cycle');
+is_deeply([ @{$text}[0, 1] ], [ 'Estate Processor Allocation Plan', 'Planning cycle C1: INCOMPLETE' ], 'the footprint opens with its title and the completeness of the cycle');
 like($all, qr/Model: hybrid-state-decay \(primary view\)\n-+\n  Not analysed in this cycle\.\n.*Model: state-based\n/s, 'hybrid-state-decay comes first, and says so when it was not analysed');
 like($all, qr/^  FA\s+4\s+5\.00\s+6\.00\s+7\.00\s+9\/10\/8\s+final$/m, 'a frame: installed, this cycle and full, in the order of every other table');
-like($all, qr/^  Frame\s+LPARs\s+Installed\s+This cycle\s+Full\s+VPs \(I\/C\/F\)\s+State$/m, 'and the columns are named so');
+like($all, qr/^  Managed System\s+LPARs\s+Current EC\s+Cycle EC\s+Target EC\s+VP \(Cur\/Cyc\/Tgt\)\s+State$/m, 'and the columns are named so');
 like($all, qr/of which VIOS\s+1\s+1\.00\s+1\.50\s+2\.00/, 'VIOS shown as part of the frame, not added to it');
-like($all, qr/Standbys across frames: 1 set, 2 UNRESOLVED/, 'unresolved standbys are stated on their frame');
+like($all, qr/Standbys across managed systems: 1 set, 2 UNRESOLVED/, 'unresolved standbys are stated on their frame');
 like(join(' ', map { s/^\s+//r } @$text), qr/Not counted: 1 LPAR last sampled before the analysis end \(48 days earlier\), installed entitlement 19\.00\. It is marked \[HISTORIC\] in the CSV: its figures are a record, not an action for this frame\. Of these, 0 moved to another frame analysed and 1 is seen on no other frame analysed \(not confirmed as moved or removed\)\./, 'the LPAR that left is named as not counted');
 like($frames->[1], qr/,"9","10","8","1","0","19\.00","0",/, 'frame file: LPARs that left (and how many are confirmed as moved), their installed entitlement, and LPARs on two frames');
 like($all, qr/^  FC\s+not analysed$/m, 'an expected frame that was not analysed is listed without figures');
-like(($all =~ s/\s+/ /gr), qr/Frames analysed\s+10\.00\s+12\.00\s+14\.00\s+\(2 frames analysed; a sum of entitlements, not a capacity statement\)/, 'the sum over frames is labelled as no capacity statement');
+like(($all =~ s/\s+/ /gr), qr/Managed systems analysed\s+10\.00\s+12\.00\s+14\.00\s+\(2 analysed; a sum of EC, not a capacity statement\)/, 'the sum over frames is labelled as no capacity statement');
 unlike($all =~ s/minutes? without spare capacity//gr, qr/\bfits\b|procure|consolidat|spare/i, 'no fit, procurement, consolidation or spare-capacity wording (the measured minutes without spare capacity aside)');
 is(scalar(@$frames), 4, 'frame file: a header and one row per frame of the model');
 is(scalar(@$pools), 5, 'pool file: each pool of each analysed frame on its own row');
@@ -364,9 +364,9 @@ like($pool_csv->[0], qr/"Status","Reduction Verdict","Reduction Pool Size","Take
 my ($pool_row) = grep { /,"FA","7",/ } @$pool_csv;
 like($pool_row, qr/,"candidate","4","4","2","","reduce the members' entitlements first: installed they total 7\.00, so the maximum cannot go below 7 until then; confirm the pool reserve/,
      'the row keeps eligibility (no reason) apart from the prerequisites');
-like(join(' ', map { s/^\s+//r } @$fp_text), qr/Pool 7 +maximum 12 .*: holds this cycle and the full requirement; reduction candidate for review: to 4, on conditions Pool reductions: for review, never an instruction\. The conditions and the reasons are in Pools of the Plan in the rationale of each frame, and in cycle-pools\.csv/,
+like(join(' ', map { s/^\s+//r } @$fp_text), qr/FA \| Shared Processor Pool 7 \| maximum: 12 \| .* \| holds this cycle and the full requirement \| reduction review: candidate, to 4, on conditions Reduction reviews are for the planner, never an instruction\. The conditions and the reasons are in 2\. Shared Processor Pool Plan of each rationale, and in cycle-pools\.csv/,
      'cycle-footprint.txt carries the candidate as a review item, in one line, and says where its conditions are');
-like(join(' ', map { s/^\s+//r } @$fp_text), qr/Known single-takeover check: 1 standby, requirement known for 1; largest increment 1\.80 this cycle, 1\.80 at the full recommendation\. The whole check: Default Pool and Frame Check, in the rationale of this frame\./,
+like(join(' ', map { s/^\s+//r } @$fp_text), qr/Takeover check +: known single takeover; standby: 1; requirement known for: 1; largest increment this cycle: 1\.80.*, at target: 1\.80.* Detail +: 1\.3 Shared Capacity Summary, in the rationale of this managed system/,
      'cycle-footprint.txt states the frame check in a few lines and refers to the rationale for the whole');
 # A plan without pool evidence: the footprint is as before.
 my $plain_fp = UUT::_cycle_footprint_frame({ window => { end => '2026-10-31' }, members => $pool_doc->({ poolMember => { pool_id => 7, pool_cpu => 12, current_ent => 3 } })->{members} });
@@ -575,10 +575,11 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     SKIP:
     {
         skip 'no user-defined pool in this fixture', 3 unless (defined $pool_id);
-        like($once, qr/\n  Pool \Q$pool_id\E: maximum /, 'plan refresh: the pool has its block');
-        is(scalar(() = $once =~ /    Measured use \(cores\): median 1\.00, P95 2\.00, P99 2\.50, peak 2\.70; never at\n      its maximum\.\n/g), 1,
+        like($once, qr/\n  Shared Processor Pool \Q$pool_id\E\n    Status +: /, 'plan refresh: the pool has its block');
+        is(scalar(() = ($once =~ s/\s+/ /gr) =~ /Measured Use : Median: 1\.00 cores \| P95: 2\.00 cores \| P99: 2\.50 cores \| Peak: 2\.70 cores \(never at its maximum\)/g), 1,
            'plan refresh: its measured use is carried over as written');
-        is_deeply(UUT::_plan_pool_measured($once =~ /(\n={70}\nPools of the Plan\n.*?)(?=\n={70}\n)/s ? $1 : ''), \%measured, 'plan refresh: and can be read again');
+        like(join(' ', map { s/^\s+//r } @{ UUT::_plan_pool_measured($once =~ /(\n={70}\nPools of the Plan\n.*?)(?=\n={70}\n)/s ? $1 : '')->{$pool_id} // [] }),
+             qr/^Measured Use +: Median: 1\.00 cores \| P95: 2\.00 cores \| P99: 2\.50 cores \| Peak: 2\.70 cores \(never at its maximum\)$/, 'plan refresh: and can be read again');
     }
     # A rationale written before the plan existed keeps its text, with the record at its end.
     is(UUT::_plan_refresh_text("OLD\n", $final->{doc}, \@record), "OLD\n" . $block->(@record), 'plan refresh: an earlier rationale gets the record at its end');
@@ -600,22 +601,22 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     my @lines = UUT::_plan_pool_lines($doc, $footprint, { 5 => ['    Measured use (cores): median 1.00, P95 1.50, P99 2.00, peak 2.20; never at its maximum.'] });
     my $text = join("\n", @lines);
     my $flat = $text =~ s/\s+/ /gr;
-    like($flat, qr/Pool 5: maximum 8; 2 LPARs; entitlements 4\.00 installed, 3\.00 this cycle, 3\.00 full\. The maximum holds: 3 needed this cycle, 3 for the full recommendation\. Measured use \(cores\): median 1\.00/,
+    like($flat, qr/Shared Processor Pool 5 Status : Within capacity \(maximum: 8; minimum pool size required this cycle: 3, at target: 3\) Members : 2 LPARs \| Current EC: 4\.00 \| Cycle EC: 3\.00 \| Target EC: 3\.00 Measured Use : Median: 1\.00 cores \| P95: 1\.50 cores \| P99: 2\.00 cores \| Peak: 2\.20 cores \(never at its maximum\)/,
          'pool block: the verdict, then the measured use as the analysis wrote it');
-    like($flat, qr/Joint check: 2 entitlement reductions replayed together, evidence complete; 3 contested LPAR-minutes observed for them; no exposure this cycle or at the full recommendation, in or outside profile hours\./,
+    like($flat, qr/Joint Check : Complete \(EC reductions replayed together: 2; contested LPAR-minutes observed: 3; no exposure this cycle or at target, in or outside profile hours\)/,
          'pool block: a joint check that found nothing is one sentence, with what it rests on');
-    like($text, qr/\n    Joint check of 2 entitlement reductions:\n      Evidence complete: every one of them was read\.\n      This cycle's entitlements:\n        In profile hours     : 12 pool-minutes on 1 day; 12 LPAR-minutes; 6\.00 core-minutes\./s,
+    like($text, qr/\n    Joint Check      : See below \(EC reductions: 2\)\n      Evidence complete: every one of them was read\.\n      This cycle's entitlements:\n        In profile hours     : 12 pool-minutes on 1 day; 12 LPAR-minutes; 6\.00 core-minutes\./s,
          'pool block: an exposure is stated in full, under the pool');
-    like($flat, qr/Pool 6: .*? Measured use: no pool observations for this pool in this analysis\./, 'pool block: no measured use is said, not left out');
-    like($flat, qr/Pool 7: .*? Joint check: no LPAR of this pool has an entitlement reduction\. Reduction of the maximum: none: 8 needed\./, 'pool block: no reduction of entitlements, and no lower maximum');
-    like($flat, qr/Pool 9: .*? Reduction of the maximum: none; measured use needs 11, above the maximum of 8\./, 'pool block: measured use above the maximum is said as that, not as "11 needed" (v10 B9c)');
-    like($flat, qr/Pool 5: .*? Reduction of the maximum: not assessed \(no pool observations in this analysis\)\./, 'pool block: a reduction that was not assessed is said');
-    like($flat, qr/Default pool \(0\): 4 LPARs; entitlements 6\.00 installed, 5\.50 this cycle, 5\.00 full\. It has no maximum of its own: its limit is the shared capacity of the frame \(Default Pool and Frame Check\)\. Joint check: no LPAR of this pool has an entitlement reduction\. *$/,
+    like($flat, qr/Shared Processor Pool 6 .*? Measured Use : Not observed \(no pool observations for this pool in this analysis\)/, 'pool block: no measured use is said, not left out');
+    like($flat, qr/Shared Processor Pool 7 .*? Joint Check : Not applicable \(no LPAR of this pool has an EC reduction\) Reduction Review : None \(pool size needed: 8\)/, 'pool block: no reduction of entitlements, and no lower maximum');
+    like($flat, qr/Shared Processor Pool 9 .*? Reduction Review : None \(measured use needs: 11, above the maximum: 8\)/, 'pool block: measured use above the maximum is said as that, not as "11 needed" (v10 B9c)');
+    like($flat, qr/Shared Processor Pool 5 .*? Reduction Review : Not assessed \(no pool observations in this analysis\)/, 'pool block: a reduction that was not assessed is said');
+    like($flat, qr/Default Shared Processor Pool \(ID 0\) Status : No maximum of its own \(its limit is the shared capacity of the managed system: Default Pool and Frame Check\) Members : 4 LPARs \| Current EC: 6\.00 \| Cycle EC: 5\.50 \| Target EC: 5\.00 Joint Check : Not applicable \(no LPAR of this pool has an EC reduction\) *$/,
          'pool block: the default pool refers to the frame for its limit and states its joint check');
     $doc->{jointCheck}{results}{0} = { %{ $result->(0) }, completeness => { assessed => 1, members => 2, notAssessed => { a2 => 'not an uncapped shared-pool LPAR in its current configuration state' } } };
-    like(join("\n", UUT::_plan_pool_lines($doc, $footprint, {})), qr/\n  Default pool \(0\): .*\n    Joint check of 2 entitlement reductions:\n      Evidence incomplete: 1 of 2 assessed\. What follows is for the LPARs assessed; for the others it is not known\.\n        Not assessed: a2 \(not an uncapped shared-pool LPAR in its current configuration state\)\./s,
+    like(join("\n", UUT::_plan_pool_lines($doc, $footprint, {})), qr/\n  Default Shared Processor Pool \(ID 0\)\n.*\n    Joint Check      : See below \(EC reductions: 2\)\n      Evidence incomplete: 1 of 2 assessed\. What follows is for the LPARs assessed; for the others it is not known\.\n        Not assessed: a2 \(not an uncapped shared-pool LPAR in its current configuration state\)\./s,
          'pool block: the joint check of the default pool, with what was not assessed');
-    is(scalar(() = $text =~ /^  Pool \d+: /mg), 4, 'pool block: one block for each user-defined pool');
+    is(scalar(() = $text =~ /^  Shared Processor Pool \d+$/mg), 4, 'pool block: one block for each user-defined pool');
     unlike($text, qr/not a simulation of how PowerVM dispatches/, 'pool block: the method is in Key Terminology, not repeated');
 }
 

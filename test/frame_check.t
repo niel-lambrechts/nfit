@@ -21,7 +21,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_frame_use_summary _frame_check _frame_check_lines _frame_check_csv_cells _lpar_present _days_before_end _safe_dig _ha_target_of_member
-                 _structural_shown_value _pool_units_text _rationale_wrap _rationale_table _rationale_table_rows))
+                 _structural_shown_value _pool_units_text _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_table _rationale_table_rows))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";

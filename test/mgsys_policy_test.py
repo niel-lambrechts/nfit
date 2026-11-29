@@ -149,8 +149,8 @@ class ManagedSystemPolicyTests(unittest.TestCase):
             self.assertEqual(frame['Takeover Largest Target EC'], '%.2f' % (target - 0.10))
             footprint = ' '.join(P.text(os.path.join(root, 'cycle', 'cycle-footprint.txt')).split())
             # The footprint states the check in a few lines; the whole check is in the frame's rationale, made on the final plans (v10 B9b).
-            self.assertIn('Known single-takeover check: 1 standby, requirement known for 1; largest increment %.2f this cycle' % (target - 0.10), footprint)
-            self.assertIn('The whole check: Default Pool and Frame Check, in the rationale of this frame.', footprint)
+            self.assertIn('known single takeover; standby: 1; requirement known for: 1; largest increment this cycle: %.2f' % (target - 0.10), footprint)
+            self.assertIn('Detail : 1.3 Shared Capacity Summary, in the rationale of this managed system', footprint)
             whole = ' '.join(rationale(root, 'SYSHA1').split())
             self.assertIn('the largest known increment is hanodeA taking over from hanodeB: requirement %.2f (the target of hanodeB in its plan of this planning cycle (frame SYSHA2))' % target, whole)
             self.assertIn('VPs: 1 planned, at least', whole)

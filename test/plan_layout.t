@@ -21,7 +21,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_rationale_assemble _plan_lpar_records _plan_lpar_status_text _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines
-                 _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _cycle_frame_attention _cycle_attention_lines
+                 _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _cycle_frame_attention _cycle_attention_lines
                  _rationale_lpar_split _rationale_lpar_context _rationale_lpar_derived _rationale_lpar_layout _rationale_profiles_path _rationale_align_labels _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_fit_prose
                  _plan_lpar_summary_blocks _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
 {
@@ -63,7 +63,7 @@ unlike($read, qr/\x01/, 'no marker is left in the rationale');
 my @order = grep { /^[A-Z]+( \d)?$/ } split /\n/, $read;
 is_deeply(\@order, [ 'HEAD', qw(SUMMARY ACTIONS FRAME TOTALS POOLS TABLE CHECKS EXPOSURE CUTPROT WIDTH VIOS), 'DETAIL 1', 'DETAIL 2', qw(AFTER TERMS TAIL) ],
           'the plan first in its order, the role sections, the detail, Key Terminology last');
-like(flat($read), qr/HEAD In this file: CPU and Pool Plan \(summary, actions, frame, pools, LPARs\); VIOS Pairs and PowerHA Roles; the detail of each LPAR; Key Terminology \(definitions and methodology\), at the end of this file\. SUMMARY/,
+like(flat($read), qr/HEAD In this file: CPU and Pool Plan \(summary, actions, shared capacity, Shared Processor Pools, LPARs\); VIOS Pairs and PowerHA Roles; the detail of each LPAR; Key Terminology \(definitions and methodology\), at the end of this file\. SUMMARY/,
      'what the file holds is stated after the report identity');
 is(UUT::_rationale_assemble("no parts at all\n"), "no parts at all\n", 'a text without parts is left as it is');
 my $seasonal = UUT::_rationale_assemble("HEAD\n${M}terms\nTERMS\n${M}detail\nDETAIL\n${M}checks\nCHECKS\n${M}tail\nTAIL\n");
@@ -216,16 +216,16 @@ is_deeply([ @{$n}{qw(lpars historic ent_increase ent_reduce ent_none vps_increas
 is($n->{ent_increase} + $n->{ent_reduce} + $n->{ent_none} + $n->{ent_unknown}, $n->{lpars}, 'the entitlement tallies add up to the LPARs');
 is_deeply([ @{$n}{qw(pools pool_holds pool_short pool_unknown pool_candidates)} ], [ 3, 1, 1, 1, 1 ], 'pool counts: user-defined pools only');
 my $summary = flat(UUT::_plan_summary_lines($doc, $footprint, $records));
-like($summary, qr/CPU and Pool Plan =+ Period : 2026-09-01 to 2026-09-30; model hybrid-state-decay Planning cycle : C1: provisional until the cycle is finalised \(1 PowerHA standby floor set then\) LPARs : 7 analysed; 1 no longer on the frame \(not counted\)/,
+like($summary, qr/CPU and Pool Plan =+ Period : 2026-09-01 to 2026-09-30; model hybrid-state-decay Planning cycle : C1: provisional until the cycle is finalised \(1 PowerHA standby floor set then\) LPARs : 7 analysed; 1 no longer on the managed system \(not counted\)/,
      'summary: period, model, cycle state and LPARs, each under its label');
-like($summary, qr/Shared capacity : SHORTFALL: the guaranteed entitlements exceed the shared capacity of 12 by 0\.50 this cycle Scope of that check : the guaranteed entitlements of the LPARs analysed against the shared capacity the frame reports;/,
+like($summary, qr/Shared capacity : SHORTFALL: the guaranteed entitlements exceed the shared capacity of 12 by 0\.50 this cycle Scope of that check : the Entitled Capacity \(EC\) of the LPARs analysed against the shared capacity the managed system reports;/,
      'summary: the shared-capacity check, with its scope');
 unlike($summary, qr/can be configured/, 'the plan never says it can be configured');
-like($summary, qr/Entitlement change : raised 1; reduced 3; unchanged 3 \(LPARs, this cycle against installed\) VP change : added 1; removed 1; unchanged 5 For attention : held 1; for review 1; not assessed 2; not applicable 0 /,
+like($summary, qr/EC change : raised: 1; reduced: 3; unchanged: 3 \(LPARs; Cycle EC against Current EC\) VP change : added: 1; removed: 1; unchanged: 5 \(LPARs; Cycle VP against Current VP\) For attention : held: 1; for review: 1; not assessed: 2; not applicable: 0 /,
      'summary: the counts of the records, each beside its name');
-like($summary, qr/User-defined pools : 3; maximum holds 1; short 1; maximum not known 1; reduction candidates for review 1 /, 'summary: the pools');
-like($summary, qr/Entitlement : installed 14\.00; this cycle 12\.50; full recommendation 10\.70 \(processing units\)/, 'summary: the entitlement of the LPARs analysed');
-is(scalar(grep { /^  \S.{0,18} : / } UUT::_plan_summary_lines($doc, $footprint, $records)), 11, 'summary: eleven labelled lines, their colons in one column');
+like($summary, qr/Shared Processor Pools : user-defined: 3; within capacity: 1; short: 1; maximum not known: 1; reduction candidates for review: 1 /, 'summary: the pools');
+like($summary, qr/Entitled Capacity : Current EC: 14\.00 \| Cycle EC: 12\.50 \| Target EC: 10\.70 \(processing units\)/, 'summary: the entitlement of the LPARs analysed');
+is(scalar(grep { /^  \S.{0,21} : / } UUT::_plan_summary_lines($doc, $footprint, $records)), 11, 'summary: eleven labelled lines, their colons in one column');
 my @summary_lines = UUT::_plan_summary_lines($doc, $footprint, $records);
 is(scalar(grep { $_ eq '' } @summary_lines[1 .. $#summary_lines - 1]), 0, 'the summary is one block without an empty line');
 is($summary_lines[-1], '', 'and ends with one');
@@ -251,9 +251,9 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     is_deeply([ sort keys %$blocks ], [ sort keys %{ $doc->{members} } ], 'a summary for each LPAR of the plan, the historic one too');
     my @mixed = @{ $blocks->{mixed}{summary} };
     is($mixed[0], 'Summary (planning profile G3; tier G3)', 'summary: the planning profile and the tier');
-    like($mixed[1], qr/^\s+Installed\s+This cycle\s+Full recommendation$/, 'summary: the three columns');
-    like($mixed[2], qr/^  Entitlement\s+2\.00\s+1\.50\s+1\.20$/, 'summary: the entitlement, installed, this cycle (the CSV) and full');
-    like($mixed[3], qr/^  Virtual processors\s+2\s+4\s+4$/, 'summary: the VPs likewise');
+    like($mixed[1], qr/^\s+Current\s+Cycle\s+Target$/, 'summary: the three columns');
+    like($mixed[2], qr/^  Entitled Capacity \(EC\)\s+2\.00\s+1\.50\s+1\.20$/, 'summary: the entitlement, installed, this cycle (the CSV) and full');
+    like($mixed[3], qr/^  Virtual Processors \(VP\)\s+2\s+4\s+4$/, 'summary: the VPs likewise');
     is(length($mixed[1]), length($mixed[2]), 'summary: the figures stand under their headings');
     my $text = join("\n", @mixed);
     like($text, qr/^  Pool         : 7, maximum not known: the maximum holds this cycle and for the full recommendation$/m, 'summary: the pool and its verdict');
@@ -268,7 +268,7 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     like(join("\n", @{ $blocks->{blind}{summary} }), qr/^  Pool         : 0, the default pool; shared-capacity check of the frame: SHORTFALL$/m,
          'the default pool refers to the shared-capacity check');
     my $vios = join("\n", @{ $blocks->{vios}{summary} });
-    like($vios, qr/^  Entitlement\s+1\.00\s+1\.40\s+1\.40$/m, 'a VIOS: the resolved figures, after the pair');
+    like($vios, qr/^  Entitled Capacity \(EC\)\s+1\.00\s+1\.40\s+1\.40$/m, 'a VIOS: the resolved figures, after the pair');
     like($vios, qr/^  Role         : VIOS, match_larger with viosA$/m, 'its role');
     like($vios, qr/^  VP target    : 2 VPs for its own workload, before the role; governor not recorded$/m, 'and its own VP target named as its own');
     unlike($vios, qr/^  This cycle   :/m, 'what limited its own pair is not stated against the role figure');
@@ -277,7 +277,7 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     my @table = @{ $blocks->{mixed}{profiles} };
     like(join(' ', @table), qr/Other profiles: .* own workload, entitlement \/ VPs, before any VIOS pairing, PowerHA role or pool check\. Alternatives for comparison, not recommendations of this plan\./,
          'other profiles: what the figures are');
-    like($table[-3], qr/^  Profile\s+Full target\s+This cycle\s*$/, 'other profiles: the columns named for what they are');
+    like($table[-3], qr/^  Profile\s+Target \(EC \/ VP\)\s+Cycle \(EC \/ VP\)\s*$/, 'other profiles: the columns named for what they are');
     like($table[-2], qr/^  G1\s+1\.80 \/ 3\s+1\.90 \/ 4\s*$/, 'other profiles: a row');
     like($table[-1], qr/^  Peak_P\s+measurement only: the peak the sizing refers to, not a recommendation$/, 'other profiles: the measurement-only profile is no recommendation');
     is($blocks->{down}{profiles}, undef, 'an LPAR with one profile has no table');
@@ -309,7 +309,7 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     is_deeply($c{blind}{evidence}, ['cut protection not evaluated for its own target'], 'an uncapped LPAR without a record is still not assessed');
     my $cn = UUT::_plan_counts(UUT::_plan_lpar_records($capped_doc), $footprint);
     is_deeply([ @{$cn}{qw(evidence na)} ], [ 2, 1 ], 'capped: counted as not applicable, apart from what was not assessed');
-    like(flat(UUT::_plan_summary_lines($capped_doc, $footprint, UUT::_plan_lpar_records($capped_doc))), qr/For attention : held 1; for review 1; not assessed 2; not applicable 1 /, 'and the summary states both counts');
+    like(flat(UUT::_plan_summary_lines($capped_doc, $footprint, UUT::_plan_lpar_records($capped_doc))), qr/For attention : held: 1; for review: 1; not assessed: 2; not applicable: 1 /, 'and the summary states both counts');
 
     # The LPAR summary: the role once; what the VP count did, in the right direction.
     my $blocks = UUT::_plan_lpar_summary_blocks($doc, $footprint);
@@ -391,6 +391,45 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     is(UUT::_rationale_layout_file("no marker\n  A : 1\n  Longer : 2\n"), "no marker\n  A : 1\n  Longer : 2\n", 'and a text without that line is not touched');
 }
 
+# --- Step 2b: the published titles, and back ------------------------------------------------------
+{
+    my $R = '=' x 70;
+    my $working = join("\n", $R, 'nFit Profile Rationale Log', $R, 'In this file: CPU and Pool Plan (summary); Key Terminology, at the end.', '',
+        $R, 'CPU and Pool Plan', $R, '  Period : x', '  In this plan : Recommended Actions; Pools of the Plan (see Entitlement Totals). See Cut Protection.', '',
+        $R, 'Recommended Actions (planning profile of each LPAR)', $R, '  none', '', $R, 'Pools of the Plan', $R, '  Shared Processor Pool 5', '',
+        $R, 'LPARs of the Plan (planning profile)', $R, '  table', '', $R, 'Cut Protection', $R, '  x', '', $R, 'PowerHA Roles', $R, '  roles', '',
+        '#' x 70, '# Rationale for VM: one', '#' x 70, '', 'Summary (planning profile G3; tier G3)', '  Status : x', '', 'LPAR context (the same for every profile of this LPAR)', '  VM Tier : G3', '',
+        $R, 'Profile Processed : G3 (described)', '-' x 70, 'Section A: nfit Raw State Analysis & Base Value Calculation', '  a', 'Section B: Key Inputs & Configuration for Modifier Logic',
+        '  Basis : as in Section B, item 3; the build is in Section E.', 'Section F: VCPU Recommendation (Dispatch Capacity)', '  f', 'Overall Summary for Profile: G3', '  s', '',
+        'Other profiles: what each would recommend.', '', 'Key Terminology Reference (Sections C, E, F)', '-' x 70, '  PhysC  x', '');
+    my $published = UUT::_rationale_present($working, 0);
+    my @titles = grep { /^(?:# )?\d+(?:\.\d+)*\.? \S/ } split /\n/, $published;
+    is_deeply(\@titles, [ '1. Managed System Plan', '1.1 Plan Summary', '1.2 Sizing Actions', '2. Shared Processor Pool Plan', '2.1 Shared Processor Pool Allocation Summary',
+                          '3. LPAR Plan', '3.1 LPAR Sizing Recommendations (planning profile of each LPAR)', '3.4 Reduction Protection Checks', '4. VIOS & PowerHA Role Plan',
+                          '4.2 PowerHA Role Recommendations', '# 5. LPAR Detail: one', '5.1 LPAR Summary (planning profile G3; tier G3)',
+                          '5.2 Configuration Summary (the same for every profile of this LPAR)', '5.3 Planning Profile Derivation', '5.3.1 Base Demand', '5.3.3 Run-Queue Pressure',
+                          '5.3.6 Virtual Processors (VP)', '5.4 Planning Profile Summary: G3', '5.7 Other Profile Recommendations: what each would recommend.',
+                          '6. Terminology & Abbreviations Reference' ], 'titles: numbered, three levels at most; each plan under its level-1 title');
+    is(scalar(grep { /^\d+\. .*Plan$/ } @titles), 4, 'titles: a search for "Plan" at the end of a line finds the four plans');
+    ok(!(grep { !/(?:Plan|Summary|Actions|Recommendations|Checks|Evidence|Derivation|Reference)\b/ && !/^5\.3\.\d|^# 5\./ } map { s/ \(.*| ?:.*//r } @titles), 'titles: every level-2 title ends in one of the agreed words');
+    like($published, qr/^Processor & Shared Processor Pool Allocation Plan$/m, 'the title of the document');
+    like($published, qr/In this plan : Sizing Actions; Shared Processor Pool Plan \(see Entitled Capacity Summary\)\. See Reduction Protection Checks\./, 'a title named in a sentence takes its published name');
+    like($published, qr/Basis : as in 5\.3\.3, item 3; the build is in 5\.3\.5\./, 'and a step of the derivation its number');
+    unlike($published, qr/CPU and Pool Plan|Pools of the Plan|Key Terminology|Rationale for VM|Section [A-F]\b/, 'no working title is left');
+    is(UUT::_rationale_working($published), $working, 'the working titles are given back exactly, for a refresh at finalisation');
+    is(UUT::_rationale_present(UUT::_rationale_working($published), 0), $published, 'and presenting again gives the same file');
+    like(UUT::_rationale_present($working, 1), qr/^5\.3 Profile Derivation\n.*^5\.4 Profile Summary: G3$/ms, 'the profiles file: the same numbers, for a profile that is not the planning profile');
+    is(UUT::_rationale_working(UUT::_rationale_present($working, 1)), $working, 'and back');
+    # A title wrapped inside a sentence is still given its name.
+    like(UUT::_rationale_present("  see the frame (Default Pool and Frame Check, Entitlement\n    Totals); then\n", 0), qr/Shared Capacity Summary,\n    Entitled Capacity Summary\); then/, 'a title broken over two lines');
+    like(UUT::_rationale_present("  the LPARs (LPARs of\n    the Plan, Cut Protection)\n", 0), qr/the LPARs ?\n    \(LPAR Sizing Recommendations, Reduction Protection Checks\)/, 'the bracket that opens a title goes down with it');
+    # The contents paragraph is outside the layout pass: it is wrapped again once its titles have their published length.
+    my $contents = join("\n", UUT::_rationale_wrap('In this file: CPU and Pool Plan (summary, actions, the frame, pools, LPARs); VIOS Pairs and PowerHA Roles; the detail of each LPAR (its summary and its planning profile in full); Key Terminology (definitions and methodology), at the end of this file.', '', '  ', 104));
+    my $shown = UUT::_rationale_present("$contents\n\nnext\n", 0);
+    ok(!(grep { length($_) > 104 || /^\s+\S+(?: \S+){0,2}$/ } grep { /\S/ } (split /\n/, $shown)[0 .. 1]), 'the contents paragraph: within its width, no short line left in the middle');
+    is(UUT::_rationale_working($shown), "$contents\n\nnext\n", 'and wrapped back as it was written');
+}
+
 # --- The table ----------------------------------------------------------------------------
 my @table = UUT::_plan_lpar_table_lines($records);
 my @rows = grep { /^  (?:mixed|down|blind|same|held|vios|stby)\s/ } @table;
@@ -401,13 +440,13 @@ like((grep { /^  mixed\s/ } @table)[0], qr/^  mixed\s+7\s+2\.00 \/ 2\s+1\.50 \/ 
 is(scalar(grep { $_ eq '' } @table[1 .. $#table - 1]), 0, 'the table is one block without an empty line');
 
 # --- The attention table of the footprint ---------------------------------------------------
-is_deeply([ UUT::_cycle_frame_attention($footprint, 'final') ], [ 'frame shortfall', '1 pool maximum to raise' ], 'attention: a shortfall and a pool to raise');
+is_deeply([ UUT::_cycle_frame_attention($footprint, 'final') ], [ 'shared-capacity shortfall', '1 pool maximum to raise' ], 'attention: a shortfall and a pool to raise');
 is_deeply([ UUT::_cycle_frame_attention({ %$footprint, uncommitted => { CurrentCycle => 2, Full => 2 }, pools => [] }, 'final') ], ['none'], 'attention: none');
 is_deeply([ UUT::_cycle_frame_attention({ pools => [] }, 'standbys unresolved') ], [ 'shared capacity not assessed', 'standbys unresolved' ], 'attention: what is incomplete');
 is_deeply([ UUT::_cycle_frame_attention(undef, 'not analysed') ], ['not analysed'], 'attention: a frame that was not analysed');
 is_deeply([ UUT::_cycle_frame_attention({ %$footprint, uncommitted => { CurrentCycle => 2, Full => 2 }, pools => [], trials => 2 }, 'final') ], ['2 pool trial increases'], 'attention: a trial increase of a pool is named (v10 B9c)');
 my @attention = UUT::_cycle_attention_lines([ { frame => 'F1', state => 'final', footprint => $footprint }, { frame => 'F2', state => 'not analysed' } ]);
-like($attention[2], qr/^  F1\s+12\s+14\.00\s+12\.50\s+10\.70\s+-0\.50  frame shortfall; 1 pool maximum to raise$/, 'the attention table: a frame, its figures and its balance this cycle');
+like($attention[2], qr/^  F1\s+12\s+14\.00\s+12\.50\s+10\.70\s+-0\.50  shared-capacity shortfall; 1 pool maximum to raise$/, 'the attention table: a frame, its figures and its balance this cycle');
 like($attention[3], qr/^  F2\s+-\s+-\s+-\s+-\s+-  not analysed$/, 'and a frame without a footprint');
 
 done_testing();

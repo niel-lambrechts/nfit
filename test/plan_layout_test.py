@@ -102,8 +102,8 @@ class PlanLayoutTest(unittest.TestCase):
         rows = {m.group(1): m for m in re.finditer(r'^  (\S+)\s+(\S+)\s+(\S+) / (\d+)\s+(\S+) / (\d+)\s+(\S+) / (\d+)\s+(.*)$', table, re.M) if m.group(1) in self.rows}
         self.assertEqual(sorted(rows), ['app', 'viosA', 'viosB'])
         self.assertIn('model state-based Planning cycle : not part of a planning cycle LPARs : 3 analysed', summary)
-        counted = re.search(r'Entitlement change : raised (\d+); reduced (\d+); unchanged (\d+) .*?VP change : added (\d+); removed (\d+); unchanged (\d+) '
-                            r'For attention : held (\d+); for review (\d+); not assessed (\d+); not applicable (\d+) ', summary)
+        counted = re.search(r'EC change : raised: (\d+); reduced: (\d+); unchanged: (\d+) .*?VP change : added: (\d+); removed: (\d+); unchanged: (\d+) \(LPARs; Cycle VP against Current VP\) '
+                            r'For attention : held: (\d+); for review: (\d+); not assessed: (\d+); not applicable: (\d+) ', summary)
         self.assertIsNotNone(counted, summary)
         status = rp.table_status(table, self.rows)                                    # a long status is read whole
         up = sum(1 for m in rows.values() if float(m.group(5)) > float(m.group(3)) + 0.005)
@@ -115,8 +115,8 @@ class PlanLayoutTest(unittest.TestCase):
                           sum('review:' in s for s in status.values()), sum('not assessed:' in s for s in status.values()),
                           sum('not applicable:' in s for s in status.values())])
         self.assertEqual((up, down), (1, 2))                                           # the VIOS raised to its partner is an increase, not a cut
-        self.assertIn('User-defined pools : 1; maximum holds 1; short 0; reduction candidates for review 1 ', summary)
-        self.assertRegex(summary, r'Shared capacity : not assessed \(no LPAR of the default pool reports the shared capacity of the frame\) Scope of that check : ')
+        self.assertIn('Shared Processor Pools : user-defined: 1; within capacity: 1; short: 0; reduction candidates for review: 1 ', summary)
+        self.assertRegex(summary, r'Shared capacity : not assessed \(no LPAR of the default Shared Processor Pool reports the shared capacity of the managed system\) Scope of that check : ')
         self.assertNotIn('can be configured', summary)                                # a check with a scope, never that verdict
         # Each row is the CSV row.
         for vm, m in rows.items():
@@ -125,7 +125,7 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertRegex(status['viosB'], r'^raise entitlement; VIOS, match_larger with viosA$')
         self.assertRegex(status['viosA'], r'^reduce entitlement and VPs; more in later cycles; VIOS, match_larger with viosB$')
         total = sum(float(r['Cycle EC']) for r in self.rows.values())
-        self.assertIn('Entitlement : installed 4.50; this cycle %.2f; full recommendation' % total, summary)
+        self.assertIn('Entitled Capacity : Current EC: 4.50 | Cycle EC: %.2f | Target EC:' % total, summary)
 
     def test_each_lpar_opens_with_its_summary_and_its_planning_profile(self):
         # v10 B9b: under each banner the resolved recommendation, as the LPAR table and the CSV state it; then the planning profile in full.
@@ -134,8 +134,8 @@ class PlanLayoutTest(unittest.TestCase):
         details = dict(re.findall(r'\n#{70}\n# Rationale for VM: (\S+)\n#{70}\n(.*?)(?=\n#{70}\n# Rationale for VM: |\nKey Terminology Reference)', self.log, re.S))
         self.assertEqual(sorted(details), ['app', 'viosA', 'viosB'])
         for vm, detail in details.items():
-            m = re.match(r'\nSummary \(planning profile (\S+?)[;)].*\n +Installed +This cycle +Full recommendation\n'
-                         r'  Entitlement +(\S+) +(\S+) +(\S+)\n  Virtual processors +(\S+) +(\S+) +(\S+)\n', detail)
+            m = re.match(r'\nSummary \(planning profile (\S+?)[;)].*\n +Current +Cycle +Target\n'
+                         r'  Entitled Capacity \(EC\) +(\S+) +(\S+) +(\S+)\n  Virtual Processors \(VP\) +(\S+) +(\S+) +(\S+)\n', detail)
             self.assertIsNotNone(m, detail[:400])
             row = rows[vm]
             self.assertEqual((m.group(2), m.group(5), m.group(3), m.group(6), m.group(4), m.group(7)), row.group(3, 4, 5, 6, 7, 8), vm)     # the LPAR table
@@ -183,7 +183,7 @@ class PlanLayoutTest(unittest.TestCase):
             self.assertEqual(len(re.findall(r'^Dispatch Budget +: ', beside[vm], re.M)), 15, vm)
             # The table of the other profiles: named for what the figures are; the peak as a measurement.
             table = main[vm][main[vm].index('Other profiles:'):]
-            self.assertRegex(table, r'\n  Profile +Full target +This cycle *\n')
+            self.assertRegex(table, r'\n  Profile +Target \(EC / VP\) +Cycle \(EC / VP\) *\n')
             listed = re.findall(r'^  ([A-Z]\S+) +\d+\.\d\d / \d+ +\S+ / \S+$', table, re.M)
             unlisted = re.search(r'Reference profiles, not in the CSV or the saved plan \(csv_output = false\): ([^;]*); their derivation is in the profiles file\.', ' '.join(table.split()))
             named = listed + (unlisted.group(1).split(', ') if unlisted else []) + ['Peak_P-99W1']
@@ -206,16 +206,17 @@ class PlanLayoutTest(unittest.TestCase):
 
     def test_each_pool_is_explained_in_one_block(self):
         pools = rp.section(self.log, 'Pools of the Plan')
-        blocks = re.findall(r'(?ms)^  Pool (\S+): (.*?)(?=^  Pool |^  Default pool |\Z)', pools)
+        blocks = re.findall(r'(?ms)^  Shared Processor Pool (\d+)\n(.*?)(?=^  Shared Processor Pool |^  Default Shared Processor Pool |\Z)', pools)
         self.assertEqual([b[0] for b in blocks], ['20'])
         block = ' '.join(blocks[0][1].split())
-        self.assertRegex(block, r'^maximum 32; 3 LPARs; entitlements 4\.50 installed, \d\.\d\d this cycle, \d\.\d\d full\. The maximum holds: \d+ needed this cycle, '
-                                r'\d+ for the full recommendation\. Measured use \(cores\): median [\d.]+, P95 [\d.]+, P99 [\d.]+, peak [\d.]+; never at its maximum\. '
-                                r'Joint check: 2 entitlement reductions replayed together, evidence complete; no contested minute observed for them; no exposure this cycle '
-                                r'or at the full recommendation, in or outside profile hours\. Reduction candidate, maximum 32 to \d+ processing units\.')
+        self.assertRegex(block, r'^Status : Within capacity \(maximum: 32; minimum pool size required this cycle: \d+, at target: \d+\) '
+                                r'Members : 3 LPARs \| Current EC: 4\.50 \| Cycle EC: \d\.\d\d \| Target EC: \d\.\d\d '
+                                r'Measured Use : Median: [\d.]+ cores \| P95: [\d.]+ cores \| P99: [\d.]+ cores \| Peak: [\d.]+ cores \(never at its maximum\) '
+                                r'Joint Check : Complete \(EC reductions replayed together: 2; contested LPAR-minutes observed: 0; no exposure this cycle or at target, '
+                                r'in or outside profile hours\) Reduction Review : Candidate \(maximum: 32 to \d+ processing units; conditional\) For planner review, not an instruction')
         # The pool is named in no other section of the plan but the actions, which refer to its block.
         elsewhere = rp.plan(self.log).replace(pools, '').replace(rp.section(self.log, 'Recommended Actions'), '')
-        self.assertNotRegex(elsewhere, r'(?m)^\s*Pool 20\b')
+        self.assertNotRegex(elsewhere, r'(?m)^\s*(?:Shared Processor )?Pool 20\b')
         # The methods are in Key Terminology, not in the plan.
         self.assertNotIn('It is not a simulation of how PowerVM dispatches', rp.plan(self.log))
         self.assertIn('Protected level (measured by cut protection in profile hours), against the final figures:', rp.section(self.log, 'LPARs of the Plan'))

@@ -247,6 +247,13 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
             self.assertRegex(report, r'\[ok\] frame %s: the capped mode of each CSV row is the one saved with the plan, or Unknown' % frame)
             self.assertIn('[ok] frame %s: no CSV title has an underscore, CamelCase or " - "' % frame, report)
         self.assertRegex(report, r'Role: .*PowerHA standby 1')
+        # v10 step 2b: the tool runs nfit-profile with its published titles, checks them, and reads the sections back by their working titles.
+        for frame in (self.standby, self.primary):
+            self.assertIn('[ok] frame %s: the file carries its published titles: the document title, then the Managed System, Shared Processor Pool and LPAR plans' % frame, report)
+            self.assertIn('[ok] frame %s: every level-2 title ends in Summary, Actions, Recommendations, Checks, Evidence or Derivation' % frame, report)
+            self.assertIn('[ok] frame %s: the working titles are read back from the published file' % frame, report)
+        self.assertRegex(report, r'Titles: \d+ numbered; level 1: LPAR Detail; LPAR Plan; Managed System Plan; Shared Processor Pool Plan; Terminology & Abbreviations Reference; VIOS & PowerHA Role Plan')
+        self.assertRegex(report, r'\[ok\] second finalisation')                    # a published file is refreshed and comes out the same
         # A second run against the first, as a layout-only change: the same words in every file.
         second = self.tool(self.standby, self.primary, '--enddate', self.last, '--model', 'state-based', '--compare', work, '--layout-only')
         self.assertEqual(second.returncode, 0, "\n".join(l[:300] for l in second.stdout.splitlines() if 'FAIL' in l or 'Words of' in l or 'earlier:' in l or 'now    :' in l))
@@ -277,6 +284,21 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
                                                        'Peak PhysC': '1.2', 'P99 PhysC': '1.1', 'G3-95W15 EC': '0.80', 'Growth Adj': '0'})
         new = {'VM': 'a', 'Cycle EC': '0.80', 'G3-95W15 EC': '0.80'}
         self.assertEqual(self.module.modern_row(new), new)
+
+    def test_the_working_titles_are_read_back_from_a_published_file(self):
+        R = '=' * 70
+        published = '\n'.join([R, 'Processor & Shared Processor Pool Allocation Plan', R, 'In this file: Managed System Plan; Terminology & Abbreviations.', '',
+                               '=' * 100, '1. Managed System Plan', '=' * 100, '', R, '1.1 Plan Summary', R, '  Period : x (see Entitled Capacity Summary)', '',
+                               '#' * 70, '# 5. LPAR Detail: vm_a', '#' * 70, '', '5.1 LPAR Summary (planning profile G3-95W15)', R, '5.3 Planning Profile Derivation',
+                               'Profile Processed : G3-95W15', '5.3.3 Run-Queue Pressure', '  as in 5.3.3, item 3; 15.3.3 is a figure', '5.4 Planning Profile Summary: G3-95W15',
+                               '6. Terminology & Abbreviations Reference'])
+        working = self.module.working_titles(published)
+        self.assertEqual(working.split('\n'), [R, 'nFit Profile Rationale Log', R, 'In this file: CPU and Pool Plan; Key Terminology.', '', R, 'CPU and Pool Plan', R,
+                                               '  Period : x (see Entitlement Totals)', '', '#' * 70, '# Rationale for VM: vm_a', '#' * 70, '',
+                                               'Summary (planning profile G3-95W15)', R, 'Profile Processed : G3-95W15', 'Section B: Key Inputs & Configuration for Modifier Logic',
+                                               '  as in Section B, item 3; 15.3.3 is a figure', 'Overall Summary for Profile: G3-95W15', 'Key Terminology Reference (Sections C, E, F)'])
+        self.assertEqual(self.module.working_titles(working), working)
+        self.assertEqual([n for n, _ in self.module.published_titles(published)], ['1', '1.1', '5', '5.1', '5.3', '5.3.3', '5.4', '6'])
 
     def test_a_cell_is_read_under_its_heading(self):
         rows = self.module.headed_rows(['  LPAR   Pool  Installed  Status', '  app    20         1.50  reduce', '  viosA  4         12.00  no change',

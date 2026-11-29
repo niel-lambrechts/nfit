@@ -183,8 +183,8 @@ class PoolReductionTest(unittest.TestCase):
         import rationale_parts
         pools = rationale_parts.section(log, 'Pools of the Plan')
         self.assertNotIn('\nPool Reduction Candidates\n', log)
-        self.assertEqual(pools.count('    Reduction candidate, maximum '), log.count('    Reduction candidate, maximum '))
-        self.assertGreater(pools.count('    Reduction candidate, maximum '), 0)
+        self.assertEqual(pools.count('    Reduction Review : Candidate (maximum: '), log.count('    Reduction Review : Candidate (maximum: '))
+        self.assertGreater(pools.count('    Reduction Review : Candidate (maximum: '), 0)
         for block in re.findall(r'(?ms)^  Pool \S+: .*?(?=^  Pool |\Z)', pools):
             self.assertEqual(block.count('    Measured use'), 1, block[:60])
             self.assertLess(block.index('    Measured use'), block.index('    Joint check'), block[:60])
@@ -210,7 +210,7 @@ class PoolReductionTest(unittest.TestCase):
         c, e = self.candidates()[23], self.evidence()[23]
         self.assertEqual((e['daysObserved'], e['worstDayCoverage']), (29, 0))
         self.assertEqual((c['verdict'], [r['code'] for r in c['reasons']]), ('withheld', ['coverage', 'dayCoverage']))
-        self.assertIn('that figure is not sufficient for a reduction decision', self.flat())
+        self.assertIn('not sufficient for a reduction decision', self.flat())
 
     def test_a_member_vp_change_in_the_period_is_not_offered(self):
         c, e = self.candidates()[24], self.evidence()[24]

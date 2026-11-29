@@ -181,12 +181,12 @@ class CycleFinaliseTests(unittest.TestCase):
         root = self.roots['standby_first']
         cycle = os.path.join(root, 'cycle')
         text = P.text(os.path.join(cycle, 'cycle-footprint.txt'))
-        self.assertRegex(text, r'^Planning cycle \S+: finalised\n')
+        self.assertRegex(text, r'^Estate Processor Allocation Plan\nPlanning cycle \S+: finalised\n')
         self.assertIn('No list of expected frames was given: this is not stated to be the whole estate.', text)
         self.assertRegex(text, r'Model: hybrid-state-decay \(primary view\)\n-+\n  Not analysed in this cycle\.')
         self.assertLess(text.index('Model: hybrid-state-decay'), text.index('Model: state-based'))
-        self.assertIn('Shared capacity 32 (agreed by 2 LPARs)', text)
-        self.assertIn('Assessment: the entitlements of the LPARs analysed are within the shared capacity reported.', text)
+        self.assertRegex(text, r'Shared capacity +: 32 \(agreed by 2 LPARs\) \| Current EC: ')
+        self.assertRegex(' '.join(text.split()), r'Assessment : the entitlements of the LPARs analysed are within the shared capacity reported')
         self.assertNotRegex(text, r'(?i)\bfits\b|procure|consolidat|spare')
         with open(os.path.join(cycle, 'cycle-footprint.csv')) as fh:
             frames = {r['System']: r for r in csv.DictReader(fh)}
@@ -231,7 +231,7 @@ class CycleFinaliseTests(unittest.TestCase):
         for serial in ('SYSHA1', 'SYSHA2'):
             rationale = P.text(outputs(root, serial)['rationale'])
             summary_block = ' '.join(rationale_parts.section(rationale, 'CPU and Pool Plan').split())
-            self.assertRegex(summary_block, r'Planning cycle +: %s: final\b' % re.escape(cycle_id), serial)
+            self.assertRegex(summary_block, r'Planning cycle : %s: final\b' % re.escape(cycle_id), serial)
             self.assertNotIn('provisional until the cycle is finalised', summary_block, serial)
             frame = ' '.join(rationale_parts.section(rationale, 'Default Pool and Frame Check').split())
             self.assertIn('Made on the finalised plan of the planning cycle.', frame, serial)
@@ -241,13 +241,13 @@ class CycleFinaliseTests(unittest.TestCase):
             self.assertEqual(rationale.count('\nLPARs of the Plan (planning profile)\n'), 1, serial)
             self.assertNotIn('\x01', rationale)
             pools = rationale_parts.section(rationale, 'Pools of the Plan')
-            default = re.search(r'(?ms)^  Default pool \(0\): .*', pools)
+            default = re.search(r'(?ms)^  Default Shared Processor Pool \(ID 0\)\n.*', pools)
             self.assertIsNotNone(default, serial)                                     # the fixture's LPARs are in the default pool
-            self.assertIn('    Joint check', default.group(0), serial)                # its joint check is stated with the pools
+            self.assertIn('    Joint Check', default.group(0), serial)                # its joint check is stated with the pools
         self.assertNotIn('Cycle Finalisation (planning cycle', P.text(outputs(root, 'SYSHA2')['rationale']))   # no figure of that frame changed
         # The footprint leads with the frames and what needs attention.
         footprint = P.text(os.path.join(root, 'cycle', 'cycle-footprint.txt'))
-        self.assertIn('Frames and what needs attention (entitlement in processing units; balance = shared capacity less the entitlements):', footprint)
+        self.assertIn('Managed systems and what needs attention (EC in processing units; Balance = shared capacity less the Cycle EC):', footprint)
         self.assertRegex(footprint, r'\n  SYSHA1\s+\d+\s+\d+\.\d\d\s+\d+\.\d\d\s+\d+\.\d\d\s+[+-]\d+\.\d\d  none\n')
 
     def test_a_second_finalisation_changes_nothing(self):
