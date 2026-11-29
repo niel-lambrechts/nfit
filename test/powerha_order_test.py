@@ -99,7 +99,7 @@ class PowerHAOrderTests(unittest.TestCase):
             self.assertEqual(len(rows), 2)
 
     def test_standby_uses_the_held_pair_in_either_order(self):
-        cols = ('NFIT - ENT', 'NFIT - VCPU')
+        cols = ('Cycle EC', 'Cycle VP')
         standby_first = [self.first[1]['alpha'][c] for c in cols]
         standby_second = [self.second[1]['omega'][c] for c in cols]
         self.assertEqual(standby_first, standby_second)
@@ -107,9 +107,9 @@ class PowerHAOrderTests(unittest.TestCase):
         self.assertEqual(float(standby_first[0]), INSTALLED)
 
     def test_primary_is_held_in_either_order(self):
-        self.assertEqual(float(self.first[1]['omega']['NFIT - ENT']), INSTALLED)
-        self.assertEqual(float(self.second[1]['alpha']['NFIT - ENT']), INSTALLED)
-        self.assertIn('Reductions held', self.first[1]['omega']['NFIT - Action'])
+        self.assertEqual(float(self.first[1]['omega']['Cycle EC']), INSTALLED)
+        self.assertEqual(float(self.second[1]['alpha']['Cycle EC']), INSTALLED)
+        self.assertIn('Reductions held', self.first[1]['omega']['Action'])
 
 
 if __name__ == '__main__':

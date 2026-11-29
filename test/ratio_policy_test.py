@@ -130,7 +130,7 @@ class RatioPolicyTests(unittest.TestCase):
         else:
             self.assertLessEqual(cycle['entitlement'], max(v for v in parts.values() if v is not None) + 0.011)
             if parts['stagingGuard'] is not None:
-                self.assertLess(parts['stagingGuard'], float(self.row['Current - ENT']))
+                self.assertLess(parts['stagingGuard'], float(self.row['Current EC']))
         self.assertTrue(0.05 * cycle['VPs'] <= cycle['entitlement'] <= cycle['VPs'])
 
 

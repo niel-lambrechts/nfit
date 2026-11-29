@@ -6,7 +6,7 @@
 #            runs to the end of the capture). On the two-frame PowerHA fixture,
 #            the samples of app1 on SYSHA1 stop eleven days before the end.
 #            - its CSV row is kept with its figures, the action begins
-#              "Historic:" and VM_Comments carries [HISTORIC];
+#              "Historic:" and Flags carries [HISTORIC];
 #            - the Entitlement Totals leave it out and state it apart;
 #            - the other rows of the frame are as in a run where it is present;
 #            - the saved plan states when it was sampled;
@@ -111,13 +111,13 @@ class LparPresenceTests(unittest.TestCase):
         gone, there = rows_of(self.roots['gone'], 'SYSHA1'), rows_of(self.roots['there'], 'SYSHA1')
         row = gone['app1']
         day = time.strftime('%-d %b %Y', time.strptime(self.gone_last, '%Y-%m-%d'))
-        self.assertTrue(row['NFIT - Action'].startswith('Historic: not sampled on this frame since %s (11 days before the analysis end); '
-                                                        "not counted in this frame's totals. As analysed: " % day), row['NFIT - Action'])
-        self.assertTrue(row['VM_Comments'].startswith('[HISTORIC]'), row['VM_Comments'])
-        self.assertRegex(row['NFIT - ENT'], r'^\d+\.\d\d$')                              # its figures stay, as a record
-        self.assertEqual(row['Current - ENT'], there['app1']['Current - ENT'])
-        self.assertNotIn('Historic', there['app1']['NFIT - Action'])
-        self.assertNotIn('[HISTORIC]', there['app1']['VM_Comments'])
+        self.assertTrue(row['Action'].startswith('Historic: not sampled on this frame since %s (11 days before the analysis end); '
+                                                        "not counted in this frame's totals. As analysed: " % day), row['Action'])
+        self.assertTrue(row['Flags'].startswith('[HISTORIC]'), row['Flags'])
+        self.assertRegex(row['Cycle EC'], r'^\d+\.\d\d$')                              # its figures stay, as a record
+        self.assertEqual(row['Current EC'], there['app1']['Current EC'])
+        self.assertNotIn('Historic', there['app1']['Action'])
+        self.assertNotIn('[HISTORIC]', there['app1']['Flags'])
         self.assertEqual(gone['hanodeA'], there['hanodeA'])                             # the LPAR still there: unchanged
 
     def test_the_totals_leave_it_out_and_say_so(self):
@@ -132,8 +132,8 @@ class LparPresenceTests(unittest.TestCase):
 
     def test_two_days_without_samples_is_not_a_departure(self):
         row = rows_of(self.roots['gap'], 'SYSHA1')['app1']
-        self.assertNotIn('Historic', row['NFIT - Action'])
-        self.assertNotIn('[HISTORIC]', row['VM_Comments'])
+        self.assertNotIn('Historic', row['Action'])
+        self.assertNotIn('[HISTORIC]', row['Flags'])
 
     def test_the_saved_plan_and_the_footprint(self):
         root = self.roots['gone']
@@ -147,15 +147,15 @@ class LparPresenceTests(unittest.TestCase):
         self.assertNotIn('poolMember', member)                                          # not in the pool check
         self.assertIn('[HISTORIC]', member['published']['alerts'])
         with open(os.path.join(root, 'cycle', 'cycle-footprint.csv')) as fh:
-            row = next(r for r in csv.DictReader(fh) if r['Frame'] == 'SYSHA1')
-        self.assertEqual((row['LPARs'], row['Installed_ENT'], row['LPARs_Left'], row['Left_Installed_ENT']), ('1', '1.50', '1', '1.50'))
-        self.assertEqual(row['Shared_Capacity_Check'], 'agreed by 1 LPAR')              # the LPAR that left is no reporter
+            row = next(r for r in csv.DictReader(fh) if r['System'] == 'SYSHA1')
+        self.assertEqual((row['LPARs'], row['Current EC'], row['LPARs Left'], row['LPARs Left Current EC']), ('1', '1.50', '1', '1.50'))
+        self.assertEqual(row['Shared Capacity Check'], 'agreed by 1 LPAR')              # the LPAR that left is no reporter
         text = P.text(os.path.join(root, 'cycle', 'cycle-footprint.txt'))
         self.assertRegex(re.sub(r'\s+', ' ', text), r'Not counted: 1 LPAR last sampled before the analysis end \(11 days earlier\), installed '
                                                     r'entitlement 1\.50\. It is marked \[HISTORIC\] in the CSV')
         # The historic row survives the finalisation as it was written.
-        self.assertTrue(rows_of(root, 'SYSHA1')['app1']['NFIT - Action'].startswith('Historic: not sampled on this frame since'))
-        self.assertTrue(rows_of(root, 'SYSHA1')['app1']['VM_Comments'].startswith('[HISTORIC]'))
+        self.assertTrue(rows_of(root, 'SYSHA1')['app1']['Action'].startswith('Historic: not sampled on this frame since'))
+        self.assertTrue(rows_of(root, 'SYSHA1')['app1']['Flags'].startswith('[HISTORIC]'))
 
 
 @unittest.skipUnless(H.perl_ready(), 'perl with JSON and List::MoreUtils needed')
@@ -178,31 +178,31 @@ class LparMoveTests(unittest.TestCase):
 
     def test_the_move_is_named_once_the_other_frame_shows_it(self):
         self.assertEqual(self.done.returncode, 0, self.done.stderr[-800:])
-        self.assertTrue(self.before['NFIT - Action'].startswith('Historic: not sampled on this frame since'))     # neutral at analysis
+        self.assertTrue(self.before['Action'].startswith('Historic: not sampled on this frame since'))     # neutral at analysis
         row = rows_of(self.root, 'SYSHA1')['app1']
         day = time.strftime('%-d %b %Y', time.strptime(self.arrived, '%Y-%m-%d'))
-        self.assertRegex(row['NFIT - Action'], r"^Historic: moved to frame SYSHA2 \(last sampled on this frame \d+ \w{3} 2026, sampled there from %s\); "
+        self.assertRegex(row['Action'], r"^Historic: moved to frame SYSHA2 \(last sampled on this frame \d+ \w{3} 2026, sampled there from %s\); "
                                                r"its plan is the row on that frame\. Not counted in this frame's totals\. As analysed: \S" % day)
-        self.assertNotIn('As analysed: Historic', row['NFIT - Action'])
-        self.assertTrue(row['VM_Comments'].startswith('[HISTORIC]'))
-        self.assertEqual(row['NFIT - ENT'], self.before['NFIT - ENT'])
+        self.assertNotIn('As analysed: Historic', row['Action'])
+        self.assertTrue(row['Flags'].startswith('[HISTORIC]'))
+        self.assertEqual(row['Cycle EC'], self.before['Cycle EC'])
         rationale = rationale_of(self.root, 'SYSHA1')
         self.assertRegex(re.sub(r'\s+', ' ', rationale[rationale.index('Cycle Finalisation (planning cycle'):]),
                          r'app1: moved to frame SYSHA2 \(last sampled on this frame \d+ \w{3} 2026, sampled there from %s\)' % day)
 
     def test_the_frame_it_is_on_sizes_it_and_states_its_history(self):
         row = rows_of(self.root, 'SYSHA2')['app1']
-        self.assertNotIn('Historic', row['NFIT - Action'])
+        self.assertNotIn('Historic', row['Action'])
         day = time.strftime('%-d %b %Y', time.strptime(self.arrived, '%Y-%m-%d'))
-        self.assertTrue(row['NFIT - Action'].endswith('On this frame since %s: sized on 11 days of data.' % day), row['NFIT - Action'])
-        self.assertRegex(row['NFIT - ENT'], r'^\d+\.\d\d$')
+        self.assertTrue(row['Action'].endswith('On this frame since %s: sized on 11 days of data.' % day), row['Action'])
+        self.assertRegex(row['Cycle EC'], r'^\d+\.\d\d$')
 
     def test_it_is_counted_once(self):
         with open(os.path.join(self.root, 'cycle', 'cycle-footprint.csv')) as fh:
-            frames = {r['Frame']: r for r in csv.DictReader(fh)}
-        self.assertEqual((frames['SYSHA1']['LPARs'], frames['SYSHA1']['LPARs_Left'], frames['SYSHA1']['LPARs_Left_Moved']), ('1', '1', '1'))
-        self.assertEqual((frames['SYSHA2']['LPARs'], frames['SYSHA2']['LPARs_Left'], frames['SYSHA2']['LPARs_On_Two_Frames']), ('2', '0', '0'))
-        self.assertAlmostEqual(float(frames['SYSHA1']['Installed_ENT']) + float(frames['SYSHA2']['Installed_ENT']), 4.5, places=2)
+            frames = {r['System']: r for r in csv.DictReader(fh)}
+        self.assertEqual((frames['SYSHA1']['LPARs'], frames['SYSHA1']['LPARs Left'], frames['SYSHA1']['LPARs Moved']), ('1', '1', '1'))
+        self.assertEqual((frames['SYSHA2']['LPARs'], frames['SYSHA2']['LPARs Left'], frames['SYSHA2']['LPARs On Two Systems']), ('2', '0', '0'))
+        self.assertAlmostEqual(float(frames['SYSHA1']['Current EC']) + float(frames['SYSHA2']['Current EC']), 4.5, places=2)
         text = re.sub(r'\s+', ' ', P.text(os.path.join(self.root, 'cycle', 'cycle-footprint.txt')))
         self.assertIn('Of these, 1 moved to another frame analysed and 0 are seen on no other frame analysed', text)
         self.assertRegex(self.done.stderr, r'Planning cycle \S+: finalised')

@@ -240,6 +240,13 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
             self.assertRegex(report, r'\[ok\] frame %s: in the LPAR table each pair stands under its heading \((\d+) of \1 rows\)' % frame)
             self.assertRegex(report, r'\[ok\] frame %s: in the tables of the other profiles each pair stands under its heading, as saved \((\d+) of \1 rows\)' % frame)
         self.assertIn('[ok] the footprint text passes the layout check', report)
+        # v10 step 2b: the published CSV is reconciled with the table of the rationale, the saved plan and the pool file.
+        for frame in (self.standby, self.primary):
+            self.assertRegex(report, r'\[ok\] frame %s: Target EC and Target VP of each CSV row are the full pair of its table row \((\d+) of \1\)' % frame)
+            self.assertRegex(report, r'\[ok\] frame %s: each "<profile> EC" and "<profile> VP" is that profile\'s own-workload target, as saved \((\d+) of \1\)' % frame)
+            self.assertRegex(report, r'\[ok\] frame %s: the capped mode of each CSV row is the one saved with the plan, or Unknown' % frame)
+            self.assertIn('[ok] frame %s: no CSV title has an underscore, CamelCase or " - "' % frame, report)
+        self.assertRegex(report, r'Role: .*PowerHA standby 1')
         # A second run against the first, as a layout-only change: the same words in every file.
         second = self.tool(self.standby, self.primary, '--enddate', self.last, '--model', 'state-based', '--compare', work, '--layout-only')
         self.assertEqual(second.returncode, 0, "\n".join(l[:300] for l in second.stdout.splitlines() if 'FAIL' in l or 'Words of' in l or 'earlier:' in l or 'now    :' in l))
@@ -262,6 +269,14 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
             self.assertEqual(words('In this file: see nfit-profile.sys_0a1b2c.state-based.20261128.profiles.txt and x.20261128.log\n'),
                              words('In this file: see nfit-profile.sys_0a1b2c.state-based.20261129.profiles.txt and x.20261129.log\n'))
             self.assertEqual(words('In this file: cycle 20261128T191030-6ec608 at 2026-11-28 19:10:30 UTC\n'), words('In this file: cycle 20261129T010203-abcdef at 2026-11-29 01:02:03 UTC\n'))
+
+    def test_a_row_of_an_earlier_run_is_read_under_the_titles_of_today(self):
+        old = {'VM': 'a', 'TIER': 'G3', 'Current - ENT': '1.00', 'NFIT - ENT': '0.80', 'NFIT - VCPU': '2', 'NFIT - Action': 'x', 'VM_Comments': '',
+               'Peak': '1.2', 'Peak_P-99W1': '1.1', 'G3-95W15': '0.80', 'G3-95W15_rENT_Tactical': '0.80', 'G3-95W15_rVCPU_Tactical': '2', 'GrowthAdj': '0'}
+        self.assertEqual(self.module.modern_row(old), {'VM': 'a', 'Tier': 'G3', 'Current EC': '1.00', 'Cycle EC': '0.80', 'Cycle VP': '2', 'Action': 'x', 'Flags': '',
+                                                       'Peak PhysC': '1.2', 'P99 PhysC': '1.1', 'G3-95W15 EC': '0.80', 'Growth Adj': '0'})
+        new = {'VM': 'a', 'Cycle EC': '0.80', 'G3-95W15 EC': '0.80'}
+        self.assertEqual(self.module.modern_row(new), new)
 
     def test_a_cell_is_read_under_its_heading(self):
         rows = self.module.headed_rows(['  LPAR   Pool  Installed  Status', '  app    20         1.50  reduce', '  viosA  4         12.00  no change',

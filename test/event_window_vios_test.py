@@ -67,15 +67,15 @@ class EventWindowViosTests(unittest.TestCase):
         for vm, role in roles.items():
             self.assertEqual((role['type'], role['mode'], role['margin']), ('viosPair', 'combined', 0))
             self.assertAlmostEqual(role['targetEntitlement'], own['vmA'] + own['vmB'], places=2)     # the sum of the two event targets
-            self.assertAlmostEqual(float(rows[vm]['NFIT - ENT']), role['entitlement'], places=2)
-            self.assertEqual(int(rows[vm]['NFIT - VCPU']), role['VPs'])
+            self.assertAlmostEqual(float(rows[vm]['Cycle EC']), role['entitlement'], places=2)
+            self.assertEqual(int(rows[vm]['Cycle VP']), role['VPs'])
             self.assertEqual(members[vm]['roleSource'], 'VIOS_PAIR')
-            self.assertRegex(rows[vm]['NFIT - Action'], r'^Event window: Combined VIOS sizing with vm[AB] \(planning scenario\): own targets '
+            self.assertRegex(rows[vm]['Action'], r'^Event window: Combined VIOS sizing with vm[AB] \(planning scenario\): own targets '
                              r'%.2f \+ %.2f, margin 0%% = %.2f entitlement' % (own['vmA'], own['vmB'], role['targetEntitlement']))   # in the pair's order
-        self.assertEqual(rows['vmA']['NFIT - ENT'], rows['vmB']['NFIT - ENT'])
+        self.assertEqual(rows['vmA']['Cycle EC'], rows['vmB']['Cycle EC'])
         self.assertNotEqual(own['vmA'], own['vmB'])                                     # the own targets differ; the pair does not
         self.assertNotIn('role', members['vmS'])                                        # the LPAR outside the pair is sized as before
-        self.assertEqual(self.pair['rows']['vmS']['NFIT - ENT'], self.plain['rows']['vmS']['NFIT - ENT'])
+        self.assertEqual(self.pair['rows']['vmS']['Cycle EC'], self.plain['rows']['vmS']['Cycle EC'])
 
     def test_the_own_event_targets_of_the_pair_keep_their_event_evidence(self):
         for vm in ('vmA', 'vmB'):
@@ -104,12 +104,12 @@ class EventWindowViosTests(unittest.TestCase):
         for vm in ('vmA', 'vmB'):
             self.assertNotIn('role', members[vm])
             self.assertEqual(members[vm]['viosPolicy']['mode'], 'independent')
-            self.assertAlmostEqual(float(rows[vm]['NFIT - ENT']), members[vm]['eventWindow']['entitlement'], places=2)
-            self.assertLess(float(rows[vm]['NFIT - ENT']), float(self.pair['rows'][vm]['NFIT - ENT']))
-            self.assertIn('Independent VIOS sizing (vios_sizing = independent): sized on its own workload, not for the work of', rows[vm]['NFIT - Action'])
-        self.assertNotEqual(rows['vmA']['NFIT - ENT'], rows['vmB']['NFIT - ENT'])
+            self.assertAlmostEqual(float(rows[vm]['Cycle EC']), members[vm]['eventWindow']['entitlement'], places=2)
+            self.assertLess(float(rows[vm]['Cycle EC']), float(self.pair['rows'][vm]['Cycle EC']))
+            self.assertIn('Independent VIOS sizing (vios_sizing = independent): sized on its own workload, not for the work of', rows[vm]['Action'])
+        self.assertNotEqual(rows['vmA']['Cycle EC'], rows['vmB']['Cycle EC'])
         self.assertAlmostEqual(members['vmA']['viosPolicy']['combinedEstimate'], self.pair['members']['vmA']['role']['targetEntitlement'], places=2)
-        self.assertEqual(rows['vmS']['NFIT - ENT'], self.pair['rows']['vmS']['NFIT - ENT'])
+        self.assertEqual(rows['vmS']['Cycle EC'], self.pair['rows']['vmS']['Cycle EC'])
         self.assertIn('each sized on its own workload; no pair figure is applied.', ' '.join(log.split()))
         self.assertNotIn('the guarantees alone exceed the pool maximum', log)           # the pool of 4 is not charged with a pair figure
 
@@ -120,8 +120,8 @@ class EventWindowViosTests(unittest.TestCase):
         for vm, role in roles.items():
             self.assertEqual((role['type'], role['mode']), ('viosPair', 'match_larger'))
             self.assertAlmostEqual(role['targetEntitlement'], max(own.values()), places=2)
-        self.assertEqual(rows['vmA']['NFIT - ENT'], rows['vmB']['NFIT - ENT'])
-        self.assertLess(float(rows['vmA']['NFIT - ENT']), float(self.pair['rows']['vmA']['NFIT - ENT']))
+        self.assertEqual(rows['vmA']['Cycle EC'], rows['vmB']['Cycle EC'])
+        self.assertLess(float(rows['vmA']['Cycle EC']), float(self.pair['rows']['vmA']['Cycle EC']))
 
 
 if __name__ == '__main__':

@@ -6,7 +6,7 @@
 # with the figures in the CSV of the same run (planning profile by configured
 # TIER, else tier 3 on the hinted pattern), that the shortfall and the
 # entitlement/VP findings follow from those figures, and that the CSV carries
-# only the two major alerts, leading VM_Comments, on the rows they concern.
+# only the two major alerts, leading Flags, on the rows they concern.
 # ==============================================================================
 import calendar
 import csv
@@ -112,6 +112,17 @@ class StructuralFeasibilityTests(unittest.TestCase):
         if logs:
             with open(logs[0], encoding='utf-8') as fh:
                 cls.log = fh.read()
+        # The saved plan: each profile's pair for this cycle is there, not in the CSV (v10 step 2b).
+        plans = sorted(glob.glob(os.path.join(cache, '.nfit.store', 'proposals', 'v1', '*', '*.json')), key=os.path.getmtime)
+        cls.members = {}
+        if plans:
+            with open(plans[-1], encoding='utf-8') as fh:
+                cls.members = json.load(fh)['members']
+
+    def cycle_pair(self, vm, profile):
+        """The pair of a profile for this cycle, as saved: (entitlement, VPs), or (None, None)."""
+        now = ((self.members.get(vm) or {}).get('profiles') or {}).get(profile, {}).get('currentCycle') or {}
+        return now.get('entitlement'), now.get('VPs')
 
     @classmethod
     def tearDownClass(cls):
@@ -124,7 +135,7 @@ class StructuralFeasibilityTests(unittest.TestCase):
         if label is None:
             hint = self.rows[vm]['Hint']
             label = (hint[0] if hint[:1] in ('O', 'B') else 'G') + '3'
-        return next(h for h in self.header if h.startswith(label + '-') and '_r' not in h)
+        return next(h[:-3] for h in self.header if h.startswith(label + '-') and h.endswith(' EC'))
 
     def section(self):
         # The CPU and Pool Plan and the role sections after it (the reading order of v10 B9).
@@ -141,36 +152,36 @@ class StructuralFeasibilityTests(unittest.TestCase):
 
     def test_csv_carries_only_the_major_alerts_in_vm_comments(self):
         members = [vm for vm, v in VMS.items() if v[2] == POOL_ID]
-        proposed = sum(float(self.rows[vm][self.planning_profile(vm)]) for vm in members)
+        proposed = sum(float(self.rows[vm][self.planning_profile(vm) + ' EC']) for vm in members)
         short = proposed > POOL_SIZE + 0.005
         for vm in VMS:
             # The CSV shows the current-cycle pair (v10 stage 3.1), which is
             # always one PowerVM accepts, so [VP_MISMATCH] is never expected.
             profile = self.planning_profile(vm)
-            ent = round(float(self.rows[vm][profile + '_rENT_Tactical']), 2)
-            vps = int(self.rows[vm][profile + '_rVCPU_Tactical'])
+            ent, vps = self.cycle_pair(vm, profile)
+            ent, vps = round(float(ent), 2), int(vps)
             mismatch = vps < math.ceil(ent - 1e-9) or vps > int(ent / MIN_ENT_PER_VP + 1e-6)
             self.assertFalse(mismatch, vm)
             expected = ['[POOL_SHORTFALL]'] if short and vm in members else []
-            comments = self.rows[vm]['VM_Comments']
+            comments = self.rows[vm]['Flags']
             found = re.findall(r'\[(?:POOL_SHORTFALL|VP_MISMATCH)\]', comments)
             self.assertEqual(found, expected, vm)
             if expected:                                       # alerts lead; other comments follow
                 self.assertTrue(comments.startswith('; '.join(expected)), comments)
             for column, value in self.rows[vm].items():        # nowhere else in the row
-                if column != 'VM_Comments':
+                if column != 'Flags':
                     self.assertNotIn('SHORTFALL', value or '')
                     self.assertNotIn('MISMATCH', value or '')
         for text in ('Pool and VP', 'Recommended Actions'):
             self.assertNotIn(text, self.csv_text)              # the checks stay in the rationale
-        for vm in VMS:                                         # the LPAR's own action is in NFIT - Action only
+        for vm in VMS:                                         # the LPAR's own action is in the Action column only
             for column, value in self.rows[vm].items():
-                if column != 'NFIT - Action':
+                if column != 'Action':
                     self.assertNotIn('VPs ', value or '', (vm, column))
 
     def test_pool_sums_agree_with_the_csv(self):
         members = [vm for vm, v in VMS.items() if v[2] == POOL_ID]
-        proposed = sum(float(self.rows[vm][self.planning_profile(vm)]) for vm in members)
+        proposed = sum(float(self.rows[vm][self.planning_profile(vm) + ' EC']) for vm in members)
         installed = sum(VMS[vm][0] for vm in members)
         raw = self.section()
         s = self.flat(raw)
@@ -187,7 +198,7 @@ class StructuralFeasibilityTests(unittest.TestCase):
             self.assertNotIn('defer', s)
             self.assertRegex(self.proc.stderr, r'\[WARN\] Pool and VP checks: 1 pool\(s\) cannot hold the proposed entitlements')
             for vm in members:                                 # every member row shows the CSV figures
-                value = float(self.rows[vm][self.planning_profile(vm)])
+                value = float(self.rows[vm][self.planning_profile(vm) + ' EC'])
                 change = re.escape(f'{value - VMS[vm][0]:+.2f}')
                 self.assertRegex(raw, rf'{vm}\s+{re.escape(self.planning_profile(vm))}( \(default\))?\s+'
                                       rf'{VMS[vm][0]:.2f}\s+{value:.2f}\s+{change}')
@@ -195,12 +206,12 @@ class StructuralFeasibilityTests(unittest.TestCase):
             actions = self.flat(rationale_parts.section(self.log, 'Recommended Actions'))
             self.assertRegex(actions, rf"Pool {POOL_ID}: (Raise the pool maximum from {units} to at least|This cycle's changes fit within)")
             # The planning action of a member whose entitlement rises names the pool change it waits for.
-            waiting = [vm for vm in members if 'the maximum of pool %s' % POOL_ID in self.rows[vm]['NFIT - Action']]
-            rising = [vm for vm in members if float(self.rows[vm][self.planning_profile(vm)]) > VMS[vm][0] + 0.005]
+            waiting = [vm for vm in members if 'the maximum of pool %s' % POOL_ID in self.rows[vm]['Action']]
+            rising = [vm for vm in members if float(self.rows[vm][self.planning_profile(vm) + ' EC']) > VMS[vm][0] + 0.005]
             self.assertTrue(set(waiting) <= set(rising), (waiting, rising))
             self.assertTrue(waiting, 'some rising member carries the pool prerequisite')
             for vm in waiting:
-                self.assertIn('(check licensing)', self.rows[vm]['NFIT - Action'])
+                self.assertIn('(check licensing)', self.rows[vm]['Action'])
         else:
             self.assertIn(f'Pool {POOL_ID} - fits: {proposed:.2f} processing units proposed against a maximum of {units}', s)
         self.assertNotIn('Pool 0 -', s)                        # the default pool is not assessed
@@ -214,25 +225,25 @@ class StructuralFeasibilityTests(unittest.TestCase):
             row = self.rows[vm]
             current_ent, current_vp = VMS[vm][0], VMS[vm][1]
             for column in self.header:
-                if not column.endswith('_rENT_Tactical'):
+                if not re.fullmatch(r'[A-Z]\d?-\d+W\d+ EC', column):
                     continue
-                name = column[:-len('_rENT_Tactical')]
-                if row[column] == '' or row[name] == '':           # no result: no pair is stated
-                    self.assertEqual((row[column], row[name + '_rVCPU_Tactical']), ('', ''), (vm, name))
+                name = column[:-len(' EC')]
+                ent, vps = self.cycle_pair(vm, name)
+                if ent is None or row[column] == '':               # no result: no pair is stated
+                    self.assertEqual((ent, vps), (None, None), (vm, name))
                     continue
-                ent, vps = float(row[column]), int(row[name + '_rVCPU_Tactical'])
+                ent, vps = float(ent), int(vps)
                 self.assertLessEqual(ent, vps + 1e-9, (vm, name))
                 self.assertGreaterEqual(ent, MIN_ENT_PER_VP * vps - 1e-9, (vm, name))
                 # VPs rise only where the target entitlement needs them.
                 if vps > current_vp:
-                    self.assertEqual(vps, math.ceil(float(row[name]) - 1e-9), (vm, name))
+                    self.assertEqual(vps, math.ceil(float(row[column]) - 1e-9), (vm, name))
             profile = self.planning_profile(vm)
             self.assertEqual(row['Planning Profile'], profile, vm)
             if vm in VIOS:                                     # the aligned pair: test_vios_pair_sized_to_the_larger
                 continue
-            self.assertEqual(row['NFIT - ENT'], row[profile + '_rENT_Tactical'], vm)
-            self.assertEqual(row['NFIT - VCPU'], row[profile + '_rVCPU_Tactical'], vm)
-            ent, vps, action = float(row['NFIT - ENT']), int(row['NFIT - VCPU']), row['NFIT - Action']
+            self.assertEqual((float(row['Cycle EC']), int(row['Cycle VP'])), tuple(self.cycle_pair(vm, profile)), vm)
+            ent, vps, action = float(row['Cycle EC']), int(row['Cycle VP']), row['Action']
             if abs(ent - current_ent) >= 0.005:
                 self.assertIn(f'entitlement {current_ent:.2f} to {ent:.2f}', action, vm)
             if vps != current_vp:
@@ -256,7 +267,7 @@ class StructuralFeasibilityTests(unittest.TestCase):
             # The CSV adds the pool change an increase waits for, which is known only once
             # every member is sized; the LPAR's own action is the same in both places.
             own = re.sub(r'^First raise the maximum of pool \d+ from \S+ to at least \d+ processing units \(check licensing\)\. ', '',
-                         row['NFIT - Action'])
+                         row['Action'])
             own = re.sub(r' The target needs the maximum of pool \d+ raised to at least \d+ processing units \(check licensing\)\.$', '', own)
             blocks = [m.start() for m in re.finditer(r'^  At a glance$', text, re.M)]
             found = False
@@ -264,15 +275,15 @@ class StructuralFeasibilityTests(unittest.TestCase):
                 block = text[b:text.index('\n\n', b)]
                 block = ' '.join(block.split())                               # one label width a block (v10 B9b); a long value is continued (B9c)
                 if f"Current-cycle action : {own}" in block:
-                    vps = int(row['NFIT - VCPU'])
-                    self.assertIn(f"Current cycle : {float(row['NFIT - ENT']):.2f} entitlement on "
+                    vps = int(row['Cycle VP'])
+                    self.assertIn(f"Current cycle : {float(row['Cycle EC']):.2f} entitlement on "
                                   + ('1 VP' if vps == 1 else f'{vps} VPs'), block, vm)
                     found = True
                     break
             self.assertTrue(found, vm)
 
     def test_entitlement_totals_agree_with_the_csv(self):
-        """The Entitlement Totals section adds up the CSV: installed, NFIT - ENT
+        """The Entitlement Totals section adds up the CSV: installed, Cycle EC
         and the planning-profile target, an LPAR without a result at its
         installed entitlement (v10 stage 3.1)."""
         import rationale_parts
@@ -286,13 +297,13 @@ class StructuralFeasibilityTests(unittest.TestCase):
             row, profile = self.rows[vm], self.planning_profile(vm)
             ent = cents(VMS[vm][0])
             installed += ent
-            if row['NFIT - ENT'] == '' or row[profile] == '':
+            if row['Cycle EC'] == '' or row[profile + ' EC'] == '':
                 cycle, target = cycle + ent, target + ent
             elif vm in VIOS:                                   # the pair's combined target
-                cycle += cents(row['NFIT - ENT'])
-                target += sum(cents(self.rows[v][profile]) for v in VIOS)
+                cycle += cents(row['Cycle EC'])
+                target += sum(cents(self.rows[v][profile + ' EC']) for v in VIOS)
             else:
-                cycle, target = cycle + cents(row['NFIT - ENT']), target + cents(row[profile])
+                cycle, target = cycle + cents(row['Cycle EC']), target + cents(row[profile + ' EC'])
         self.assertRegex(text, rf'(?m)^    All LPARs\s+{len(VMS)}\s+{installed / 100:.2f}\s+{cycle / 100:.2f}\s+{target / 100:.2f}$')
         self.assertRegex(text, rf'(?m)^    Excluding VIOS\s+{len(VMS) - len(VIOS)}\s')
         self.assertRegex(text, rf'(?m)^      VIOS\s+{len(VIOS)}\s')
@@ -304,30 +315,30 @@ class StructuralFeasibilityTests(unittest.TestCase):
         profile columns keep each VIOS's own figures (v10 stage 3.1b, design
         revision 2)."""
         rows = {vm: self.rows[vm] for vm in VIOS}
-        own = [round(float(rows[vm]['P-99W1']), 2) for vm in VIOS]
+        own = [round(float(rows[vm]['P-99W1 EC']), 2) for vm in VIOS]
         combined = sum(int(round(v * 100)) for v in own) / 100
         import rationale_parts
         section = rationale_parts.section(self.log, 'VIOS Pairs')
         own_vps = 0                                            # the strategic VPs are in the rationale only
         for vm in VIOS:
-            m = re.search(rf'(?m)^      {vm}\s+P-99W1\s+own target {float(rows[vm]["P-99W1"]):.2f} on (\d+) VPs?;', section)
+            m = re.search(rf'(?m)^      {vm}\s+P-99W1\s+own target {float(rows[vm]["P-99W1 EC"]):.2f} on (\d+) VPs?;', section)
             self.assertIsNotNone(m, vm)
             own_vps += int(m.group(1))
         target_vps = max(own_vps, math.ceil(combined - 1e-9))
         for vm, row in rows.items():
             self.assertEqual(row['Planning Profile'], 'P-99W1', vm)
-            ent, vps = float(row['NFIT - ENT']), int(row['NFIT - VCPU'])
+            ent, vps = float(row['Cycle EC']), int(row['Cycle VP'])
             self.assertLessEqual(ent, vps + 1e-9, vm)
             self.assertGreaterEqual(ent, MIN_ENT_PER_VP * vps - 1e-9, vm)
             self.assertLessEqual(ent, combined + 1e-9, vm)
             partner = [v for v in VIOS if v != vm][0]
             vp_text = '1 VP' if target_vps == 1 else f'{target_vps} VPs'
-            self.assertTrue(row['NFIT - Action'].startswith(
+            self.assertTrue(row['Action'].startswith(
                 f'Combined VIOS sizing with {partner} (planning scenario): own targets '
-                f'{own[0]:.2f} + {own[1]:.2f}, margin 0% = {combined:.2f} entitlement on {vp_text}.'), row['NFIT - Action'])
-            self.assertNotEqual(row['P-99W1'], '', vm)          # own figures kept in the profile column
+                f'{own[0]:.2f} + {own[1]:.2f}, margin 0% = {combined:.2f} entitlement on {vp_text}.'), row['Action'])
+            self.assertNotEqual(row['P-99W1 EC'], '', vm)          # own figures kept in the profile column
         # Same installed pair and the same target: the same current-cycle pair.
-        self.assertEqual(len({(r['NFIT - ENT'], r['NFIT - VCPU']) for r in rows.values()}), 1)
+        self.assertEqual(len({(r['Cycle EC'], r['Cycle VP']) for r in rows.values()}), 1)
         self.assertIn('vio1, vio2 (named by vios_peer)', section)
         self.assertIn(f'combined on P-99W1: {own[0]:.2f} + {own[1]:.2f}, margin 0% = {combined:.2f} on {vp_text}', section)
         self.assertIn('planning scenario', self.flat(section))
@@ -339,12 +350,21 @@ class StructuralFeasibilityTests(unittest.TestCase):
         for column in ('RunQ_Tactical', 'RunQ_Strategic', 'RunQ_Potential', 'RunQ_Source', 'VCPU_Constraints',
                        'NETT', 'NETT%'):
             self.assertNotIn(column, self.header)
-        self.assertFalse([c for c in self.header if c.endswith('_rVCPU') or c.endswith('_rVCPU_EntBounded')])
-        self.assertEqual(len(self.header), 21 + 3 * 13)
-        self.assertEqual(self.header[:21], [
-            'VM', 'TIER', 'Hint', 'Planning Profile', 'Pattern', 'SMT', 'Serial', 'SystemType', 'Pool Name',
-            'Pool ID', 'Pool Size', 'Current - ENT', 'Current - VCPU', 'NFIT - ENT', 'NFIT - VCPU', 'NFIT - Action',
-            'VM_Comments', 'Pressure', 'PressureDetail', 'Peak', 'Peak_P-99W1'])
+        self.assertFalse([c for c in self.header if re.search(r'_rVCPU|_rENT|_Tactical|EntBounded', c)])
+        # v10 step 2b: one style; identity, placement, decision, evidence, then each profile as a pair.
+        self.assertEqual(len(self.header), 26 + 2 * 13)
+        self.assertEqual(self.header[:26], [
+            'VM', 'Role', 'Tier', 'Hint', 'Pattern', 'Planning Profile', 'System Serial', 'System Type', 'Pool ID', 'Pool Name', 'Pool Size',
+            'Min Pool Size', 'SMT', 'Capped', 'Current EC', 'Current VP', 'Cycle EC', 'Cycle VP', 'Target EC', 'Target VP', 'Action', 'Flags',
+            'Pressure', 'Pressure Detail', 'Peak PhysC', 'P99 PhysC'])
+        self.assertEqual(self.header[26:30], ['P-99W1 EC', 'P-99W1 VP', 'G1-99W5 EC', 'G1-99W5 VP'])
+        self.assertFalse([c for c in self.header if re.search(r'_| - |[a-z][A-Z]', c.replace('PhysC', ''))])
+        for vm, row in self.rows.items():
+            self.assertEqual(row['Role'], 'VIOS' if vm in VIOS else '', vm)
+            self.assertIn(row['Capped'], ('Yes', 'No', 'Unknown'), vm)
+            if vm not in VIOS:                                     # an ordinary LPAR: the resolved target is its planning profile's own
+                profile = row['Planning Profile']
+                self.assertEqual((row['Target EC'], row['Target VP']), (row[profile + ' EC'], row[profile + ' VP']), vm)
         p = subprocess.run(['perl', os.path.join(self.root, 'nfit-profile'), '--nmondir', self.cache,
                             '--excel-formulas', 'true'], capture_output=True, text=True, cwd=self.root)
         self.assertNotEqual(p.returncode, 0)
@@ -354,7 +374,7 @@ class StructuralFeasibilityTests(unittest.TestCase):
         import rationale_parts
         reference = rationale_parts.terminology(self.log)
         for term in ('Planning profile', 'Pool entitlement', 'Entitlement and', 'Recommended', 'rENT_Tactical',
-                     'rVCPU_Tactical', 'VP reduction step', 'MaxCPU', 'Planning Profile', 'NFIT - ENT /', 'NFIT - Action',
+                     'rVCPU_Tactical', 'VP reduction step', 'MaxCPU', 'Planning Profile', 'Cycle EC /', 'Action',
                      '[POOL_SHORTFALL]', '[VP_MISMATCH]', 'Totals'):
             self.assertIn(term, reference)
 

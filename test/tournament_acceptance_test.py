@@ -178,7 +178,7 @@ class CapacityPlanReportTests(unittest.TestCase):
         self.assertIn('LPARs: 3 (2 to increase, 1 already sufficient)', text)
         self.assertIn('to add: +0.60 processing units (of which +0.00 only to reach the PowerVM minimum per VP), +1 VPs (of which +0 only to carry the entitlement)', text)
         self.assertIn('checks: planned below installed 0; entitlement and VPs PowerVM cannot configure together 0; increases missing a dependency in their row 1', text)
-        self.assertIn("this cycle's recommendation (NFIT - ENT / NFIT - VCPU) below the event figure: 1 LPAR (it adds VPs only to carry the entitlement: 1; limited by pool 7's maximum: 1)", text)
+        self.assertIn("this cycle's recommendation (Cycle EC / Cycle VP) below the event figure: 1 LPAR (it adds VPs only to carry the entitlement: 1; limited by pool 7's maximum: 1)", text)
         self.assertIn('increases resting on run-queue readings flagged as doubtful (confirm before the event): 1 LPAR, +0.60 processing units, +0 VPs', text)
         self.assertIn('totals: installed 5.10 processing units / 9 VPs; event requirement 1.50 processing units; planned 5.70 / 10 VPs (installed kept where it is higher)', text)
         self.assertIn('pool 7: raise the maximum from 7 to at least 8 (planned entitlements 7.40)', text)

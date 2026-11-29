@@ -15,6 +15,7 @@ contested again.
 import csv
 import glob
 import json
+import re
 from pathlib import Path
 import subprocess
 import shutil
@@ -122,21 +123,21 @@ class CutProtectionTest(unittest.TestCase):
         row = lambda text: next(r for r in csv.DictReader(text.splitlines()) if r['VM'] == 'vmA')
         on, off = row(csv_on), row(csv_off)
         for profile, r in records.items():
-            self.assertAlmostEqual(r['target'], float(off[profile]), places=2, msg=profile)
+            self.assertAlmostEqual(r['target'], float(off[profile + ' EC']), places=2, msg=profile)
             if r['cut'] and r['status'] == 'bound':
-                self.assertEqual(on[profile], '2.00', profile)
-        self.assertEqual(on['NFIT - ENT'], '2.00')
-        self.assertLess(float(off['NFIT - ENT']), 2.0)
-        self.assertTrue(on['NFIT - Action'].startswith('Cut limited to 2.00 (profile %s): busy work reached this level while pool 7 was contested'
-                                                       % off['NFIT - ENT']), on['NFIT - Action'])
-        self.assertFalse(off['NFIT - Action'].startswith('Cut limited'))
+                self.assertEqual(on[profile + ' EC'], '2.00', profile)
+        self.assertEqual(on['Cycle EC'], '2.00')
+        self.assertLess(float(off['Cycle EC']), 2.0)
+        self.assertTrue(on['Action'].startswith('Cut limited to 2.00 (profile %s): busy work reached this level while pool 7 was contested'
+                                                       % off['Cycle EC']), on['Action'])
+        self.assertFalse(off['Action'].startswith('Cut limited'))
         # The prefix appears exactly where the published planning figure moved: vmB's bound
         # raises some alternatives but leaves its planning entitlement as it was.
         rows_on = {r['VM']: r for r in csv.DictReader(csv_on.splitlines())}
         for r_off in csv.DictReader(csv_off.splitlines()):
             r_on = rows_on[r_off['VM']]
-            moved = float(r_on['NFIT - ENT']) > float(r_off['NFIT - ENT']) + 0.005
-            self.assertEqual(r_on['NFIT - Action'].startswith('Cut limited'), moved, r_off['VM'])
+            moved = float(r_on['Cycle EC']) > float(r_off['Cycle EC']) + 0.005
+            self.assertEqual(r_on['Action'].startswith('Cut limited'), moved, r_off['VM'])
 
     def gates(self, *flags):
         shutil.rmtree(self.cache / '.nfit.store' / 'proposals', ignore_errors=True)
@@ -163,7 +164,7 @@ class CutProtectionTest(unittest.TestCase):
         none_gates, none_rows, none_log = self.gates('--no-cut-protection')
         self.assertEqual(none_gates['vmS'], {'applied (legacy: no pool evidence for the current state)'})
         self.assertIn('applies as legacy policy: no pool evidence for the current state', none_log)
-        profiles = [k for k in rows['vmS'] if k + '_rENT_Tactical' in rows['vmS']]
+        profiles = [k for k in rows['vmS'] if re.fullmatch(r'[A-Z]\d?-\d+W\d+ EC', k)]                    # each profile's own target
         lower = 0
         for name in profiles:
             self.assertLessEqual(float(rows['vmS'][name]), float(off_rows['vmS'][name]) + 1e-9, name)
@@ -172,7 +173,7 @@ class CutProtectionTest(unittest.TestCase):
             self.assertEqual(rows['vmA'][name], off_rows['vmA'][name], name)      # contested: unchanged
         self.assertGreater(lower, 0)
         for vm in rows:                                                          # every pair stays valid
-            ent, vps = float(rows[vm]['NFIT - ENT']), int(rows[vm]['NFIT - VCPU'])
+            ent, vps = float(rows[vm]['Cycle EC']), int(rows[vm]['Cycle VP'])
             self.assertTrue(0.05 * vps - 1e-9 <= ent <= vps + 1e-9, vm)
 
     def test_a_withheld_borrowing_allowance_does_not_hold_the_vp_step(self):
@@ -191,9 +192,9 @@ class CutProtectionTest(unittest.TestCase):
         gates, rows, log = self.gates()
         row = rows['vmS']
         self.assertEqual(gates['vmS'], {'withheld (no contested minute)'})
-        self.assertEqual((row['Current - ENT'], row['Current - VCPU']), ('1.50', '6'))
+        self.assertEqual((row['Current EC'], row['Current VP']), ('1.50', '6'))
         # The false block is gone: the planning profile's VPs take a step, and the reason for the exemption is stated.
-        self.assertEqual((row['G3-95W15_rVCPU_Tactical'], row['NFIT - VCPU']), ('5', '5'))
+        self.assertEqual(row['Cycle VP'], '5')
         # Stated once, under its own label (v10 B9b): the note of the step no longer repeats it.
         self.assertIn('Strategic capacity check : Exempt - the pool-borrowing budget is the only condition not met, and it is not '
                       'applied because no competition for the pool was observed', ' '.join(log.split()))
@@ -204,25 +205,26 @@ class CutProtectionTest(unittest.TestCase):
         # Genuine safety evidence still limits the step: served bursts make it CAUTION, one VP only (the tier's rate is 3).
         self.assertIn('CAUTION: limited to 1 VP this cycle (material served-burst evidence', ' '.join(log.split()))
         # And still blocks where it should: the P profile's candidate fails the check of the pair it would leave.
-        self.assertEqual(row['P-99W1_rVCPU_Tactical'], '6')
+        # A profile's pair for this cycle, other than the planning profile's, is in the saved plan (v10 step 2b).
+        self.assertEqual(json.loads(self.snapshot().read_text())['members']['vmS']['profiles']['P-99W1']['currentCycle']['VPs'], 6)
         self.assertIn('BLOCK: candidate 5 VPs failed the immediate guarantee check; held at current 6 VPs', ' '.join(log.split()))
         # D-028 does not touch the entitlement the workload asks for: the profile figures are those of a run in which
         # nothing is exempt (the uplift withheld by switch, without pool evidence).
         _, held_rows, held_log = self.gates('--research-no-peak-uplift')
         held = held_rows['vmS']
-        for name in [k for k in row if k + '_rENT_Tactical' in row]:
+        for name in [k for k in row if re.fullmatch(r'[A-Z]\d?-\d+W\d+ EC', k)]:
             self.assertEqual(row[name], held[name], name)
         # That switch is not the supported exemption: its N/A still holds the VPs.
-        self.assertEqual((held['G3-95W15_rVCPU_Tactical'], held['NFIT - VCPU']), ('6', '6'))
+        self.assertEqual(held['Cycle VP'], '6')
         self.assertIn('strategic guarantee invariant not positively proven (N/A)', ' '.join(held_log.split()))
         self.assertNotIn('guarantee check of the strategic pair exempt', held_log)
         self.assertNotIn('Strategic capacity check : Exempt', ' '.join(held_log.split()))
         self.assertIn('Strategic capacity check : N/A', ' '.join(held_log.split()))
         # With VPs now coming down, the entitlement of this cycle is staged by the existing staging guard (1.01 on the
         # way to 0.52); with the VPs held it went to 0.52 at once. The target is the same.
-        self.assertEqual((row['G3-95W15'], held['G3-95W15']), ('0.52', '0.52'))
-        self.assertEqual((row['NFIT - ENT'], held['NFIT - ENT']), ('1.01', '0.52'))
-        self.assertIn('Target 0.52 entitlement on 2 VPs over later cycles.', row['NFIT - Action'])
+        self.assertEqual((row['G3-95W15 EC'], held['G3-95W15 EC']), ('0.52', '0.52'))
+        self.assertEqual((row['Cycle EC'], held['Cycle EC']), ('1.01', '0.52'))
+        self.assertIn('Target 0.52 entitlement on 2 VPs over later cycles.', row['Action'])
 
     def test_replay_scores_the_recorded_levels(self):
         self.standard()
@@ -275,10 +277,10 @@ class CutProtectionTest(unittest.TestCase):
         self.assertRegex(flat, r'Pool 7: trial increase of the pool maximum from 4 to 5 processing units, then re-measure\. The pool was at '
                                r'its maximum of 4 in \d+ minutes on 2 days, with busy work above entitlement on 1 LPAR in its profile hours \(vmA\)\. A trial, '
                                r'not a measured requirement\. Check licensing\.')
-        self.assertRegex(rows['vmA']['NFIT - Action'], r"Pool 7 was at its maximum with this LPAR's busy work above its entitlement on \d+ "
+        self.assertRegex(rows['vmA']['Action'], r"Pool 7 was at its maximum with this LPAR's busy work above its entitlement on \d+ "
                                                        r'minutes? over 2 days: a trial increase of the pool to 5 is recommended\.$')
         for vm in ('vmB', 'vmS', 'vmX'):
-            self.assertNotIn('trial increase of the pool', rows[vm]['NFIT - Action'], vm)
+            self.assertNotIn('trial increase of the pool', rows[vm]['Action'], vm)
         self.assertRegex(flat, r'Pool 9 was at its maximum of 2 in \d+ minutes on 1 day: too seldom to act on\.')
         self.assertNotIn('Pool 7 was at its maximum in', flat)        # the older observation line gives way
 
@@ -344,7 +346,7 @@ class CutProtectionTest(unittest.TestCase):
         self.assertGreater(published, 0)
         row = next(r for r in csv.DictReader(text.splitlines()) if r['VM'] == 'vmA')
         if (profiles[row['Planning Profile']].get('contestedFloor') or {}).get('applied'):
-            self.assertRegex(row['NFIT - Action'], r'Target raised to \d+\.\d\d: profile-level protection of observed work during pool competition; '
+            self.assertRegex(row['Action'], r'Target raised to \d+\.\d\d: profile-level protection of observed work during pool competition; '
                                                    r'\d+ observations over 1 day\.')
         raised = 0
         for name, c in ((p, v['contestedLevel']) for p, v in profiles.items() if 'contestedLevel' in v):

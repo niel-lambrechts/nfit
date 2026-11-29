@@ -98,7 +98,7 @@ class VpTargetTest(unittest.TestCase):
         cycle = p['currentCycle']
         self.assertLess(cycle['VPs'], 8)                                           # not held at the installed 8
         self.assertGreaterEqual(cycle['VPs'], 5)                                   # nor below what the peak needs
-        self.assertRegex(row['NFIT - Action'], r'VPs 8 to %d\b' % cycle['VPs'])
+        self.assertRegex(row['Action'], r'VPs 8 to %d\b' % cycle['VPs'])
         self.assertNotIn('BLOCK', self.members['peaky'].get('published', {}).get('comments') or '')
         self.assertTrue(0.05 * cycle['VPs'] <= cycle['entitlement'] <= cycle['VPs'])
         # What this cycle keeps above the workload figure is named: the staging guard, not workload demand.
@@ -109,7 +109,7 @@ class VpTargetTest(unittest.TestCase):
             self.assertLess(parts['stagingGuard'], 4.0)
         # The target itself is the workload's: the planning profile's figure on the peak's 5 VPs.
         self.assertEqual(p['recommendedVPs'], 5)
-        self.assertRegex(row['NFIT - Action'], r'Target %.2f entitlement on 5 VPs over later cycles' % p['entitlement'])
+        self.assertRegex(row['Action'], r'Target %.2f entitlement on 5 VPs over later cycles' % p['entitlement'])
 
     def test_a_genuine_block_still_holds(self):
         p = self.sized('nearfull')
@@ -125,7 +125,7 @@ class VpTargetTest(unittest.TestCase):
         self.assertEqual((p['recommendedVPs'], p['currentCycle']['VPs']), (1, 1))
         self.assertGreaterEqual(p['currentCycle']['entitlement'], 0.05)
         self.assertNotIn('widthAboveRange', p)
-        self.assertNotRegex((row['VM_Comments'] or '') + row['NFIT - Action'], r'(?i)ratio|VP:ENT')
+        self.assertNotRegex((row['Flags'] or '') + row['Action'], r'(?i)ratio|VP:ENT')
 
     def test_the_cap_stays_a_restriction_of_its_own(self):
         p = self.sized('capped')

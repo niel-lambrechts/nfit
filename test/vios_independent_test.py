@@ -92,7 +92,7 @@ class ViosIndependentTest(unittest.TestCase):
         return m['profiles'][m['planningProfile']]
 
     def figures(self, case):
-        return {vm: (r['NFIT - ENT'], r['NFIT - VCPU'], r['NFIT - Action']) for vm, r in self.rows[case].items()}
+        return {vm: (r['Cycle EC'], r['Cycle VP'], r['Action']) for vm, r in self.rows[case].items()}
 
     def test_the_default_is_match_larger(self):
         self.assertEqual(self.figures('default'), self.figures('match_larger'))
@@ -105,12 +105,12 @@ class ViosIndependentTest(unittest.TestCase):
         self.assertAlmostEqual(combined['targetEntitlement'], self.own('combined', 'viosA')['entitlement'] + self.own('combined', 'viosB')['entitlement'], places=2)
         self.assertGreater(combined['targetEntitlement'], role['targetEntitlement'])
         self.assertNotIn('viosPolicy', self.members['default']['viosA'])
-        self.assertNotIn('Independent VIOS sizing', self.rows['default']['viosA']['NFIT - Action'])
+        self.assertNotIn('Independent VIOS sizing', self.rows['default']['viosA']['Action'])
 
     def test_match_larger_is_as_before_with_the_review_beside_it(self):
         a, b = (self.members['match_larger'][vm]['role'] for vm in ('viosA', 'viosB'))
         self.assertEqual((a['mode'], a['targetEntitlement']), ('match_larger', b['targetEntitlement']))
-        self.assertIn('match_larger; takeover capacity not verified', self.rows['match_larger']['viosB']['NFIT - Action'])
+        self.assertIn('match_larger; takeover capacity not verified', self.rows['match_larger']['viosB']['Action'])
         self.assertIn('Takeover review, viosA: carrying the work of viosB as well is estimated at', self.log['match_larger'])
 
     def test_independent_keeps_each_vios_on_its_own_workload(self):
@@ -118,10 +118,10 @@ class ViosIndependentTest(unittest.TestCase):
             m, row, p = self.members['independent'][vm], self.rows['independent'][vm], self.own('independent', vm)
             self.assertNotIn('role', m)                                               # no pair figure: sized as any LPAR
             self.assertEqual(m['viosPolicy']['mode'], 'independent')
-            self.assertEqual(row['NFIT - ENT'], '%.2f' % p['currentCycle']['entitlement'])
-            self.assertEqual(str(row['NFIT - VCPU']), str(p['currentCycle']['VPs']))
+            self.assertEqual(row['Cycle EC'], '%.2f' % p['currentCycle']['entitlement'])
+            self.assertEqual(str(row['Cycle VP']), str(p['currentCycle']['VPs']))
             self.assertEqual(float(m['poolMember']['proposed_ent']), max(p['entitlement'], 0.05 * p['recommendedVPs']))
-            self.assertIn('Independent VIOS sizing (vios_sizing = independent): sized on its own workload, not for the work of', row['NFIT - Action'])
+            self.assertIn('Independent VIOS sizing (vios_sizing = independent): sized on its own workload, not for the work of', row['Action'])
             self.assertEqual(m.get('estateRole'), 'vios')                             # still counted as a VIOS in the totals
         a, b = self.own('independent', 'viosA')['entitlement'], self.own('independent', 'viosB')['entitlement']
         self.assertGreater(a, b)                                                       # unequal own targets, kept unequal
@@ -131,7 +131,7 @@ class ViosIndependentTest(unittest.TestCase):
         # The own figures of the VIOS (their profile columns) are the same under every policy; only the pair figure differs.
         planning = self.members['independent']['viosA']['planningProfile']
         for case in ('default', 'combined'):
-            self.assertEqual(self.rows[case]['viosA'][planning], self.rows['independent']['viosA'][planning], case)
+            self.assertEqual(self.rows[case]['viosA'][planning + ' EC'], self.rows['independent']['viosA'][planning + ' EC'], case)
 
     def test_the_takeover_review_is_an_estimate_beside_the_sizing(self):
         a, b = self.own('independent', 'viosA')['entitlement'], self.own('independent', 'viosB')['entitlement']
@@ -139,8 +139,8 @@ class ViosIndependentTest(unittest.TestCase):
         self.assertAlmostEqual(review['combinedEstimate'], a + b, places=2)
         self.assertEqual((review['takeoverReview']['capped'], review['takeoverReview']['borrowing']), (0, 1))
         self.assertEqual(self.members['independent']['viosB']['viosPolicy']['takeoverReview']['capped'], 1)
-        self.assertRegex(self.rows['independent']['viosA']['NFIT - Action'], r'A takeover of viosB would rely on borrowing \d\.\d\d above its entitlement \(combined estimate \d\.\d\d, not measured\); not verified\.')
-        self.assertRegex(self.rows['independent']['viosB']['NFIT - Action'], r'It is capped and cannot borrow: a takeover of viosA \(combined estimate \d\.\d\d\) is not covered\.')
+        self.assertRegex(self.rows['independent']['viosA']['Action'], r'A takeover of viosB would rely on borrowing \d\.\d\d above its entitlement \(combined estimate \d\.\d\d, not measured\); not verified\.')
+        self.assertRegex(self.rows['independent']['viosB']['Action'], r'It is capped and cannot borrow: a takeover of viosA \(combined estimate \d\.\d\d\) is not covered\.')
         log = self.log['independent']
         self.assertIn('independent (vios_sizing = independent for both): each sized on its own workload; no pair figure is applied.', log)
         self.assertIn('independent sizing (vios_sizing = independent): sized on its own workload, not for the work of viosB (see VIOS Pairs)', log)

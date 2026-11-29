@@ -91,7 +91,7 @@ class ModelDemandTests(unittest.TestCase):
             for vm in LPARS:
                 self.assertIn(PROFILE, record[vm]['forecast'], (model, name, vm))
                 # The sized figure is the one the CSV publishes for the profile.
-                self.assertAlmostEqual(record[vm]['sized'][PROFILE], float(run['rows'][vm][PROFILE]), delta=0.006, msg=(model, name, vm))
+                self.assertAlmostEqual(record[vm]['sized'][PROFILE], float(run['rows'][vm][PROFILE + ' EC']), delta=0.006, msg=(model, name, vm))
 
     def test_protection_changes_the_sized_figure_and_never_the_stored_demand(self):
         for model in ('predictive_peak', 'recency_decay', 'multiplicative_seasonal'):
@@ -128,8 +128,8 @@ class ModelDemandTests(unittest.TestCase):
             self.assertEqual(d['SizingInputSource'], 'seasonal model demand', vm)
             self.assertAlmostEqual(demand / engine, 1.2, delta=0.04, msg=vm)                 # the multiplier, on a base that is present
             self.assertAlmostEqual(float(d['BasePlanningDemand']), demand, places=3, msg=vm)  # no additive on this fixture
-            self.assertGreaterEqual(float(run['rows'][vm][PROFILE]), demand - 0.006, vm)     # the chain's rules only add to it
-        self.assertAlmostEqual(float(run['rows']['vmS'][PROFILE]), 0.60, places=2)           # 0.50 x 1.2: published, where 0.50 was before
+            self.assertGreaterEqual(float(run['rows'][vm][PROFILE + ' EC']), demand - 0.006, vm)     # the chain's rules only add to it
+        self.assertAlmostEqual(float(run['rows']['vmS'][PROFILE + ' EC']), 0.60, places=2)           # 0.50 x 1.2: published, where 0.50 was before
 
     def test_historical_evidence_checks_read_the_measured_value_of_the_window(self):
         # CPU ceiling and flatlining, hot-thread and low-utilisation dampening judge what was measured.
@@ -155,20 +155,20 @@ class ModelDemandTests(unittest.TestCase):
     def test_the_research_switch_gives_the_earlier_sizing_and_recency_decay_is_not_touched(self):
         run = self.runs[('multiplicative_seasonal', 'engineInput')]
         self.assertEqual(self.terms('multiplicative_seasonal', 'engineInput', 'vmS')['SizingInputSource'], 'engine profile value')
-        self.assertAlmostEqual(float(run['rows']['vmS'][PROFILE]), 0.50, places=2)           # the multiplier was lost
+        self.assertAlmostEqual(float(run['rows']['vmS'][PROFILE + ' EC']), 0.50, places=2)           # the multiplier was lost
         # Recency decay assembles its own requirement: the same figures with and without the switch.
         a, b = self.runs[('recency_decay', 'unprotected')], self.runs[('recency_decay', 'engineInput')]
         for vm in LPARS:
-            self.assertEqual(a['rows'][vm][PROFILE], b['rows'][vm][PROFILE], vm)
-            self.assertEqual(a['rows'][vm]['NFIT - ENT'], b['rows'][vm]['NFIT - ENT'], vm)
+            self.assertEqual(a['rows'][vm][PROFILE + ' EC'], b['rows'][vm][PROFILE + ' EC'], vm)
+            self.assertEqual(a['rows'][vm]['Cycle EC'], b['rows'][vm]['Cycle EC'], vm)
             self.assertEqual(a['record'][vm]['forecast'], b['record'][vm]['forecast'], vm)
 
     def test_the_protected_target_reaches_the_published_result_and_the_pool_plan(self):
         run = self.runs[('predictive_peak', 'protected')]
         record, row = run['record']['vmB'], run['rows']['vmB']
         self.assertLess(record['forecast'][PROFILE], record['sized'][PROFILE])               # demand 0.90, protected at 0.97
-        self.assertAlmostEqual(float(row[PROFILE]), record['sized'][PROFILE], places=2)
-        self.assertRegex(row['NFIT - Action'], r'^Event window: Cut limited to 0\.97 ')
+        self.assertAlmostEqual(float(row[PROFILE + ' EC']), record['sized'][PROFILE], places=2)
+        self.assertRegex(row['Action'], r'^Event window: Cut limited to 0\.97 ')
         self.assertRegex(run['log'], r'\n  7\s+2\s+4\.00\s+2\.97\s')                         # pool 7: 2.00 + 0.97 in the event plan
 
 

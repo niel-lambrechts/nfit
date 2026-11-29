@@ -15,7 +15,7 @@
 #                                                              1.50: where a VP-only
 #                                                              consolidation would stop
 #              VP step of this cycle (rVCPU_Tactical)      2
-#              published NFIT - ENT / NFIT - VCPU          0.82 / 2
+#              published Cycle EC / Cycle VP          0.82 / 2
 #
 #            Both figures come down in the same cycle. That is the intended
 #            policy (coordinated right-sizing; v10 stage 3.1, decision 3.1-D3),
@@ -84,27 +84,28 @@ class Stage1ReductionTests(unittest.TestCase):
     def test_the_lpar_is_an_ordinary_one_on_its_default_planning_profile(self):
         self.assertEqual(self.row['Planning Profile'], PROFILE)
         self.assertNotIn('role', self.member)
-        self.assertEqual((self.row['Current - ENT'], self.row['Current - VCPU']), ('1.50', '4'))
+        self.assertEqual((self.row['Current EC'], self.row['Current VP']), ('1.50', '4'))
 
     def test_the_vp_targets_and_the_step_of_this_cycle(self):
         self.assertEqual(self.sized['recommendedVPs'], 1)             # strategic rVCPU
         self.assertEqual(self.sized['entitlementBoundedVPs'], 2)      # rVCPU_EntBounded: still carries the installed 1.50
         self.assertEqual(self.sized['tacticalVPs'], 2)                # the VP step of this cycle
-        self.assertEqual(self.row[PROFILE + '_rVCPU_Tactical'], '2')
+        self.assertEqual(self.sized['currentCycle']['VPs'], 2)
+        self.assertEqual((self.row[PROFILE + ' VP'], self.row['Target VP']), ('1', '1'))     # the CSV: the profile's target and the resolved target
         # The step is between the strategic target and the installed count.
         self.assertLessEqual(self.sized['recommendedVPs'], self.sized['entitlementBoundedVPs'])
         self.assertLessEqual(self.sized['entitlementBoundedVPs'], self.sized['tacticalVPs'])
-        self.assertLessEqual(self.sized['tacticalVPs'], int(self.row['Current - VCPU']))
+        self.assertLessEqual(self.sized['tacticalVPs'], int(self.row['Current VP']))
 
     def test_the_entitlement_target_is_the_profiles_own_figure(self):
-        self.assertEqual(self.row[PROFILE], '0.82')
+        self.assertEqual((self.row[PROFILE + ' EC'], self.row['Target EC']), ('0.82', '0.82'))
         self.assertEqual(self.sized['entitlement'], 0.82)
 
     def test_the_published_pair_reduces_entitlement_and_vps_together(self):
         # Coordinated right-sizing: the entitlement goes to its target and the VPs take this cycle's step.
-        self.assertEqual((self.row['NFIT - ENT'], self.row['NFIT - VCPU']), ('0.82', '2'))
-        self.assertEqual(self.row[PROFILE + '_rENT_Tactical'], '0.82')
-        self.assertEqual(self.row['NFIT - Action'],
+        self.assertEqual((self.row['Cycle EC'], self.row['Cycle VP']), ('0.82', '2'))
+        self.assertEqual(self.sized['currentCycle']['entitlement'], 0.82)
+        self.assertEqual(self.row['Action'],
                          'Reduce entitlement 1.50 to 0.82 and VPs 4 to 2. Target 0.82 entitlement on 1 VP over later cycles. '
                          'PhysC can change with the VP count: re-measure before the next change.')
         cycle = self.sized['currentCycle']
@@ -113,7 +114,7 @@ class Stage1ReductionTests(unittest.TestCase):
         self.assertEqual(cycle['binding'], [])
 
     def test_the_evidence_and_safeguards_that_support_the_coordinated_change(self):
-        ent, vps = float(self.row['NFIT - ENT']), int(self.row['NFIT - VCPU'])
+        ent, vps = float(self.row['Cycle EC']), int(self.row['Cycle VP'])
         # The entitlement still covers the workload the profile selected (a steady 0.80 cores).
         self.assertGreaterEqual(ent, 0.80)
         # The pair is one PowerVM accepts, and the VPs are not below the strategic or peak-throughput floor.
@@ -121,7 +122,7 @@ class Stage1ReductionTests(unittest.TestCase):
         self.assertGreaterEqual(vps, self.sized['recommendedVPs'])
         # VPs are not kept merely because the entitlement came down: the step is taken in the same cycle,
         # at the tier's rate (half of 4), not all the way to the strategic target at once.
-        self.assertLess(vps, int(self.row['Current - VCPU']))
+        self.assertLess(vps, int(self.row['Current VP']))
         self.assertGreater(vps, self.sized['recommendedVPs'])
         # The rationale states the safeguards: reduction safety CLEAR, and the peak-throughput VP floor.
         self.assertRegex(self.rationale, r'Reduction safety +: CLEAR')
@@ -130,7 +131,7 @@ class Stage1ReductionTests(unittest.TestCase):
                                          r'-> 0\.7\d cores; headroom \+0% -> floor 1 VP\b')
         self.assertIn('rVCPU_EntBounded (2) preserves current entitlement', ' '.join(self.rationale.split()))
         # The planner is told that the new width changes what will be measured.
-        self.assertIn('re-measure before the next change', self.row['NFIT - Action'])
+        self.assertIn('re-measure before the next change', self.row['Action'])
 
 
 if __name__ == '__main__':

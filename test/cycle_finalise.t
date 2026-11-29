@@ -36,7 +36,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _ha_standby_action _resolve_current_cycle_pair _ceil_ratio _current_cycle_action_text _coarse_note_text
                      _coarse_review_text _coarse_review_advisories _coarse_review_action _assess_pool_entitlement_feasibility
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
-                     _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv
+                     _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
                      _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
                      _plain_day _historic_action _cycle_membership
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
@@ -54,7 +54,7 @@ my %constant = map { my ($v) = $src =~ /^my \$$_\s*=\s*([0-9.e-]+);/m or die "$_
 my ($grace) = $src =~ /^my \$PRESENCE_GRACE_DAYS\s*=\s*(\d+);/m or die "PRESENCE_GRACE_DAYS not found\n";
 my ($interval) = $src =~ /^my %EVIDENCE_INTERVAL\s*=\s*(\(.*?\));/m or die "EVIDENCE_INTERVAL not found\n";
 eval "package UUT; use JSON; use POSIX qw(ceil floor); use List::Util qw(sum sum0 min max uniq); use Scalar::Util qw(looks_like_number);\n"
-   . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$RATIONALE_LINE_WIDTH = 118; our \$RATIONALE_UNBREAKABLE = 60; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval;\n"
+   . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$PEAK_PROFILE_NAME = 'Peak'; our \$RATIONALE_LINE_WIDTH = 118; our \$RATIONALE_UNBREAKABLE = 60; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval;\n"
    . "our %MEMBER_EXPOSURE_RULES = (localScarceAbsCores => 0.10, localScarceRel => 0.02); our %POOL_REDUCTION_RULE = (minDays => 28, minCoverage => 0.99, minDayCoverage => 0.90); our %JOINT_CHECK_RULE = (version => 'joint-check-1', maxReadings => 5000); our %FRAME_USE_RULE = (wholeTolerance => 0.02);\n$code 1;"
    or die "harness eval failed: $@\n";
 
@@ -171,7 +171,7 @@ like(join(' ', @block), qr/Pool 5: entitlements 4\.50 this cycle, 4\.50 at the t
 ok(!(grep { /\d\d:\d\d/ } @block), 'no time of day: a repeat writes the same block');
 
 # -- CSV rows --
-my $csv = join("\n", '"VM","Current - ENT","NFIT - ENT","NFIT - VCPU","NFIT - Action","VM_Comments"',
+my $csv = join("\n", '"VM","Current EC","Cycle EC","Cycle VP","Action","Flags"',
                '"sa","2.00","2.00","4","Provisional: ""floor"" pending, later","note"', '"x1","1.50","1.50","2","No change.","[VP_MISMATCH]; kept"', '');
 my $out = UUT::_cycle_rewrite_csv($csv, { sa => { entitlement => '3.00', VPs => 4, action => 'Raise, then "check"', comments => '[POOL_SHORTFALL]; note' },
                                           x1 => { entitlement => '1.50', VPs => 2, action => 'No change.', comments => '[VP_MISMATCH]; kept' } });
@@ -181,6 +181,36 @@ is($got[1], '"sa","2.00","3.00","4","Raise, then ""check""","[POOL_SHORTFALL]; n
 is_deeply([ @got[0, 2, 3] ], [ @in[0, 2, 3] ], 'the header, an unchanged row and the end of the file are byte for byte as they were');
 is(UUT::_cycle_rewrite_csv($out, { sa => { entitlement => '3.00', VPs => 4, action => 'Raise, then "check"', comments => '[POOL_SHORTFALL]; note' } }), $out,
    'rewriting with the same cells changes nothing');
+# -- The published CSV (v10 step 2b): titles, order, the new cells --
+{
+    my %profiles = ('G3-95W15' => 1, 'P-99W1' => 1);
+    is_deeply([ map { UUT::_csv_title($_, \%profiles) } ('VM', 'TIER', 'Serial', 'SystemType', 'Current - ENT', 'Current - VCPU', 'NFIT - ENT', 'NFIT - VCPU',
+                                                          'NFIT - Action', 'VM_Comments', 'Pressure', 'PressureDetail', 'Peak', 'Peak_P-99W1') ],
+              [ 'VM', 'Tier', 'System Serial', 'System Type', 'Current EC', 'Current VP', 'Cycle EC', 'Cycle VP', 'Action', 'Flags', 'Pressure', 'Pressure Detail',
+                'Peak PhysC', 'P99 PhysC' ], 'titles: Current, Cycle and Target with EC and VP; Pressure keeps its name');
+    is_deeply([ map { UUT::_csv_title($_, \%profiles) } ('G3-95W15', 'G3-95W15_rVCPU', 'P-99W1', 'P-99W1_rVCPU', 'X9_rVCPU', 'Target EC', 'Min Pool Size') ],
+              [ 'G3-95W15 EC', 'G3-95W15 VP', 'P-99W1 EC', 'P-99W1 VP', 'X9_rVCPU', 'Target EC', 'Min Pool Size' ], 'titles: a profile is a pair, EC and VP; another name stays');
+    is_deeply([ map { UUT::_csv_title($_) } ('GrowthAdj_Source', 'T3_SeasonalMultiplier', 'MultiplierN', 'P99_PredictedDelta', 'DemandSource', 'G3-95W15') ],
+              [ 'Growth Source', 'Seasonal Multiplier', 'Occurrences', 'Predicted P99 Delta', 'Demand Source', 'G3-95W15' ], 'titles: the model columns; no pair without the profiles');
+    ok(!(grep { /_|[a-z][A-Z]| - / } map { UUT::_csv_title($_, \%profiles) =~ s/PhysC//r }
+         @{ UUT::_planner_csv_header([ 'VM', 'GrowthAdj', 'GrowthMethod', 'SeasonalEvents', 'BaselineSource', 'ForecastBasis', 'PredictionConfidence' ],
+                                     [ { name => 'Peak_P-99W1' }, { name => 'G3-95W15' }, { name => 'P-99W1' } ]) }), 'titles: no underscore, CamelCase or " - " in a published header');
+    my $header = UUT::_planner_csv_header([ 'VM', 'G3-95W15', 'G3-95W15_rVCPU', 'G3-95W15_rVCPU_EntBounded', 'G3-95W15_rVCPU_Tactical', 'G3-95W15_rENT_Tactical', 'RunQ_Source', 'GrowthAdj' ],
+                                          [ { name => 'Peak_P-99W1' }, { name => 'G3-95W15' }, { name => 'P-99W1' } ]);
+    is_deeply($header, [ 'VM', 'Role', 'TIER', 'Hint', 'Pattern', 'Planning Profile', 'Serial', 'SystemType', 'Pool ID', 'Pool Name', 'Pool Size', 'Min Pool Size', 'SMT', 'Capped',
+                         'Current - ENT', 'Current - VCPU', 'NFIT - ENT', 'NFIT - VCPU', 'Target EC', 'Target VP', 'NFIT - Action', 'VM_Comments', 'Pressure', 'PressureDetail',
+                         'Peak', 'Peak_P-99W1', 'G3-95W15', 'G3-95W15_rVCPU', 'P-99W1', 'P-99W1_rVCPU', 'GrowthAdj' ],
+              'order: identity, placement, decision, evidence, each profile as its pair, the model columns; no pair for this cycle of a profile');
+    # The role as read, never forced; the capped mode as reported, never guessed.
+    is_deeply([ map { UUT::_csv_role_label(@$_) } ([ 0, undef ], [ 1, 'standby' ], [ 0, 'active' ], [ 0, 'standby', 0 ], [ 0, 'standby', 1 ], [ 0, 'multiple' ], [ 0, 'unknown' ]) ],
+              [ '', 'VIOS', 'PowerHA active', 'PowerHA standby', 'PowerHA workload-bearing', 'PowerHA active (both nodes)', 'PowerHA unresolved' ],
+              'role: blank for an ordinary LPAR; a workload-bearing or unresolved node is said to be that');
+    is_deeply([ map { UUT::_csv_capped_label($_) } (1, 0, undef, '', 'yes') ], [ 'Yes', 'No', 'Unknown', 'Unknown', 'Unknown' ], 'capped: what is not reported is Unknown, never No');
+    # Finalisation sets the resolved target and the pool size with the pair of the cycle.
+    my $wide = join("\n", '"VM","Min Pool Size","Cycle EC","Cycle VP","Target EC","Target VP","Action","Flags"', '"sa","4","2.00","4","2.00","4","a",""', '');
+    is((split /\n/, UUT::_cycle_rewrite_csv($wide, { sa => { entitlement => '3.00', VPs => 4, targetEntitlement => '3.50', targetVPs => 5, minPool => 6, action => 'a', comments => '' } }))[1],
+       '"sa","6","3.00","4","3.50","5","a",""', 'rewrite: the target and the pool size follow the finalised plan');
+}
 is(UUT::_cycle_rewrite_csv($csv, { zz => { entitlement => '1.00' } }), undef, 'a row that is not there: the file is left alone');
 is(UUT::_cycle_rewrite_csv("no header\n", { sa => { entitlement => '1.00' } }), undef, 'not a CSV of the analysis: left alone');
 
@@ -245,13 +275,13 @@ like($all, qr/^  Frame\s+LPARs\s+Installed\s+This cycle\s+Full\s+VPs \(I\/C\/F\)
 like($all, qr/of which VIOS\s+1\s+1\.00\s+1\.50\s+2\.00/, 'VIOS shown as part of the frame, not added to it');
 like($all, qr/Standbys across frames: 1 set, 2 UNRESOLVED/, 'unresolved standbys are stated on their frame');
 like(join(' ', map { s/^\s+//r } @$text), qr/Not counted: 1 LPAR last sampled before the analysis end \(48 days earlier\), installed entitlement 19\.00\. It is marked \[HISTORIC\] in the CSV: its figures are a record, not an action for this frame\. Of these, 0 moved to another frame analysed and 1 is seen on no other frame analysed \(not confirmed as moved or removed\)\./, 'the LPAR that left is named as not counted');
-like($frames->[1], qr/,"9","8","10","1","0","19\.00","0",/, 'frame file: LPARs that left (and how many are confirmed as moved), their installed entitlement, and LPARs on two frames');
+like($frames->[1], qr/,"9","10","8","1","0","19\.00","0",/, 'frame file: LPARs that left (and how many are confirmed as moved), their installed entitlement, and LPARs on two frames');
 like($all, qr/^  FC\s+not analysed$/m, 'an expected frame that was not analysed is listed without figures');
 like(($all =~ s/\s+/ /gr), qr/Frames analysed\s+10\.00\s+12\.00\s+14\.00\s+\(2 frames analysed; a sum of entitlements, not a capacity statement\)/, 'the sum over frames is labelled as no capacity statement');
 unlike($all =~ s/minutes? without spare capacity//gr, qr/\bfits\b|procure|consolidat|spare/i, 'no fit, procurement, consolidation or spare-capacity wording (the measured minutes without spare capacity aside)');
 is(scalar(@$frames), 4, 'frame file: a header and one row per frame of the model');
 is(scalar(@$pools), 5, 'pool file: each pool of each analysed frame on its own row');
-like($pools->[2], qr/^"C1","state-based","FA","5","2","4","3\.50","4\.50","4\.00","5","4","below the full requirement","","","","","","","","","","",""$/, 'a pool row counts the LPARs still there: maximum, the three sums and the maximum each needs');
+like($pools->[2], qr/^"C1","state-based","FA","5","2","4","3\.50","4\.00","4\.50","4","5","below the full requirement","","","","","","","","","","",""$/, 'a pool row counts the LPARs still there: maximum, the three sums and the maximum each needs');
 
 # -- Where an LPAR is at the analysis end, across the frames of a cycle (B15) --
 my $t = sub { my ($ymd, $hms) = @_; return Time::Piece->strptime("$ymd " . ($hms // '00:00:00'), '%Y-%m-%d %H:%M:%S')->epoch; };
@@ -330,7 +360,7 @@ is_deeply([ @{ $after_pool->{Reduction} }{qw(verdict candidate setBy)}, $after_p
 is_deeply([ map { $_->{code} } @{ $after_pool->{Reduction}{prerequisites} } ], [qw(memberReductions reserve futureEvents licensing)],
           'with its dependencies: the members total 7.00 installed, so they are reduced first');
 my (undef, $pool_csv, $fp_text) = UUT::_cycle_footprint_lines('c1', [ { model => 'state-based', frame => 'FA', state => 'final', lpars => 2, totals => \%groups, resolved => 1, unresolved => 0, footprint => $after_fp } ], [ 'h' ]);
-like($pool_csv->[0], qr/"Status","Reduction_Verdict","Reduction_Candidate","Takeover_Provision","Measured_Use_Needs","Reduction_Reasons","Reduction_Prerequisites","Joint_Check","Joint_Evidence","Joint_Pool_Minutes","Joint_Core_Minutes","Outside_Hours_Pool_Minutes"$/, 'cycle-pools.csv: verdict, candidate, reasons and prerequisites in columns of their own');
+like($pool_csv->[0], qr/"Status","Reduction Verdict","Reduction Pool Size","Takeover Provision","Measured Use Needs","Reduction Reasons","Reduction Prerequisites","Joint Check","Joint Evidence","Joint Pool Minutes","Joint Core Minutes","Outside Hours Pool Minutes"$/, 'cycle-pools.csv: verdict, candidate, reasons and prerequisites in columns of their own');
 my ($pool_row) = grep { /,"FA","7",/ } @$pool_csv;
 like($pool_row, qr/,"candidate","4","4","2","","reduce the members' entitlements first: installed they total 7\.00, so the maximum cannot go below 7 until then; confirm the pool reserve/,
      'the row keeps eligibility (no reason) apart from the prerequisites');

@@ -79,7 +79,7 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         roots = [self.run_cycle(ON_STANDBY_FRAME, order) for order in (('SYSHA2', 'SYSHA1'), ('SYSHA1', 'SYSHA2'))]
         rows = [P.standby_row(root) for root in roots]
         self.assertEqual(rows[0], rows[1])
-        self.assertTrue(rows[0]['NFIT - Action'].startswith(F.RESOLVED), rows[0]['NFIT - Action'])
+        self.assertTrue(rows[0]['Action'].startswith(F.RESOLVED), rows[0]['Action'])
         # The same policy in [GLOBAL] gives the same row.
         self.assertEqual(rows[0], P.standby_row(self.run_cycle(P.SHARE, ('SYSHA2', 'SYSHA1'))))
         text = rationale(roots[0], 'SYSHA1')
@@ -88,7 +88,7 @@ class ManagedSystemPolicyTests(unittest.TestCase):
     def test_the_active_nodes_managed_system_does_not_size_the_standby(self):
         root = self.run_cycle(ON_ACTIVE_FRAME, ('SYSHA2', 'SYSHA1'))
         row = P.standby_row(root)
-        self.assertNotIn('PowerHA standby for', row['NFIT - Action'])
+        self.assertNotIn('PowerHA standby for', row['Action'])
         self.assertIn('Sizing: independent, each node on its own workload (policy of the standby hanodeA, from the built-in default)',
                       rationale(root, 'SYSHA1'))
 
@@ -100,22 +100,22 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         rows = [P.standby_row(root) for root in roots]
         self.assertEqual(rows[0], rows[1])
         row = rows[0]
-        self.assertEqual((row['Current - ENT'], row['Current - VCPU'], row['NFIT - ENT'], row['NFIT - VCPU']), ('1.50', '4', '0.10', '1'))
+        self.assertEqual((row['Current EC'], row['Current VP'], row['Cycle EC'], row['Cycle VP']), ('1.50', '4', '0.10', '1'))
         # The own-workload figure lies on a rounding boundary (0.795): 0.80 on some platforms, 0.79 on others. It is
         # taken from the row and checked against the node's planning-profile column and the saved plan, not fixed here.
         said = re.match(r"PowerHA standby for hanodeB \(inferred\): fixed standby entitlement 0\.10 \(its managed system's default\)\. "
                         r'Its own workload needs (0\.\d\d), above the standby allocation\. '
                         r'The workload supports fewer VPs; the previous limit came from preserving installed entitlement\. '
-                        r'Entitlement and VPs are assessed together\.', row['NFIT - Action'])
-        self.assertTrue(said, row['NFIT - Action'])
+                        r'Entitlement and VPs are assessed together\.', row['Action'])
+        self.assertTrue(said, row['Action'])
         own = said.group(1)
         self.assertIn(own, ('0.79', '0.80'))
-        self.assertEqual(row['G2-98W10'], own)                                       # the planning profile of a G2 node
-        self.assertIn('entitlement 1.50 to 0.10', row['NFIT - Action'])
-        self.assertIn('VPs 4 to 1', row['NFIT - Action'])
-        self.assertIn('Capacity at takeover is arranged outside nFit and is not verified.', row['NFIT - Action'])
-        self.assertNotIn('Provisional', row['NFIT - Action'])
-        self.assertIn('[STANDBY_FIXED]', row['VM_Comments'])
+        self.assertEqual(row['G2-98W10 EC'], own)                                       # the planning profile of a G2 node
+        self.assertIn('entitlement 1.50 to 0.10', row['Action'])
+        self.assertIn('VPs 4 to 1', row['Action'])
+        self.assertIn('Capacity at takeover is arranged outside nFit and is not verified.', row['Action'])
+        self.assertNotIn('Provisional', row['Action'])
+        self.assertIn('[STANDBY_FIXED]', row['Flags'])
         for root in roots:
             member = P.load(F.outputs(root, 'SYSHA1')['plan'])['members']['hanodeA']
             self.assertNotIn('pendingRole', member)
@@ -132,21 +132,21 @@ class ManagedSystemPolicyTests(unittest.TestCase):
             self.assertEqual((member['published']['entitlement'], str(member['published']['VPs'])), ('0.10', '1'))
             # The frame's totals count the fixed figure.
             with open(F.outputs(root, 'SYSHA1')['csv']) as fh:
-                total = sum(float(r['NFIT - ENT']) for r in csv.DictReader(fh) if r['NFIT - ENT'])
-            self.assertAlmostEqual(float(F.summary_row(root, 'SYSHA1')['CurrentCycle_ENT']), total, places=2)
+                total = sum(float(r['Cycle EC']) for r in csv.DictReader(fh) if r['Cycle EC'])
+            self.assertAlmostEqual(float(F.summary_row(root, 'SYSHA1')['Cycle EC']), total, places=2)
             # The full figure of the frame is the fixed figure itself, not one raised to a VP minimum.
-            self.assertAlmostEqual(float(F.summary_row(root, 'SYSHA1')['Target_ENT']), total, places=2)
+            self.assertAlmostEqual(float(F.summary_row(root, 'SYSHA1')['Target EC']), total, places=2)
             # The known single-takeover check (v10 B8) finds the primary's target in the plan its frame registered in this
             # cycle, whichever frame was analysed first. A reporting dependency: the row above is the same in both orders.
             with open(os.path.join(root, 'cycle', 'cycle-footprint.csv'), newline='') as fh:
-                frame, = [r for r in csv.DictReader(fh) if r['Frame'] == 'SYSHA1' and r['Model'] == 'state-based']
+                frame, = [r for r in csv.DictReader(fh) if r['System'] == 'SYSHA1' and r['Model'] == 'state-based']
             primary = P.load(F.outputs(root, 'SYSHA2')['plan'])['members']['hanodeB']
             target = float(primary['profiles'][primary['planningProfile']]['entitlement'])
             # A primary whose reductions are held counts at its held pair, as it does for a share standby's floor.
             if (primary.get('role') or {}).get('type') == 'haHold':
                 target = max(target, float(primary['role']['entitlement']))
-            self.assertEqual((frame['Takeover_Standbys'], frame['Takeover_Known']), ('1', '1'))
-            self.assertEqual(frame['Takeover_Largest_Full'], '%.2f' % (target - 0.10))
+            self.assertEqual((frame['Takeover Standbys'], frame['Takeover Known']), ('1', '1'))
+            self.assertEqual(frame['Takeover Largest Target EC'], '%.2f' % (target - 0.10))
             footprint = ' '.join(P.text(os.path.join(root, 'cycle', 'cycle-footprint.txt')).split())
             # The footprint states the check in a few lines; the whole check is in the frame's rationale, made on the final plans (v10 B9b).
             self.assertIn('Known single-takeover check: 1 standby, requirement known for 1; largest increment %.2f this cycle' % (target - 0.10), footprint)
@@ -189,10 +189,10 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         rows = [P.standby_row(root) for root in fixed]
         self.assertEqual(rows[0], rows[1])
         row, ordinary = rows[0], P.standby_row(plain)
-        self.assertEqual((row['NFIT - ENT'], row['NFIT - VCPU']), (ordinary['NFIT - ENT'], ordinary['NFIT - VCPU']))
-        self.assertGreater(float(row['NFIT - ENT']), 1.0)
-        self.assertTrue(row['NFIT - Action'].startswith(ordinary['NFIT - Action']), row['NFIT - Action'])
-        said = row['NFIT - Action'][len(ordinary['NFIT - Action']):].strip()
+        self.assertEqual((row['Cycle EC'], row['Cycle VP']), (ordinary['Cycle EC'], ordinary['Cycle VP']))
+        self.assertGreater(float(row['Cycle EC']), 1.0)
+        self.assertTrue(row['Action'].startswith(ordinary['Action']), row['Action'])
+        said = row['Action'][len(ordinary['Action']):].strip()
         self.assertTrue(said.startswith("Workload-bearing node; idle-standby sizing not applied. Recommendation follows this node's workload. "
                                         "Not applied: fixed standby entitlement 0.10 (its managed system's default). "
                                         'The comparison of the two nodes reads this node as the standby: kept as a diagnostic, not used for its sizing. '
@@ -200,8 +200,8 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         self.assertRegex(said, r'on \d+ days; 2 needed; longest run [\d.]+ hours; all hours, its current role period from 13 Sep 2026; PhysB not collected\. '
                                r'Sustained workload is observed on both nodes of this cluster in this period\. '
                                r'Which node owns the resource groups is not verified, and no takeover requirement is stated\.$')
-        self.assertIn('[STANDBY_FIXED_NOT_APPLIED]', row['VM_Comments'])
-        self.assertNotIn('[STANDBY_FIXED]', row['VM_Comments'])
+        self.assertIn('[STANDBY_FIXED_NOT_APPLIED]', row['Flags'])
+        self.assertNotIn('[STANDBY_FIXED]', row['Flags'])
         member = P.load(F.outputs(fixed[0], 'SYSHA1')['plan'])['members']['hanodeA']
         self.assertNotEqual((member.get('role') or {}).get('type'), 'haStandbyFixed')
         policy = member['standbyPolicy']
@@ -234,9 +234,9 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         finally:
             H.level = saved
         row = P.standby_row(root)
-        self.assertIn('Workload-bearing node; idle-standby sizing not applied.', row['NFIT - Action'])
-        self.assertIn('[STANDBY_FIXED_NOT_APPLIED]', row['VM_Comments'])
-        self.assertGreater(float(row['NFIT - ENT']), 0.25)                           # its own workload, not 0.10
+        self.assertIn('Workload-bearing node; idle-standby sizing not applied.', row['Action'])
+        self.assertIn('[STANDBY_FIXED_NOT_APPLIED]', row['Flags'])
+        self.assertGreater(float(row['Cycle EC']), 0.25)                           # its own workload, not 0.10
 
     def test_a_share_floor_is_not_laid_under_a_workload_bearing_inferred_standby(self):
         # hanodeA runs at 0.30 beside hanodeB at 3.9, with no handover: the comparison reads it as the standby, and a
@@ -262,15 +262,15 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         for root, runs, done in cycles:
             self.assertEqual([r.returncode for r in runs] + [done.returncode], [0, 0, 0], done.stderr[-600:])
             row = P.standby_row(root)                                                # after the finalisation
-            rows.append((row['NFIT - ENT'], row['NFIT - VCPU'], row['NFIT - Action']))
-            self.assertEqual((row['NFIT - ENT'], row['NFIT - VCPU']), (ordinary['NFIT - ENT'], ordinary['NFIT - VCPU']))
-            self.assertLess(float(row['NFIT - ENT']), 0.85)                          # its own workload (0.76 this cycle); the floor is about 1.0
-            self.assertTrue(row['NFIT - Action'].startswith(ordinary['NFIT - Action']), row['NFIT - Action'])
+            rows.append((row['Cycle EC'], row['Cycle VP'], row['Action']))
+            self.assertEqual((row['Cycle EC'], row['Cycle VP']), (ordinary['Cycle EC'], ordinary['Cycle VP']))
+            self.assertLess(float(row['Cycle EC']), 0.85)                          # its own workload (0.76 this cycle); the floor is about 1.0
+            self.assertTrue(row['Action'].startswith(ordinary['Action']), row['Action'])
             self.assertIn("Workload-bearing node; idle-standby sizing not applied. Recommendation follows this node's workload. "
                           'Not applied: standby share (25% of the target of hanodeB, the built-in default). '
-                          'The comparison of the two nodes reads this node as the standby: kept as a diagnostic, not used for its sizing.', row['NFIT - Action'])
-            self.assertNotIn('failover', row['NFIT - Action'])
-            self.assertIn('[STANDBY_SHARE_NOT_APPLIED]', row['VM_Comments'])
+                          'The comparison of the two nodes reads this node as the standby: kept as a diagnostic, not used for its sizing.', row['Action'])
+            self.assertNotIn('failover', row['Action'])
+            self.assertIn('[STANDBY_SHARE_NOT_APPLIED]', row['Flags'])
             member = P.load(F.outputs(root, 'SYSHA1')['plan'])['members']['hanodeA']
             self.assertNotIn('pendingRole', member)
             self.assertNotEqual((member.get('role') or {}).get('type'), 'haStandby')
@@ -286,8 +286,8 @@ class ManagedSystemPolicyTests(unittest.TestCase):
             totals = P.registration(root, 'SYSHA1')['totals']
             self.assertEqual((totals['All']['Count'], (totals.get('Standby') or {}).get('Count', 0), totals['ExclStandby']['Count']), (2, 0, 2))
             with open(F.outputs(root, 'SYSHA1')['csv']) as fh:
-                total = sum(float(r['NFIT - ENT']) for r in csv.DictReader(fh) if r['NFIT - ENT'])
-            self.assertAlmostEqual(float(F.summary_row(root, 'SYSHA1')['CurrentCycle_ENT']), total, places=2)
+                total = sum(float(r['Cycle EC']) for r in csv.DictReader(fh) if r['Cycle EC'])
+            self.assertAlmostEqual(float(F.summary_row(root, 'SYSHA1')['Cycle EC']), total, places=2)
             footprint = P.text(os.path.join(root, 'cycle', 'cycle-footprint.txt'))
             self.assertRegex(footprint, r'SYSHA1\s+2\s')                              # both LPARs of the frame are counted
             self.assertNotRegex(footprint.split('SYSHA2')[0].split('SYSHA1')[-1], r'of which PowerHA standbys')
@@ -312,10 +312,10 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         member = P.load(F.outputs(root, 'SYSHA1')['plan'])['members']['hanodeA']
         self.assertEqual((member['role']['type'], member['roleEvidence']['role']['source'], member['roleEvidence']['sizing']['treatment']),
                          ('haStandby', 'configured', 'standby_floor'))
-        self.assertGreater(float(row['NFIT - ENT']), 0.90)                           # the floor: a quarter of about 4
-        self.assertTrue(row['NFIT - Action'].startswith('PowerHA standby for hanodeB (configured): 25% of its '), row['NFIT - Action'])
-        self.assertNotIn('Workload-bearing', row['NFIT - Action'])
-        self.assertNotIn('NOT_APPLIED', row['VM_Comments'])
+        self.assertGreater(float(row['Cycle EC']), 0.90)                           # the floor: a quarter of about 4
+        self.assertTrue(row['Action'].startswith('PowerHA standby for hanodeB (configured): 25% of its '), row['Action'])
+        self.assertNotIn('Workload-bearing', row['Action'])
+        self.assertNotIn('NOT_APPLIED', row['Flags'])
         self.assertNotIn('standbyPolicy', member)
         self.assertEqual(member.get('estateRole'), 'standby')                         # a configured standby is counted as one
 
@@ -339,7 +339,7 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         self.assertEqual((proof['role']['effective'], proof['reason']), ('unknown', 'no samples for hanodeB in this period'))
         self.assertEqual((proof['ownWorkload']['observed'], proof['ownWorkload']['period'], proof['ownWorkload']['bothNodes']), (True, 'whole', False))
         self.assertNotIn('standbyPolicy', member)                                     # no standby role: no standby allocation
-        self.assertNotIn('STANDBY_FIXED', P.standby_row(root)['VM_Comments'])
+        self.assertNotIn('STANDBY_FIXED', P.standby_row(root)['Flags'])
 
     def test_a_configured_standby_keeps_the_customers_policy_and_the_mismatch_is_reported(self):
         # ha_role = standby is the customer's statement: the fixed figure is applied where it can be set, and the
@@ -361,12 +361,12 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         self.assertEqual((policy['roleSource'], policy['applied'], policy.get('workloadMismatch')), ('configured', True, True))
         self.assertEqual((policy['sustainedWorkload']['cores'], policy['sustainedWorkload']['hours'], policy['sustainedWorkload']['daysNeeded'],
                           policy['sustainedWorkload']['source']), (0.25, 3, 5, {'cores': 'lpar', 'hours': 'lpar', 'days': 'lpar'}))
-        self.assertEqual(row['NFIT - ENT'], '0.10')
-        self.assertIn('[STANDBY_FIXED]', row['VM_Comments'])
-        self.assertIn('[STANDBY_WORKLOAD_MISMATCH]', row['VM_Comments'])
+        self.assertEqual(row['Cycle EC'], '0.10')
+        self.assertIn('[STANDBY_FIXED]', row['Flags'])
+        self.assertIn('[STANDBY_WORKLOAD_MISMATCH]', row['Flags'])
         self.assertIn('This node is configured as the standby and sustained workload is observed on it (PhysC at 0.25 cores or more (15-minute medians) '
-                      'for 3 hours or longer without a break on ', row['NFIT - Action'])
-        self.assertIn('the fixed standby entitlement is applied as configured; check the role.', row['NFIT - Action'])
+                      'for 3 hours or longer without a break on ', row['Action'])
+        self.assertIn('the fixed standby entitlement is applied as configured; check the role.', row['Action'])
 
     def test_a_configured_active_node_that_works_is_not_called_quiet(self):
         # Both nodes configured active; the comparison still reads the smaller one as the lesser of the two. The note
@@ -389,7 +389,7 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         self.assertTrue(role['note'].endswith('consistent with both nodes active'), role['note'])
         self.assertNotIn('quiet', role['note'])
         self.assertNotIn('standbyPolicy', member)                                     # an active node is not a standby: no fixed figure
-        self.assertNotIn('[STANDBY_FIXED', P.standby_row(root)['VM_Comments'])
+        self.assertNotIn('[STANDBY_FIXED', P.standby_row(root)['Flags'])
 
     def test_a_fixed_policy_without_an_entitlement_for_the_standby_stops_the_run(self):
         # The file check accepts another managed system's entitlement for an LPAR stanza; the standby's own frame has none.

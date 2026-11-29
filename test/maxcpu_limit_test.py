@@ -5,7 +5,7 @@
 # MaxCPU x 1.75. MaxCPU is today's physical CPU limit (the entitlement when
 # capped, else the smaller of the VPs and the pool), derived from the
 # configuration and never itself a value to change. The targets now state the
-# requirement; the rationale says it is above today's limit, and NFIT - Action
+# requirement; the rationale says it is above today's limit, and the Action column
 # names the VP change, never MaxCPU. Synthetic data only.
 # ==============================================================================
 import calendar
@@ -101,7 +101,7 @@ class MaxCpuLimitTests(unittest.TestCase):
         profiles = self.snap['members']['busy1']['profiles']
         self.assertFalse([p for p, v in profiles.items() if 'maxCpuLimit' in v])
         # The deep queue at the one-VP ceiling used to hold some profile at 1 x 1.75.
-        above = [p for p in profiles if float(self.row[p]) > 1.75]
+        above = [p for p in profiles if float(self.row[p + ' EC']) > 1.75]
         self.assertTrue(above, 'some profile must now state a requirement above the former limit')
         self.assertNotIn('Max Sanity Check', self.log)
         self.assertNotIn('Forecast Multiplier', self.log)
@@ -114,11 +114,11 @@ class MaxCpuLimitTests(unittest.TestCase):
             pair = v['currentCycle']
             if pair.get('entitlement') is not None and pair.get('VPs') is not None:
                 self.assertLessEqual(pair['entitlement'], pair['VPs'], name)      # an entitlement needs its VPs
-        ent, vps = float(self.row['NFIT - ENT']), int(self.row['NFIT - VCPU'])
-        action = self.row['NFIT - Action']
+        ent, vps = float(self.row['Cycle EC']), int(self.row['Cycle VP'])
+        action = self.row['Action']
         self.assertNotIn('MaxCPU', action)
         # A run queue far beyond today's limit is flagged and named in the increase, not suppressed.
-        self.assertTrue(self.row['VM_Comments'].startswith('[XRQ]'), self.row['VM_Comments'])
+        self.assertTrue(self.row['Flags'].startswith('[XRQ]'), self.row['Flags'])
         self.assertTrue(action.endswith('The run queue is implausibly high (XRQ): find the cause before applying the increase.'), action)
         self.assertGreater(ent, 1.0)                     # above today's limit of 1 core
         self.assertTrue(action.startswith('Raise VPs 1 to %d, then raise entitlement 1.00 to %.2f.' % (vps, ent)), action)

@@ -6,7 +6,7 @@
 #     sizing made without the widening (extra width is not a borrowing
 #     allowance);
 #   - a capped LPAR: today's physical CPU limit is its entitlement, and an
-#     implausible run queue (XRQ) leads VM_Comments and is named in the action
+#     implausible run queue (XRQ) leads Flags and is named in the action
 #     of an increase.
 # ==============================================================================
 import calendar
@@ -29,7 +29,7 @@ REPO = os.path.abspath(os.path.join(HERE, '..'))
 TRACKED_ETC = ('nfit.profiles.cfg', 'nfit.profiles.cfg.default', 'nfit.mgsys.cfg.default', 'nfit.scenarios.cfg.default')
 FIRST = calendar.timegm((2026, 9, 1, 0, 0, 0))
 DAYS = 14
-PROFILE = re.compile(r'^[A-Z]\d?-\d+W\d+$')
+PROFILE = re.compile(r'^[A-Z]\d?-\d+W\d+ EC$')            # a profile's own target in the CSV
 
 
 def perl_ready():
@@ -79,6 +79,11 @@ def run(ent, vps, capped, physc, runq, tier, *extra):
         if csvs:
             with open(csvs[0]) as fh:
                 row = next(r for r in csv.DictReader(io.StringIO(fh.read().split('\n\n')[0])) if r.get('VM') == 'lp1')
+        # Each profile's pair for this cycle is in the saved plan, not in the CSV (v10 step 2b): kept with the row.
+        plans = sorted(glob.glob(os.path.join(cache, '.nfit.store', 'proposals', 'v1', '*', '*.json')), key=os.path.getmtime)
+        if plans and row:
+            with open(plans[-1], encoding='utf-8') as fh:
+                row['cycle pairs'] = {k: (v.get('currentCycle') or {}) for k, v in json.load(fh)['members']['lp1']['profiles'].items()}
         logs = glob.glob(os.path.join(root, 'output', '*.log'))
         if logs:
             log = rationale_parts.whole(logs[0])                          # every profile: with the profiles file (v10 B9b)
@@ -127,7 +132,7 @@ class WidthReferenceTests(unittest.TestCase):
         self.assertTrue(refs, 'some widened profile must have fallen below its unwidened sizing')
         for profile, (own, reference) in refs.items():
             self.assertGreater(reference, own, profile)
-            self.assertAlmostEqual(float(self.row[profile]), reference, places=2, msg=profile)
+            self.assertAlmostEqual(float(self.row[profile + ' EC']), reference, places=2, msg=profile)
         self.assertIn('not room to borrow. A policy limit, not a measured need.', self.log)
 
     def test_research_switch_withholds_the_peak_uplift_only(self):
@@ -139,12 +144,13 @@ class WidthReferenceTests(unittest.TestCase):
         for name in (k for k in self.row if PROFILE.match(k)):
             self.assertLessEqual(float(row[name]), float(self.row[name]) + 1e-9, name)
             lower += float(row[name]) < float(self.row[name]) - 0.005
-            self.assertEqual(row[name + '_rVCPU'], self.row[name + '_rVCPU'], name) if name + '_rVCPU' in row else None
+            self.assertEqual(row[name[:-3] + ' VP'], self.row[name[:-3] + ' VP'], name)
         self.assertGreater(lower, 0)
 
     def test_current_cycle_pairs_are_valid(self):
-        for name in (k for k in self.row if PROFILE.match(k)):
-            ent, vps = self.row.get(name + '_rENT_Tactical'), self.row.get(name + '_rVCPU_Tactical')
+        self.assertTrue(self.row['cycle pairs'])
+        for name, pair in self.row['cycle pairs'].items():
+            ent, vps = pair.get('entitlement'), pair.get('VPs')
             if ent and vps:
                 self.assertLessEqual(0.05 * int(vps), float(ent) + 1e-9, name)
                 self.assertLessEqual(float(ent), int(vps) + 1e-9, name)
@@ -169,13 +175,13 @@ class CappedXrqTests(unittest.TestCase):
         self.assertNotIn('not applied: no pool competition observed', self.log)   # a capped LPAR keeps the rule
 
     def test_xrq_leads_the_comments_and_is_named_in_an_increase(self):
-        self.assertTrue(self.row['VM_Comments'].startswith('[XRQ]'), self.row['VM_Comments'])
-        ent = float(self.row['NFIT - ENT'])
+        self.assertTrue(self.row['Flags'].startswith('[XRQ]'), self.row['Flags'])
+        ent = float(self.row['Cycle EC'])
         self.assertGreater(ent, 0.40)
-        self.assertTrue(self.row['NFIT - Action'].startswith('Raise entitlement 0.40 to %.2f.' % ent), self.row['NFIT - Action'])
-        self.assertTrue(self.row['NFIT - Action'].endswith(
-            'The run queue is implausibly high (XRQ): find the cause before applying the increase.'), self.row['NFIT - Action'])
-        self.assertNotIn('MaxCPU', self.row['NFIT - Action'])
+        self.assertTrue(self.row['Action'].startswith('Raise entitlement 0.40 to %.2f.' % ent), self.row['Action'])
+        self.assertTrue(self.row['Action'].endswith(
+            'The run queue is implausibly high (XRQ): find the cause before applying the increase.'), self.row['Action'])
+        self.assertNotIn('MaxCPU', self.row['Action'])
 
 
 if __name__ == '__main__':

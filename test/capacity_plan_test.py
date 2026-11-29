@@ -200,26 +200,26 @@ class CapacityPlanTests(unittest.TestCase):
             self.assertEqual(set(run['plan']), set(run['rows']))
             for vm, row in run['plan'].items():
                 published = run['rows'][vm]
-                self.assertEqual(num(row['Installed_ENT']), num(published['Current - ENT']), vm)
-                self.assertEqual(int(row['Installed_VP']), int(published['Current - VCPU']), vm)
+                self.assertEqual(num(row['Current EC']), num(published['Current EC']), vm)
+                self.assertEqual(int(row['Current VP']), int(published['Current VP']), vm)
                 profile = published['Planning Profile']
-                self.assertAlmostEqual(num(row['Event_ENT']), num(published[profile]), places=2, msg=vm)
+                self.assertAlmostEqual(num(row['Event EC']), num(published[profile + ' EC']), places=2, msg=vm)
                 # The VP figure of the requirement is the profile's recommended VPs, as the proposal records it.
-                self.assertEqual(int(row['Event_VP']), int(run['snapshot']['members'][vm]['profiles'][profile]['recommendedVPs']), vm)
+                self.assertEqual(int(row['Event VP']), int(run['snapshot']['members'][vm]['profiles'][profile]['recommendedVPs']), vm)
 
     def test_nothing_is_cut_and_the_planned_pair_is_valid(self):
         for run in (self.a, self.b):
             for vm, row in run['plan'].items():
-                ient, ivp, eent, evp = num(row['Installed_ENT']), int(row['Installed_VP']), num(row['Event_ENT']), int(row['Event_VP'])
-                pent, pvp = num(row['Plan_ENT']), int(row['Plan_VP'])
+                ient, ivp, eent, evp = num(row['Current EC']), int(row['Current VP']), num(row['Event EC']), int(row['Event VP'])
+                pent, pvp = num(row['Plan EC']), int(row['Plan VP'])
                 self.assertGreaterEqual(pent, ient - EPS, vm)
                 self.assertGreaterEqual(pvp, ivp, vm)
                 self.assertLessEqual(pent, pvp + EPS, vm)                       # at most 1.00 per VP
                 self.assertGreaterEqual(pent, 0.05 * pvp - EPS, vm)             # at least 0.05 per VP
-                self.assertAlmostEqual(pent, max(ient, eent) + num(row['PlatformMinimum_ENT']), places=2, msg=vm)
+                self.assertAlmostEqual(pent, max(ient, eent) + num(row['Platform Minimum EC']), places=2, msg=vm)
                 self.assertGreaterEqual(pvp, max(ivp, evp), vm)
-                self.assertAlmostEqual(num(row['Additional_ENT']), pent - ient, places=2, msg=vm)
-                self.assertEqual(int(row['Additional_VP']), pvp - ivp, vm)
+                self.assertAlmostEqual(num(row['Additional EC']), pent - ient, places=2, msg=vm)
+                self.assertEqual(int(row['Additional VP']), pvp - ivp, vm)
                 self.assertEqual(row['Action'], 'increase' if (pent > ient + EPS or pvp > ivp) else 'retain', vm)
 
     def test_a_confirmation_never_replaces_the_figure(self):
@@ -229,40 +229,40 @@ class CapacityPlanTests(unittest.TestCase):
                 self.assertEqual(marked, row['Confirmation'].startswith('confirm before the event: '), vm)
                 if marked:
                     self.assertEqual(row['Action'], 'increase', vm)
-                    self.assertAlmostEqual(num(row['Plan_ENT']), max(num(row['Installed_ENT']), num(row['Event_ENT'])) + num(row['PlatformMinimum_ENT']), places=2)
-                if row['ThisCycleReason'] and 'pool' not in row['ThisCycleReason']:
-                    self.assertIn('it adds VPs only to carry the entitlement', row['ThisCycleReason'], vm)
+                    self.assertAlmostEqual(num(row['Plan EC']), max(num(row['Current EC']), num(row['Event EC'])) + num(row['Platform Minimum EC']), places=2)
+                if row['Cycle Reason'] and 'pool' not in row['Cycle Reason']:
+                    self.assertIn('it adds VPs only to carry the entitlement', row['Cycle Reason'], vm)
 
     def test_the_full_requirement_is_planned_with_the_held_step_beside_it(self):
         row, published = self.b['plan']['vmS'], self.b['rows']['vmS']
-        self.assertGreater(num(row['Event_ENT']), 2.0 + EPS)                   # above pool 9's size
-        self.assertEqual(num(row['Plan_ENT']), num(row['Event_ENT']))          # the full requirement, not the step
-        self.assertEqual(num(row['ThisCycle_ENT']), num(published['NFIT - ENT']))   # this cycle's recommendation, as published
-        self.assertLessEqual(num(row['ThisCycle_ENT']), 2.0 + EPS)
-        self.assertIn("limited by pool 9's maximum", row['ThisCycleReason'])
+        self.assertGreater(num(row['Event EC']), 2.0 + EPS)                   # above pool 9's size
+        self.assertEqual(num(row['Plan EC']), num(row['Event EC']))          # the full requirement, not the step
+        self.assertEqual(num(row['Cycle EC']), num(published['Cycle EC']))   # this cycle's recommendation, as published
+        self.assertLessEqual(num(row['Cycle EC']), 2.0 + EPS)
+        self.assertIn("limited by pool 9's maximum", row['Cycle Reason'])
         self.assertEqual(row['Action'], 'increase')
         self.assertRegex(self.b['flat'], r"vmS 1\.50 / 2 -> %s / \d+ \(\+[0-9.]+ ENT;.* this cycle's recommendation is %s / \d+: limited by pool 9's maximum"
-                         % (re.escape(row['Plan_ENT']), re.escape(row['ThisCycle_ENT'])))
+                         % (re.escape(row['Plan EC']), re.escape(row['Cycle EC'])))
         for vm, row in self.b['plan'].items():
-            if row['ThisCycle_ENT'] == '':
+            if row['Cycle EC'] == '':
                 continue
-            self.assertTrue(num(row['ThisCycle_ENT']) < num(row['Plan_ENT']) - EPS or int(row['ThisCycle_VP']) < int(row['Plan_VP']), vm)
+            self.assertTrue(num(row['Cycle EC']) < num(row['Plan EC']) - EPS or int(row['Cycle VP']) < int(row['Plan VP']), vm)
 
     def test_pools_on_the_planned_entitlements(self):
         plan = self.b['plan']
         sizes = {'7': 4.0, '9': 2.0}
         for pool, size in sizes.items():
-            members = [r for r in plan.values() if r['Pool'] == pool]
-            total = round(sum(num(r['Plan_ENT']) for r in members), 2)
+            members = [r for r in plan.values() if r['Pool ID'] == pool]
+            total = round(sum(num(r['Plan EC']) for r in members), 2)
             needed = int(total - 1e-9) + 1
             if total > size + EPS:
                 for r in members:
-                    self.assertEqual(r['PoolPrerequisite'], "raise pool %s's maximum to at least %d first (calculated requirement %.2f)" % (pool, needed, total))
+                    self.assertEqual(r['Pool Prerequisite'], "raise pool %s's maximum to at least %d first (calculated requirement %.2f)" % (pool, needed, total))
                     self.assertIn('pool change first', r['Unresolved'].split('; '))
                 self.assertIn("Pool %s: calculated requirement %.2f processing units; raise the pool's maximum to at least %d (now %d)."
                               % (pool, total, needed, size), self.b['flat'])
             else:
-                self.assertTrue(all(r['PoolPrerequisite'] == '' for r in members))
+                self.assertTrue(all(r['Pool Prerequisite'] == '' for r in members))
         self.assertIn('pool change first', plan['vmS']['Unresolved'])
         self.assertIn('Reserved pool capacity is not collected; check licensing.', self.b['flat'])
 
@@ -290,23 +290,23 @@ class CapacityPlanTests(unittest.TestCase):
     def test_powerha_is_stated_as_not_assessed(self):
         for vm, peer in (('vmS', 'vmX'), ('vmX', 'vmS')):
             row = self.b['plan'][vm]
-            self.assertRegex(row['RoleLimitation'], r'^PowerHA roles are not assessed for events: confirm this node can take over the event '
+            self.assertRegex(row['Role Limitation'], r'^PowerHA roles are not assessed for events: confirm this node can take over the event '
                                                     r'allocation of %s \([0-9.]+ / \d+\)$' % peer)
             self.assertIn('PowerHA role', row['Unresolved'].split('; '))
-        self.assertEqual(self.b['plan']['vmA']['RoleLimitation'], '')
+        self.assertEqual(self.b['plan']['vmA']['Role Limitation'], '')
 
     def test_the_normal_plan_is_compared_only(self):
         row = self.b['plan']['vmB']
-        self.assertRegex(row['NormalPlanConflict'], r'^normal recommendation \(hybrid-state-decay\) of 0\.10 / \d+ is below the event requirement$')
+        self.assertRegex(row['Normal Plan Conflict'], r'^normal recommendation \(hybrid-state-decay\) of 0\.10 / \d+ is below the event requirement$')
         self.assertRegex(self.b['flat'], r"vmB: the normal recommendation of 0\.10 / \d+ is below the event requirement [0-9.]+ / \d+ for 01 Oct 2026\.")
         self.assertEqual(self.normal_before, self.normal_after)              # the normal plan is not changed
         self.assertEqual(self.b['snapshot']['context']['capacityPlan']['normalPlan']['status'], 'matching')
         self.assertIn('Normal recommendation (hybrid-state-decay run): none saved for this system; not compared.', self.a['flat'])
 
     def test_time_basis(self):
-        self.assertTrue(all(r['TimeBasis'] == 'not confirmed' and r['RequiredBy'] == '2026-10-01 00:00' for r in self.a['plan'].values()))
+        self.assertTrue(all(r['Time Basis'] == 'not confirmed' and r['Required By'] == '2026-10-01 00:00' for r in self.a['plan'].values()))
         self.assertIn('01 Oct 2026 00:00 in the time zone of the collected data. nFit confirms that time zone (UTC) only for data collected through InfluxDB.', self.a['flat'])
-        self.assertTrue(all(r['TimeBasis'] == 'UTC' for r in self.b['plan'].values()))
+        self.assertTrue(all(r['Time Basis'] == 'UTC' for r in self.b['plan'].values()))
         self.assertIn('Capacity available before the event starts: 01 Oct 2026 00:00 UTC (the time zone of the collected data).', self.b['flat'])
 
     def test_the_proposal_record(self):
@@ -320,7 +320,7 @@ class CapacityPlanTests(unittest.TestCase):
             record = self.b['snapshot']['members'][vm]['capacityPlan']
             self.assertEqual(record['action'], row['Action'])
             self.assertEqual('; '.join(record['unresolved']), row['Unresolved'])
-            self.assertEqual(record['plan'], {'entitlement': num(row['Plan_ENT']), 'VPs': int(row['Plan_VP'])})
+            self.assertEqual(record['plan'], {'entitlement': num(row['Plan EC']), 'VPs': int(row['Plan VP'])})
             self.assertEqual(record['combinedEvents'], [])
 
     def test_the_section_is_a_plan_only(self):

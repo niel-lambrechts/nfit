@@ -48,7 +48,7 @@ def month_of(analysis, values, month, days=28):
     return out
 
 
-COLUMNS = ('G3-95W15', 'O3-95W15', 'B3-95W15', 'NFIT - ENT', 'NFIT - VCPU')
+COLUMNS = ('G3-95W15 EC', 'O3-95W15 EC', 'B3-95W15 EC', 'Cycle EC', 'Cycle VP')
 
 
 @unittest.skipUnless(M.perl_ready(), 'perl with JSON and List::MoreUtils needed')
@@ -128,12 +128,12 @@ class EventWindowTests(unittest.TestCase):
     def test_a_cut_is_limited_by_the_evidence_of_the_past_event_window(self):
         row = self.with_history['rows']['vmB']
         before = self.switched_off['rows']['vmB']
-        self.assertLess(float(before['G3-95W15']), float(row['G3-95W15']))             # the bound raised the cut's target
-        self.assertLessEqual(float(row['G3-95W15']), float(row['Current - ENT']))      # never above the installed entitlement
-        self.assertRegex(row['NFIT - Action'], r'^Event window: Cut limited to %s \(profile %s\): busy work reached this level while '
+        self.assertLess(float(before['G3-95W15 EC']), float(row['G3-95W15 EC']))             # the bound raised the cut's target
+        self.assertLessEqual(float(row['G3-95W15 EC']), float(row['Current EC']))      # never above the installed entitlement
+        self.assertRegex(row['Action'], r'^Event window: Cut limited to %s \(profile %s\): busy work reached this level while '
                          r'pool 7 was contested, on 40 minutes over 1 day of past event windows\.' % (
-                             re.escape(row['G3-95W15']), re.escape(before['G3-95W15'])))
-        self.assertNotIn('past event windows', before['NFIT - Action'])
+                             re.escape(row['G3-95W15 EC']), re.escape(before['G3-95W15 EC'])))
+        self.assertNotIn('past event windows', before['Action'])
 
     def test_a_seasonal_run_stores_its_proposal_with_the_evidence_and_the_event_window_plan(self):
         for run in (self.with_history, self.recency['with'], self.multiplicative['with'], self.no_history, self.switched_off):
@@ -150,7 +150,7 @@ class EventWindowTests(unittest.TestCase):
         self.assertEqual(doc['members']['vmS']['eventEvidence']['none']['verdict'], 'noCompetition')
         self.assertNotIn('eventEvidence', doc['members']['vmX'])                          # dedicated: not assessed
         self.assertEqual((member['eventWindow']['pool'], member['eventWindow']['planningProfile']), (7, 'G3-95W15'))
-        self.assertEqual(member['eventWindow']['entitlement'], float(self.with_history['rows']['vmB']['NFIT - ENT']))
+        self.assertEqual(member['eventWindow']['entitlement'], float(self.with_history['rows']['vmB']['Cycle EC']))
         # Without evidence the snapshot carries the figures and no evidence record.
         self.assertNotIn('cutProtection', self.no_history['snapshot']['members']['vmB']['profiles']['G3-95W15'])
         log = self.with_history['log']
@@ -204,11 +204,11 @@ class EventWindowTests(unittest.TestCase):
 
     def test_recency_decay_is_protected_after_its_requirement_is_assembled(self):
         row, before = self.recency['with']['rows']['vmB'], self.recency['off']['rows']['vmB']
-        self.assertLess(float(before['G3-95W15']), float(row['G3-95W15']))
-        self.assertLessEqual(float(row['G3-95W15']), float(row['Current - ENT']))
-        self.assertRegex(row['NFIT - Action'], r'Cut limited to %s \(profile %s\): busy work reached this level while pool 7 was contested, '
-                         r'on 40 minutes over 1 day of past event windows\.' % (re.escape(row['G3-95W15']), re.escape(before['G3-95W15'])))
-        self.assertEqual(row['NFIT - ENT'], row['G3-95W15'])                           # the pair follows the protected figure
+        self.assertLess(float(before['G3-95W15 EC']), float(row['G3-95W15 EC']))
+        self.assertLessEqual(float(row['G3-95W15 EC']), float(row['Current EC']))
+        self.assertRegex(row['Action'], r'Cut limited to %s \(profile %s\): busy work reached this level while pool 7 was contested, '
+                         r'on 40 minutes over 1 day of past event windows\.' % (re.escape(row['G3-95W15 EC']), re.escape(before['G3-95W15 EC'])))
+        self.assertEqual(row['Cycle EC'], row['G3-95W15 EC'])                           # the pair follows the protected figure
         # An LPAR whose requirement is not a cut below a contested level is left exactly as the model had it.
         for vm in ('vmS', 'vmX'):
             self.assertEqual(self.figures(self.recency['with'], vm), self.figures(self.recency['off'], vm), vm)
@@ -218,10 +218,10 @@ class EventWindowTests(unittest.TestCase):
 
     def test_multiplicative_seasonal_receives_the_protection(self):
         row, before = self.multiplicative['with']['rows']['vmB'], self.multiplicative['off']['rows']['vmB']
-        self.assertTrue(before['G3-95W15'] and row['G3-95W15'])                        # the model produced figures at all
-        self.assertLess(float(before['G3-95W15']), float(row['G3-95W15']))
-        self.assertRegex(row['NFIT - Action'], r'^Event window: Cut limited to %s \(profile %s\): .* over 1 day of past event windows\.'
-                         % (re.escape(row['G3-95W15']), re.escape(before['G3-95W15'])))
+        self.assertTrue(before['G3-95W15 EC'] and row['G3-95W15 EC'])                        # the model produced figures at all
+        self.assertLess(float(before['G3-95W15 EC']), float(row['G3-95W15 EC']))
+        self.assertRegex(row['Action'], r'^Event window: Cut limited to %s \(profile %s\): .* over 1 day of past event windows\.'
+                         % (re.escape(row['G3-95W15 EC']), re.escape(before['G3-95W15 EC'])))
         # Three past windows fall in the months history holds. August's partition has no contested record: its
         # day is a day without evidence, so no LPAR is found to be without competition.
         log = self.multiplicative['with']['log']
@@ -252,8 +252,8 @@ class EventWindowTests(unittest.TestCase):
     def test_an_lpar_without_competition_in_the_window_keeps_no_borrowing_allowance_it_did_not_need(self):
         # vmS met no competition on the event day and its evidence is whole: the absence is supported, so
         # the pool-borrowing allowance is withheld as the standard models withhold it.
-        self.assertLessEqual(float(self.with_history['rows']['vmS']['G3-95W15']), float(self.switched_off['rows']['vmS']['G3-95W15']))
-        self.assertNotIn('Cut limited', self.with_history['rows']['vmS']['NFIT - Action'])
+        self.assertLessEqual(float(self.with_history['rows']['vmS']['G3-95W15 EC']), float(self.switched_off['rows']['vmS']['G3-95W15 EC']))
+        self.assertNotIn('Cut limited', self.with_history['rows']['vmS']['Action'])
 
     def test_only_past_windows_that_history_can_hold_are_read(self):
         with open(os.path.join(REPO, 'nfit-profile'), encoding='utf-8') as fh:

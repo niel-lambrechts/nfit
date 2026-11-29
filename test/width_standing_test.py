@@ -106,14 +106,14 @@ class WidthStandingTest(unittest.TestCase):
         self.assertNotIn('widthAboveRange', p)                                     # nothing was refused
         self.assertLess(p['entitlement'], 0.30)                                    # the workload's figure: not raised for the width
         self.assertEqual(p['currentCycle']['VPs'], 1)                              # an increase on queue evidence is a review, not applied
-        self.assertRegex(row['NFIT - Action'], r'Review a VP increase to 2\b')
+        self.assertRegex(row['Action'], r'Review a VP increase to 2\b')
         self.assertRegex(self.log['rejected'], r'Envelope max expanded 1 -> 2 \(micro-partition floor; rENT_P=0\.15, RunQ dispatch evidence=2 VPs')
 
     def test_installed_vps_are_not_reduced_below_the_admitted_width(self):
         p, row = self.sized('rejected', 'queued'), self.rows['rejected']['queued']
         self.assertEqual(p['recommendedVPs'], 3)                                   # the existing pressure rule: small entitlement, dense queue
         self.assertEqual(p['currentCycle']['VPs'], 2)
-        self.assertNotRegex(row['NFIT - Action'], r'VPs 2 to 1\b')
+        self.assertNotRegex(row['Action'], r'VPs 2 to 1\b')
 
     def test_a_width_beyond_the_allowance_is_still_not_admitted(self):
         p = self.sized('rejected', 'wide')
@@ -128,7 +128,7 @@ class WidthStandingTest(unittest.TestCase):
         self.assertGreaterEqual(p['entitlement'], 0.70)                            # never below the sizing without the widening
         self.assertLessEqual(p['entitlement'], 1.0)
         self.assertTrue(0.05 * p['currentCycle']['VPs'] <= p['currentCycle']['entitlement'] <= p['currentCycle']['VPs'])
-        self.assertRegex(row['NFIT - Action'], r'Review a VP increase to 2\b')
+        self.assertRegex(row['Action'], r'Review a VP increase to 2\b')
 
 
 if __name__ == '__main__':

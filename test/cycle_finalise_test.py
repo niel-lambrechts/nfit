@@ -72,7 +72,7 @@ def summary(root):
 
 
 def summary_row(root, frame):
-    return next(r for r in summary(root) if r['Frame'] == frame)
+    return next(r for r in summary(root) if r['System'] == frame)
 
 
 def status(root):
@@ -102,8 +102,8 @@ class CycleFinaliseTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr[-800:])
         first, second = P.standby_row(self.roots['primary_first']), P.standby_row(self.roots['standby_first'])
         self.assertEqual(first, second)
-        self.assertTrue(first['NFIT - Action'].startswith(RESOLVED), first['NFIT - Action'])
-        self.assertNotIn('Provisional', first['NFIT - Action'])
+        self.assertTrue(first['Action'].startswith(RESOLVED), first['Action'])
+        self.assertNotIn('Provisional', first['Action'])
         # One analysis outside a cycle, with the primary's plan at hand, gives the same row.
         root = tempfile.mkdtemp(prefix='finalise-')
         try:
@@ -118,7 +118,7 @@ class CycleFinaliseTests(unittest.TestCase):
                 single = next(r for r in csv.DictReader(fh) if r['VM'] == 'hanodeA')
         finally:
             shutil.rmtree(root, ignore_errors=True)
-        single['NFIT - Action'] = single['NFIT - Action'].replace('its proposal for data ending ' + self.last, 'its plan in this planning cycle')
+        single['Action'] = single['Action'].replace('its proposal for data ending ' + self.last, 'its plan in this planning cycle')
         self.assertEqual(first, single)
 
     def test_the_outputs_agree(self):
@@ -132,9 +132,9 @@ class CycleFinaliseTests(unittest.TestCase):
         self.assertNotIn('pendingRole', member)
         self.assertNotIn('unresolved', member['role'])
         self.assertEqual(member['role']['primaryTarget']['source'], 'cycle')
-        self.assertEqual(('%.2f' % member['role']['entitlement'], str(member['role']['VPs'])), (row['NFIT - ENT'], row['NFIT - VCPU']))
+        self.assertEqual(('%.2f' % member['role']['entitlement'], str(member['role']['VPs'])), (row['Cycle EC'], row['Cycle VP']))
         self.assertEqual((member['published']['entitlement'], str(member['published']['VPs']), member['published']['action']),
-                         (row['NFIT - ENT'], row['NFIT - VCPU'], row['NFIT - Action']))
+                         (row['Cycle EC'], row['Cycle VP'], row['Action']))
         # The final plan is kept in the cycle by content, and in the frame's own store for later analyses.
         done = P.load(os.path.join(root, 'cycle', 'finalised.json'))
         final = done['written']['SYSHA1.state-based']['final']
@@ -151,7 +151,7 @@ class CycleFinaliseTests(unittest.TestCase):
         begin = rationale.index('Cycle Finalisation (planning cycle')
         block = rationale[begin:rationale.index('[End of Cycle Finalisation]') + len('[End of Cycle Finalisation]')]
         self.assertIn('they replace the provisional', block)
-        self.assertRegex(block, r'hanodeA: \S+ / \d+ provisional, now %s / %s\.' % (row['NFIT - ENT'], row['NFIT - VCPU']))
+        self.assertRegex(block, r'hanodeA: \S+ / \d+ provisional, now %s / %s\.' % (row['Cycle EC'], row['Cycle VP']))
         self.assertLess(rationale.index('\nCPU and Pool Plan\n'), begin)
         self.assertLess(begin, rationale.index('\nRecommended Actions'))
         # The plan itself is made again from the final plan: it states the cycle as final and carries the final pair.
@@ -160,17 +160,17 @@ class CycleFinaliseTests(unittest.TestCase):
         self.assertIn('Planning cycle : %s: final ' % done['cycle'], ' '.join(summary_block.split()) + ' ')
         self.assertNotIn('provisional until the cycle is finalised', rationale_parts.plan(rationale).split('Cycle Finalisation')[0])
         self.assertRegex(rationale_parts.section(rationale, 'LPARs of the Plan'),
-                         r'\n  hanodeA\s+\S+\s+\S+ / \d+\s+%s / %s\s' % (row['NFIT - ENT'], row['NFIT - VCPU']))
+                         r'\n  hanodeA\s+\S+\s+\S+ / \d+\s+%s / %s\s' % (row['Cycle EC'], row['Cycle VP']))
         # The summary: each frame on its own, with what the registration and the block state.
-        rows = {r['Frame']: r for r in summary(root)}
+        rows = {r['System']: r for r in summary(root)}
         self.assertEqual(set(rows), {'SYSHA1', 'SYSHA2'})
         self.assertEqual([rows[f]['State'] for f in ('SYSHA1', 'SYSHA2')], ['final', 'final'])
-        self.assertEqual((rows['SYSHA1']['Standbys_Resolved'], rows['SYSHA1']['Standbys_Unresolved']), ('1', '0'))
-        self.assertEqual(rows['SYSHA1']['Capture_Check'], 'size and time (weaker)')
-        self.assertIn('current cycle %s, target %s.' % (rows['SYSHA1']['CurrentCycle_ENT'], rows['SYSHA1']['Target_ENT']), block)
+        self.assertEqual((rows['SYSHA1']['Standbys Resolved'], rows['SYSHA1']['Standbys Unresolved']), ('1', '0'))
+        self.assertEqual(rows['SYSHA1']['Capture Check'], 'size and time (weaker)')
+        self.assertIn('current cycle %s, target %s.' % (rows['SYSHA1']['Cycle EC'], rows['SYSHA1']['Target EC']), block)
         with open(files['csv']) as fh:
-            total = sum(float(r['NFIT - ENT']) for r in csv.DictReader(fh))
-        self.assertAlmostEqual(total, float(rows['SYSHA1']['CurrentCycle_ENT']), places=2)
+            total = sum(float(r['Cycle EC']) for r in csv.DictReader(fh))
+        self.assertAlmostEqual(total, float(rows['SYSHA1']['Cycle EC']), places=2)
         text = status(root)
         self.assertRegex(text, r'^Planning cycle \S+: finalised\n')
         self.assertIn('No list of expected frames was given: this is not stated to be the whole estate.', text)
@@ -189,28 +189,28 @@ class CycleFinaliseTests(unittest.TestCase):
         self.assertIn('Assessment: the entitlements of the LPARs analysed are within the shared capacity reported.', text)
         self.assertNotRegex(text, r'(?i)\bfits\b|procure|consolidat|spare')
         with open(os.path.join(cycle, 'cycle-footprint.csv')) as fh:
-            frames = {r['Frame']: r for r in csv.DictReader(fh)}
+            frames = {r['System']: r for r in csv.DictReader(fh)}
         self.assertEqual(set(frames), {'SYSHA1', 'SYSHA2'})
         row = frames['SYSHA1']
         with open(outputs(root, 'SYSHA1')['csv']) as fh:
             published = list(csv.DictReader(fh))
         # The frame figures are the sums of what the final CSV shows; the standby is counted once, at its final figure.
-        self.assertAlmostEqual(float(row['Installed_ENT']), sum(float(r['Current - ENT']) for r in published), places=2)
-        self.assertAlmostEqual(float(row['CurrentCycle_ENT']), sum(float(r['NFIT - ENT']) for r in published), places=2)
-        self.assertEqual((row['Installed_VP'], row['CurrentCycle_VP']),
-                         (str(sum(int(r['Current - VCPU']) for r in published)), str(sum(int(r['NFIT - VCPU']) for r in published))))
-        self.assertEqual(row['Standby_CurrentCycle_ENT'], P.standby_row(root)['NFIT - ENT'])
-        self.assertEqual((row['Shared_Capacity'], row['Shared_Capacity_Check'], row['State']), ('32', 'agreed by 2 LPARs', 'final'))
-        self.assertAlmostEqual(float(row['CurrentCycle_ENT_Uncommitted']), 32 - float(row['CurrentCycle_ENT']), places=2)
-        self.assertEqual(row['Full_ENT'], summary_row(root, 'SYSHA1')['Target_ENT'])                 # one figure in both cycle files
-        self.assertEqual((row['LPARs'], row['LPARs_Left'], row['Left_Installed_ENT']), ('2', '0', '0.00'))
+        self.assertAlmostEqual(float(row['Current EC']), sum(float(r['Current EC']) for r in published), places=2)
+        self.assertAlmostEqual(float(row['Cycle EC']), sum(float(r['Cycle EC']) for r in published), places=2)
+        self.assertEqual((row['Current VP'], row['Cycle VP']),
+                         (str(sum(int(r['Current VP']) for r in published)), str(sum(int(r['Cycle VP']) for r in published))))
+        self.assertEqual(row['Standby Cycle EC'], P.standby_row(root)['Cycle EC'])
+        self.assertEqual((row['Shared Capacity'], row['Shared Capacity Check'], row['State']), ('32', 'agreed by 2 LPARs', 'final'))
+        self.assertAlmostEqual(float(row['Cycle EC Uncommitted']), 32 - float(row['Cycle EC']), places=2)
+        self.assertEqual(row['Target EC'], summary_row(root, 'SYSHA1')['Target EC'])                 # one figure in both cycle files
+        self.assertEqual((row['LPARs'], row['LPARs Left'], row['LPARs Left Current EC']), ('2', '0', '0.00'))
         members = P.load(outputs(root, 'SYSHA1')['plan'])['members']
         self.assertEqual({m.get('lastSampled') for m in members.values()}, {self.last})          # from the engine's sample store
         self.assertEqual(members['hanodeA'].get('estateRole'), 'standby')
         with open(os.path.join(cycle, 'cycle-pools.csv')) as fh:
             pools = list(csv.DictReader(fh))
-        self.assertEqual([(p['Frame'], p['Pool'], p['Maximum']) for p in pools], [('SYSHA1', '0 (default)', '32'), ('SYSHA2', '0 (default)', '32')])
-        self.assertEqual(pools[0]['Full_ENT'], row['Full_ENT'])                                      # D-024: totals and pool sums agree
+        self.assertEqual([(p['System'], p['Pool ID'], p['Pool Size']) for p in pools], [('SYSHA1', '0 (default)', '32'), ('SYSHA2', '0 (default)', '32')])
+        self.assertEqual(pools[0]['Target EC'], row['Target EC'])                                      # D-024: totals and pool sums agree
         plan = P.load(outputs(root, 'SYSHA1')['plan'])
         self.assertEqual(plan['frame']['sharedProcessors']['status'], 'agreed')
         # Order of analysis does not change it, and a repeat writes the same bytes.
@@ -301,11 +301,11 @@ class CycleReuseTests(unittest.TestCase):
         self.assertIn('Frames analysed: 1. Frames expected: 2.', early.stderr)
         self.assertIn('expected and not analysed: SYSHA2', early.stderr)
         row = P.standby_row(root)
-        self.assertTrue(row['NFIT - Action'].startswith("PowerHA standby for hanodeB (inferred): unresolved, hanodeB's frame is not analysed in "
-                                                        "this cycle. 25% of its installed 1.50 limits a cut to 0.38 and adds no increase."), row['NFIT - Action'])
-        self.assertLessEqual(float(row['NFIT - ENT']), float(row['Current - ENT']) + 1e-9)
-        rows = {r['Frame']: r for r in summary(root)}
-        self.assertEqual((rows['SYSHA1']['State'], rows['SYSHA1']['Standbys_Unresolved']), ('standbys unresolved', '1'))
+        self.assertTrue(row['Action'].startswith("PowerHA standby for hanodeB (inferred): unresolved, hanodeB's frame is not analysed in "
+                                                        "this cycle. 25% of its installed 1.50 limits a cut to 0.38 and adds no increase."), row['Action'])
+        self.assertLessEqual(float(row['Cycle EC']), float(row['Current EC']) + 1e-9)
+        rows = {r['System']: r for r in summary(root)}
+        self.assertEqual((rows['SYSHA1']['State'], rows['SYSHA1']['Standbys Unresolved']), ('standbys unresolved', '1'))
         self.assertEqual(rows['SYSHA2']['State'], 'not analysed')
         plan = P.load(outputs(root, 'SYSHA1')['plan'])
         self.assertEqual(plan['members']['hanodeA']['role']['unresolved'], "hanodeB's frame is not analysed in this cycle")
@@ -319,7 +319,7 @@ class CycleReuseTests(unittest.TestCase):
         self.assertRegex(done.stderr, r'Planning cycle \S+: finalised')
         self.assertNotIn('OUT OF DATE', status(root))
         row = P.standby_row(root)
-        self.assertTrue(row['NFIT - Action'].startswith(RESOLVED), row['NFIT - Action'])
+        self.assertTrue(row['Action'].startswith(RESOLVED), row['Action'])
         rationale = P.text(outputs(root, 'SYSHA1')['rationale'])
         self.assertEqual(rationale.count('Cycle Finalisation (planning cycle'), 1)     # the earlier block is replaced
         self.assertNotIn('unresolved, hanodeB', rationale[rationale.index('Cycle Finalisation (planning cycle'):])
@@ -337,13 +337,13 @@ class CycleReuseTests(unittest.TestCase):
         self.assertRegex(done.stderr, r'Planning cycle \S+: INCOMPLETE')
         self.assertIn('state-based: 2 frames final; standbys across frames: 1 set, 0 unresolved', done.stderr)
         self.assertIn('hybrid-state-decay: 1 frame standbys unresolved; standbys across frames: 0 set, 1 unresolved', done.stderr)
-        rows = {(r['Frame'], r['Model']): r for r in summary(root)}
+        rows = {(r['System'], r['Model']): r for r in summary(root)}
         self.assertEqual(len(rows), 3)                                                # nothing is added across models
         self.assertEqual(rows[('SYSHA1', 'hybrid-state-decay')]['State'], 'standbys unresolved')
         with open(outputs(root, 'SYSHA1', 'hybrid-state-decay')['csv']) as fh:
             other = next(r for r in csv.DictReader(fh) if r['VM'] == 'hanodeA')
-        self.assertIn("unresolved, hanodeB's frame is not analysed in this cycle", other['NFIT - Action'])    # another model's plan is not borrowed
-        self.assertTrue(P.standby_row(root)['NFIT - Action'].startswith(RESOLVED))
+        self.assertIn("unresolved, hanodeB's frame is not analysed in this cycle", other['Action'])    # another model's plan is not borrowed
+        self.assertTrue(P.standby_row(root)['Action'].startswith(RESOLVED))
 
     def test_an_analysis_begun_and_not_completed_is_not_used(self):
         root, last = self.root(('SYSHA1', 'SYSHA2'))
@@ -353,8 +353,8 @@ class CycleReuseTests(unittest.TestCase):
         done = finalise(root)
         self.assertEqual(done.returncode, 0, done.stderr[-800:])
         self.assertRegex(done.stderr, r'Planning cycle \S+: INCOMPLETE')
-        self.assertIn("unresolved, the analysis of hanodeB's frame was not completed in this cycle", P.standby_row(root)['NFIT - Action'])
-        rows = {r['Frame']: r for r in summary(root)}
+        self.assertIn("unresolved, the analysis of hanodeB's frame was not completed in this cycle", P.standby_row(root)['Action'])
+        rows = {r['System']: r for r in summary(root)}
         self.assertEqual(rows['SYSHA2']['State'], 'analysis not completed')
         self.assertEqual(P.load(os.path.join(root, 'cycle', 'finalised.json'))['incomplete'], ['SYSHA2.state-based'])
 

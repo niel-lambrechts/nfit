@@ -119,7 +119,7 @@ class JointCheckPolicyTest(unittest.TestCase):
         with open(cls.outputs['rationale'], encoding='utf-8') as fh:
             cls.log = ' '.join(fh.read().split())   # a long value is continued (v10 step 2a)
         with open(os.path.join(cycle, 'cycle-pools.csv'), newline='') as fh:
-            cls.pools = [r for r in csv.DictReader(fh) if r['Pool'] == '20']
+            cls.pools = [r for r in csv.DictReader(fh) if r['Pool ID'] == '20']
 
     @staticmethod
     def rows_of(path):
@@ -135,12 +135,12 @@ class JointCheckPolicyTest(unittest.TestCase):
 
     def test_the_fixed_standby_is_kept_as_an_explicit_exception(self):
         row = self.rows['quiet']
-        self.assertEqual(row['NFIT - ENT'], '0.10')
-        vps = int(row['NFIT - VCPU'])
+        self.assertEqual(row['Cycle EC'], '0.10')
+        vps = int(row['Cycle VP'])
         self.assertTrue(0.05 * vps <= 0.10 + 1e-9 and 0.10 <= vps)                    # a pair PowerVM accepts
-        self.assertIn('[STANDBY_FIXED]', row['VM_Comments'])
-        self.assertIn('[BELOW_PROTECTED_LEVEL]', row['VM_Comments'])
-        self.assertNotIn('[PROTECTED_LEVEL_HELD]', row['VM_Comments'])
+        self.assertIn('[STANDBY_FIXED]', row['Flags'])
+        self.assertIn('[BELOW_PROTECTED_LEVEL]', row['Flags'])
+        self.assertNotIn('[PROTECTED_LEVEL_HELD]', row['Flags'])
         level = self.check(self.provisional)['protectedLevel']['quiet']['target']
         self.assertEqual((level['outcome'], level['policy']), ('belowByPolicy', 'fixed standby entitlement'))
         self.assertGreaterEqual(level['required'], 0.40)
@@ -165,21 +165,21 @@ class JointCheckPolicyTest(unittest.TestCase):
         self.assertRegex(self.log, r'Evidence incomplete: \d of \d assessed\. What follows is for the LPARs assessed; for the others it is not known\.')
         self.assertTrue('Not assessed: nopb (no PhysB measurement in the period).' in self.log)
         pool, = self.pools
-        self.assertEqual(pool['Joint_Check'], 'exposed')
-        self.assertRegex(pool['Joint_Evidence'], r'^incomplete: \d of \d LPARs$')
+        self.assertEqual(pool['Joint Check'], 'exposed')
+        self.assertRegex(pool['Joint Evidence'], r'^incomplete: \d of \d LPARs$')
 
     def test_sizing_is_unchanged_by_the_check(self):
         for vm in ('nopb', 'other', 'hot'):
-            self.assertNotIn('PROTECTED_LEVEL', self.rows[vm]['VM_Comments'])
+            self.assertNotIn('PROTECTED_LEVEL', self.rows[vm]['Flags'])
         m = self.provisional['members']['nopb']
         p = m['profiles'][m['planningProfile']]
-        self.assertEqual(self.rows['nopb']['NFIT - ENT'], '%.2f' % p['currentCycle']['entitlement'])
+        self.assertEqual(self.rows['nopb']['Cycle EC'], '%.2f' % p['currentCycle']['entitlement'])
         self.assertLess(p['entitlement'], 2.0)                                         # its reduction stands
 
     def test_finalisation_keeps_the_exception_and_the_distinction(self):
-        self.assertEqual({vm: (r['NFIT - ENT'], r['NFIT - VCPU']) for vm, r in self.rows.items()},
-                         {vm: (r['NFIT - ENT'], r['NFIT - VCPU']) for vm, r in self.provisional_csv.items()})
-        self.assertEqual(self.rows['quiet']['NFIT - ENT'], '0.10')                    # no protected level restored, no share floor
+        self.assertEqual({vm: (r['Cycle EC'], r['Cycle VP']) for vm, r in self.rows.items()},
+                         {vm: (r['Cycle EC'], r['Cycle VP']) for vm, r in self.provisional_csv.items()})
+        self.assertEqual(self.rows['quiet']['Cycle EC'], '0.10')                    # no protected level restored, no share floor
         self.assertNotIn('pendingRole', self.provisional['members']['quiet'])         # a fixed standby is final at analysis
         # Nothing on this frame waits for the cycle (a fixed standby does not depend on its primary's plan): the
         # frame is final as analysed, and its outputs and plan, with the exception and the missing evidence, stand.
@@ -203,8 +203,8 @@ class JointCheckPolicyTest(unittest.TestCase):
         self.assertIn('the largest known increment is quiet taking over from hot: requirement %.2f' % hot, flat)
         self.assertIn('not compared: the shared capacity is not assessed', flat)
         with open(os.path.join(self.root, 'cycle', 'cycle-footprint.csv'), newline='') as fh:
-            frame, = [r for r in csv.DictReader(fh) if r['Frame'] == 'SYNJP' and r['Model'] == 'state-based']
-        self.assertEqual((frame['Takeover_Standbys'], frame['Takeover_Known'], frame['Takeover_Largest_Full'], frame['Measured_Highest'], frame['Minutes_Without_Spare']),
+            frame, = [r for r in csv.DictReader(fh) if r['System'] == 'SYNJP' and r['Model'] == 'state-based']
+        self.assertEqual((frame['Takeover Standbys'], frame['Takeover Known'], frame['Takeover Largest Target EC'], frame['Measured Highest'], frame['Minutes Without Spare']),
                          ('1', '1', '%.2f' % (hot - 0.10), '20.00', '0'))
         # Reporting only: the rows of the CSV are as the sizing made them (the closure test above compares them).
 

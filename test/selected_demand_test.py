@@ -47,7 +47,7 @@ FORECAST = os.environ.get('NFIT_FORECAST') or os.path.abspath(os.path.join(REPO,
 CONFIG = (E.EVENT % ('predictive_peak', P.DATES + ', ' + P.NEXT_DATES, 8, 2, 1)
           + '[ad]\nmodel = adaptive_peak\nsource_event = ev\npriority = 20\nmin_historical_peaks = 2\n')
 PROFILE = 'G3-95W15'
-SIZED = ('G3-95W15', 'O3-95W15', 'B3-95W15', 'P-99W1', 'NFIT - ENT', 'NFIT - VCPU', 'NFIT - Action', 'VM_Comments')
+SIZED = ('G3-95W15', 'O3-95W15', 'B3-95W15', 'P-99W1', 'Cycle EC', 'Cycle VP', 'Action', 'Flags')
 
 
 def forecast_block(source, start, end):
@@ -227,14 +227,14 @@ class SelectedDemandTests(unittest.TestCase):
         # No eligible forecast: the source model's demand, as in the predictive run.
         s, before = self.terms(self.changed, 'vmS'), self.terms(self.predictive, 'vmS')
         self.assertEqual((s['SizingInputSource'], s['SizingInputModelDemand']), (before['SizingInputSource'], before['SizingInputModelDemand']))
-        self.assertEqual(self.changed['rows']['vmS'][PROFILE], self.predictive['rows']['vmS'][PROFILE])
+        self.assertEqual(self.changed['rows']['vmS'][PROFILE + ' EC'], self.predictive['rows']['vmS'][PROFILE + ' EC'])
         # The measurement profile is the measured value of the window in both runs.
         for vm in self.lpars:
             self.assertEqual(self.changed['rows'][vm].get('Peak_P-99W1'), self.predictive['rows'][vm].get('Peak_P-99W1'), vm)
             self.assertEqual(self.changed['trace'][vm]['planningProfile'], self.predictive['trace'][vm]['planningProfile'], vm)
         # The published figure follows the demand: higher for vmB, not higher for vmA.
-        self.assertGreater(float(self.changed['rows']['vmB'][PROFILE]), float(self.predictive['rows']['vmB'][PROFILE]))
-        self.assertLessEqual(float(self.changed['rows']['vmA'][PROFILE]), float(self.predictive['rows']['vmA'][PROFILE]))
+        self.assertGreater(float(self.changed['rows']['vmB'][PROFILE + ' EC']), float(self.predictive['rows']['vmB'][PROFILE + ' EC']))
+        self.assertLessEqual(float(self.changed['rows']['vmA'][PROFILE + ' EC']), float(self.predictive['rows']['vmA'][PROFILE + ' EC']))
         # The VIOS pair is sized once, from the two own targets of this run (one of them from a selected demand).
         members = self.changed['snapshot']['members']
         roles = {vm: members[vm]['role'] for vm in ('vmA', 'vmB')}
@@ -242,11 +242,11 @@ class SelectedDemandTests(unittest.TestCase):
         for vm, role in roles.items():
             self.assertEqual((role['type'], role['mode']), ('viosPair', 'combined'))
             self.assertAlmostEqual(role['targetEntitlement'], own['vmA'] + own['vmB'] + role['margin'] * (own['vmA'] + own['vmB']), places=2)
-            self.assertAlmostEqual(float(self.changed['rows'][vm]['NFIT - ENT']), role['entitlement'], places=2)
+            self.assertAlmostEqual(float(self.changed['rows'][vm]['Cycle EC']), role['entitlement'], places=2)
         self.assertNotEqual(own['vmB'], self.predictive['snapshot']['members']['vmB']['profiles'][roles['vmB']['profile']]['entitlement'])
         # Labelled in the CSV and the rationale.
         self.assertIn('profiles selected; occurrence %s to %s' % (self.target['occurrenceStart'], self.target['occurrenceEnd']),
-                      self.changed['rows']['vmB']['DemandSource'])
+                      self.changed['rows']['vmB']['Demand Source'])
         self.assertIn('Selected Forecast (event ad, through ev)', self.changed['log'])
         self.assertRegex(self.changed['log'], r'Sized from the selection: \d+ pairs \(1 bootstrap median, \d+ tournament\)\.')
         self.assertRegex(self.changed['log'], r'\n\s+1  no eligible forecast\n')
@@ -268,7 +268,7 @@ class SelectedDemandTests(unittest.TestCase):
             for column in SIZED:
                 if column in self.predictive['rows'][vm]:
                     self.assertEqual(self.stale['rows'][vm][column], self.predictive['rows'][vm][column], (vm, column))
-            self.assertTrue(self.stale['rows'][vm]['DemandSource'].startswith('Source model only: its target occurrence'), vm)
+            self.assertTrue(self.stale['rows'][vm]['Demand Source'].startswith('Source model only: its target occurrence'), vm)
         self.assertEqual(self.stale['snapshot']['context']['selection']['status'], 'withheld')
 
     # -- E5 --------------------------------------------------------------------------------

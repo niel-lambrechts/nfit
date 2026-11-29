@@ -136,15 +136,15 @@ class PlanningCycleTests(unittest.TestCase):
         self.assertEqual(plan['settings']['options']['enddate'], self.last)
         member = plan['members']['hanodeA']
         row = standby_row(root)
-        self.assertTrue(row['NFIT - Action'].startswith('Provisional: the PowerHA floor from hanodeB is set when the planning cycle is '
+        self.assertTrue(row['Action'].startswith('Provisional: the PowerHA floor from hanodeB is set when the planning cycle is '
                                                         'finalised. Until then 25% of its installed 1.50 limits a cut to 0.38 and adds no increase.'),
-                        row['NFIT - Action'])
+                        row['Action'])
         self.assertEqual((member['published']['action'], member['published']['entitlement'], str(member['published']['VPs'])),
-                         (row['NFIT - Action'], row['NFIT - ENT'], row['NFIT - VCPU']))
+                         (row['Action'], row['Cycle EC'], row['Cycle VP']))
         self.assertIn('poolSize', member)
         self.assertEqual(member['roleEvidence']['configuration']['hanodeB'], {'entitlement': 1.5, 'VPs': 4})
         self.assertEqual(member['pendingRole']['share'], 0.25)
-        self.assertLessEqual(float(row['NFIT - ENT']), float(row['Current - ENT']) + 1e-9)
+        self.assertLessEqual(float(row['Cycle EC']), float(row['Current EC']) + 1e-9)
 
     def test_the_provisional_result_does_not_depend_on_the_order(self):
         first, second = standby_row(self.roots['primary_first']), standby_row(self.roots['standby_first'])

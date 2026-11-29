@@ -147,7 +147,12 @@ class PowerHARoleTests(unittest.TestCase):
 
     def test_csv_is_unchanged(self):
         self.assertTrue(self.with_peer['csv'])
-        self.assertEqual(self.with_peer['csv'], self.without['csv'])
+        # Reading the roles changes no figure: only the Role cell says what was read (v10 step 2b).
+        with_peer, without = rows(self.with_peer['csv']), rows(self.without['csv'])
+        strip = lambda table: {vm: {k: v for k, v in r.items() if k != 'Role'} for vm, r in table.items()}
+        self.assertEqual(strip(with_peer), strip(without))
+        self.assertEqual({vm: r['Role'] for vm, r in with_peer.items()}, {'hanodeA': 'PowerHA standby', 'app1': ''})
+        self.assertEqual({r['Role'] for r in without.values()}, {''})
 
     def test_no_section_without_a_cluster(self):
         self.assertNotIn('\nPowerHA Roles\n', self.without['log'])
@@ -200,56 +205,56 @@ class PowerHASizingTests(unittest.TestCase):
 
     def test_standby_floor_with_the_primary_installed_as_fallback(self):
         r = rows(self.fallback['csv'])['hanodeA']
-        self.assertTrue(r['NFIT - Action'].startswith('PowerHA standby for hanodeB (inferred): unresolved, its frame has no saved plan of '
+        self.assertTrue(r['Action'].startswith('PowerHA standby for hanodeB (inferred): unresolved, its frame has no saved plan of '
                                                       'this analysis. 25% of its installed 1.50 limits a cut to 0.38 and adds no increase.'),
-                        r['NFIT - Action'])
-        self.assertIn('Takeover capacity not verified: analyse hanodeB with the same settings.', r['NFIT - Action'])
-        self.assertGreaterEqual(float(r['NFIT - ENT']), 0.38 - 1e-9)
-        self.assertLessEqual(float(r['NFIT - ENT']), float(r['Current - ENT']) + 1e-9)
+                        r['Action'])
+        self.assertIn('Takeover capacity not verified: analyse hanodeB with the same settings.', r['Action'])
+        self.assertGreaterEqual(float(r['Cycle EC']), 0.38 - 1e-9)
+        self.assertLessEqual(float(r['Cycle EC']), float(r['Current EC']) + 1e-9)
         self.assertIn('hanodeA: unresolved, its frame has no saved plan of this analysis.', ' '.join(self.fallback['log'].split()))
 
     def test_a_fallback_never_raises_a_standby(self):
         r = rows(self.fallback_low['csv'])['hanodeA']
-        own = float(r[r['Planning Profile']])
-        self.assertIn('limits a cut to 0.20 and adds no increase', r['NFIT - Action'])
+        own = float(r[r['Planning Profile'] + ' EC'])
+        self.assertIn('limits a cut to 0.20 and adds no increase', r['Action'])
         # Installed 0.20, the share of the primary's installed entitlement 0.38: nothing above the larger of installed and own workload.
-        self.assertLessEqual(float(r['NFIT - ENT']), max(0.20, own) + 0.005)
+        self.assertLessEqual(float(r['Cycle EC']), max(0.20, own) + 0.005)
 
     def test_a_plan_made_with_other_options_is_not_used(self):
         r = rows(self.other_settings['csv'])['hanodeA']
-        self.assertTrue(r['NFIT - Action'].startswith('PowerHA standby for hanodeB (inferred): unresolved, its saved plan was made with '
-                                                      'other options.'), r['NFIT - Action'])
+        self.assertTrue(r['Action'].startswith('PowerHA standby for hanodeB (inferred): unresolved, its saved plan was made with '
+                                                      'other options.'), r['Action'])
 
     def test_standby_floor_from_the_primary_proposal(self):
         r = rows(self.ordered['csv'])['hanodeA']
         # hanodeB took over in the period: its reductions were held, so its
         # held pair (1.50 on 4 VPs), not its diluted target, is the reference.
-        self.assertTrue(r['NFIT - Action'].startswith('PowerHA standby for hanodeB (inferred): 25% of its 1.50 target '
-                                                      '(its proposal for data ending 2026-09-21)'), r['NFIT - Action'])
-        self.assertIn('At failover it needs up to 1.50 entitlement and 4 VPs; takeover capacity not verified.', r['NFIT - Action'])
+        self.assertTrue(r['Action'].startswith('PowerHA standby for hanodeB (inferred): 25% of its 1.50 target '
+                                                      '(its proposal for data ending 2026-09-21)'), r['Action'])
+        self.assertIn('At failover it needs up to 1.50 entitlement and 4 VPs; takeover capacity not verified.', r['Action'])
         self.assertIn('Standby share sensitivity', self.ordered['log'])
 
     def test_profile_columns_keep_own_figures(self):
-        self.assertEqual(rows(self.fallback['csv'])['hanodeA']['G2-98W10'], rows(PowerHARoleTests.without_csv())['hanodeA']['G2-98W10'])
+        self.assertEqual(rows(self.fallback['csv'])['hanodeA']['G2-98W10 EC'], rows(PowerHARoleTests.without_csv())['hanodeA']['G2-98W10 EC'])
 
     def test_node_that_took_over_has_reductions_held(self):
         r = rows(self.took_over['csv'])['hanodeB']
-        own = float(r['G2-98W10'])
+        own = float(r['G2-98W10 EC'])
         self.assertLess(own, 1.5)                                    # its own target would reduce it
-        self.assertEqual((r['NFIT - ENT'], r['NFIT - VCPU']), ('1.50', '4'))
-        self.assertTrue(r['NFIT - Action'].startswith('Reductions held: a possible workload handover to this node on 13 Sep 2026'),
-                        r['NFIT - Action'])
+        self.assertEqual((r['Cycle EC'], r['Cycle VP']), ('1.50', '4'))
+        self.assertTrue(r['Action'].startswith('Reductions held: a possible workload handover to this node on 13 Sep 2026'),
+                        r['Action'])
 
     def test_the_hold_blocks_decreases_and_keeps_a_needed_increase(self):
         r = rows(self.took_over_low['csv'])['hanodeB']
-        own = float(r['G2-98W10'])
+        own = float(r['G2-98W10 EC'])
         self.assertGreater(own, 0.30)                                # its own target is above what is installed
-        self.assertGreater(float(r['NFIT - ENT']), 0.30)             # the increase is not suppressed by the hold
-        self.assertEqual(r['NFIT - VCPU'], '4')                      # and no VP is taken away
-        self.assertTrue(r['NFIT - Action'].startswith('Reductions held: a possible workload handover to this node on 13 Sep 2026'),
-                        r['NFIT - Action'])
-        self.assertNotIn('No change.', r['NFIT - Action'])
-        self.assertIn('Raise entitlement 0.30 to', r['NFIT - Action'])
+        self.assertGreater(float(r['Cycle EC']), 0.30)             # the increase is not suppressed by the hold
+        self.assertEqual(r['Cycle VP'], '4')                      # and no VP is taken away
+        self.assertTrue(r['Action'].startswith('Reductions held: a possible workload handover to this node on 13 Sep 2026'),
+                        r['Action'])
+        self.assertNotIn('No change.', r['Action'])
+        self.assertIn('Raise entitlement 0.30 to', r['Action'])
 
 
 if __name__ == '__main__':

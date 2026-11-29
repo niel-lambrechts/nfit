@@ -113,8 +113,8 @@ class MovedMemberTests(unittest.TestCase):
         target = member_of(self.moved, 'SYSHA3', 'hanodeB')
         target = target['profiles'][target['planningProfile']]['entitlement']
         row = row_of(self.moved, 'SYSHA1', 'hanodeA')
-        self.assertTrue(row['NFIT - Action'].startswith(
-            'PowerHA standby for hanodeB (inferred): 25%% of its %.2f target (its proposal for data ending ' % target), row['NFIT - Action'])
+        self.assertTrue(row['Action'].startswith(
+            'PowerHA standby for hanodeB (inferred): 25%% of its %.2f target (its proposal for data ending ' % target), row['Action'])
         role = member_of(self.moved, 'SYSHA1', 'hanodeA')['role']
         self.assertEqual((role['type'], role['primaryTarget']['source'], role['primaryTarget']['entitlement']), ('haStandby', 'proposal', target))
         self.assertNotIn('unresolved', role)
@@ -126,13 +126,13 @@ class MovedMemberTests(unittest.TestCase):
         evidence = member_of(self.moved, 'SYSHA1', 'hanodeA')['roleEvidence']
         self.assertEqual(evidence['configuration']['hanodeB'], {'entitlement': 2.0, 'VPs': 4})
         self.assertEqual((evidence['role']['effective'], evidence['role']['source']), ('standby', 'inferred'))
-        self.assertEqual(row_of(self.moved, 'SYSHA3', 'hanodeB')['Current - ENT'], '2.00')
+        self.assertEqual(row_of(self.moved, 'SYSHA3', 'hanodeB')['Current EC'], '2.00')
 
     def test_the_frame_it_left_keeps_it_as_a_record(self):
         row = row_of(self.moved, 'SYSHA2', 'hanodeB')
-        self.assertIn('[HISTORIC]', row['VM_Comments'])
-        self.assertTrue(row['NFIT - Action'].startswith('Historic:'), row['NFIT - Action'])
-        self.assertNotIn('[HISTORIC]', row_of(self.moved, 'SYSHA2', 'app2')['VM_Comments'])
+        self.assertIn('[HISTORIC]', row['Flags'])
+        self.assertTrue(row['Action'].startswith('Historic:'), row['Action'])
+        self.assertNotIn('[HISTORIC]', row_of(self.moved, 'SYSHA2', 'app2')['Flags'])
 
     def test_a_member_sampled_on_two_frames_to_the_end_gets_no_inferred_role(self):
         why = 'hanodeB is sampled on more than one managed system at the end of this period: roles are not inferred until its managed system is established'
@@ -140,7 +140,7 @@ class MovedMemberTests(unittest.TestCase):
         self.assertNotIn('role', member)
         self.assertEqual((member['roleEvidence']['role']['effective'], member['roleEvidence']['reason']), ('unknown', why))
         row = row_of(self.both, 'SYSHA1', 'hanodeA')
-        self.assertNotIn('PowerHA standby for', row['NFIT - Action'])
+        self.assertNotIn('PowerHA standby for', row['Action'])
         text = rationale(self.both, 'SYSHA1')
         self.assertIn(why, text)
         self.assertIn('Sizing: no node is resolved as the standby of an active node; each node is sized on its own workload.', text)

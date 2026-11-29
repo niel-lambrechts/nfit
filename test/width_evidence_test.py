@@ -221,8 +221,8 @@ class WidthEvidenceTest(unittest.TestCase):
         self.assertGreater(ev['coverage'], 0.9)
         self.assertNotIn('cap', ev)
         # Reporting only: the review sentence is not drawn from it, and no figure moves for it.
-        self.assertNotIn('The width evidence corroborates', self.rows['moved']['NFIT - Action'])
-        self.assertNotIn('does not corroborate', self.rows['moved']['NFIT - Action'])
+        self.assertNotIn('The width evidence corroborates', self.rows['moved']['Action'])
+        self.assertNotIn('does not corroborate', self.rows['moved']['Action'])
         at = self.section.find('moved (')
         self.assertGreaterEqual(at, 0)
         block = self.section[at:at + 700]
@@ -241,9 +241,9 @@ class WidthEvidenceTest(unittest.TestCase):
     def test_the_csv_carries_no_width_evidence_but_the_review_sentence(self):
         for vm, row in self.rows.items():
             for column, value in row.items():
-                if column != 'NFIT - Action':
+                if column != 'Action':
                     self.assertNotIn('width evidence', (value or '').lower())
-            action = row['NFIT - Action']
+            action = row['Action']
             self.assertEqual('The width evidence' in action, 'Review a VP increase' in action, vm)
         # Reading the plan's figures for the section leaves them as they were saved: numbers, not text.
         for vm, m in self.members.items():
