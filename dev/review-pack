@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/review-pack
+# PURPOSE  : Cut a review pack for an outside reviewer from a kept acceptance
+#            work tree (dev/planning-cycle-acceptance --keep): the plan of one
+#            frame (sections 1 to 4 of its rationale), the detail of two LPARs
+#            (an ordinary LPAR and a VIOS), the Terminology & Abbreviations
+#            Reference and the cycle report (cycle-footprint.txt).
+#
+#            The frame is named by its pseudonym (sys_...), the LPARs by theirs
+#            (vm_...) with --lpar; without --lpar the tool chooses an ordinary
+#            uncapped LPAR whose EC and VPs both change (one under review if
+#            there is one) and the first VIOS, in the order of their pseudonyms.
+#
+#            Every file leaves only through dev/nfit-redact, with the work
+#            tree's names in its vocabulary, and is then audited: a file in
+#            which the audit still finds a confidential term is removed and the
+#            pack is withheld. Nothing is written if the filter cannot run. The
+#            filter learns the names from the work tree's stage/, and the audit
+#            uses the same vocabulary, so it cannot see a name the filter does
+#            not know: the frame must be staged in the work tree, and each LPAR
+#            of the pack must be in that frame's configuration states, or
+#            nothing is cut. The tool prints pseudonyms, file names and line
+#            counts only.
+#
+#            Pool names from --config are not in the filter's vocabulary: the
+#            pack is refused when the plan names a Shared Processor Pool, unless
+#            --allow-pool-names (for names that identify nothing).
+# USAGE    : dev/review-pack WORK sys_PSEUDONYM [--lpar vm_PSEUDONYM ...]
+#                            [--model MODEL] [--out DIR]
+# ==============================================================================
+import argparse
+import csv
+import importlib.machinery
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+BANNER = '#' * 70
+
+
+def redactor():
+    """The redaction engine of dev/nfit-redact with the existing secret (none is created here)."""
+    secret = Path(os.environ.get('NFIT_REDACT_SECRET_FILE') or REPO / '.private' / 'redact.secret').expanduser()
+    if not secret.is_file():
+        raise SystemExit('The redaction secret was not found; no secret is created here.')
+    loader = importlib.machinery.SourceFileLoader('nfit_review_pack_redact', str(REPO / 'dev' / 'nfit-redact'))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module.Redactor({}, module.load_or_create_secret(secret))
+
+
+def staged_names(work, serial):
+    """The LPAR names of the frame's configuration states in the work tree: the names the filter will know."""
+    import json
+    states = work / 'stage' / serial / '.nfit.cache.states'
+    try:
+        with open(states) as fh:
+            return set(json.load(fh))
+    except (OSError, ValueError):
+        raise SystemExit('The frame is not staged in the work tree (no readable configuration states): the privacy filter '
+                         'would not know its names. Nothing is cut.')
+
+
+def registration(work, pseudonym, model, name_of):
+    """The registration of the frame in the kept cycle, by pseudonym."""
+    import json
+    runs = sorted((work / 'cycle-1' / 'runs').glob('*.%s.json' % model if model else '*.json'))
+    found = []
+    for path in runs:
+        with open(path) as fh:
+            reg = json.load(fh)
+        if name_of(reg.get('system', ''), 'sys') == pseudonym:
+            found.append(reg)
+    if len(found) != 1:
+        raise SystemExit('%s: %d registrations in the kept cycle (one expected). Check the pseudonym and --model.' % (pseudonym, len(found)))
+    return found[0]['system'], {o['kind']: Path(o['path']) for o in found[0].get('outputs', [])}
+
+
+def choose(rows, name_of, asked):
+    """The LPARs of the pack: those asked for, or an ordinary LPAR and a VIOS."""
+    by_pseudonym = {name_of(r['VM'], 'vm'): r for r in rows}
+    if asked:
+        missing = [p for p in asked if p not in by_pseudonym]
+        if missing:
+            raise SystemExit('Not in the CSV of this frame: %s.' % ', '.join(missing))
+        return [(p, by_pseudonym[p]['VM']) for p in asked]
+    ordered = sorted(by_pseudonym.items())
+    ordinary = [(p, r) for p, r in ordered if r.get('Role', '') == '' and r.get('Capped') == 'No' and not r.get('Action', '').startswith('Historic:')
+                and r.get('Current EC') != r.get('Cycle EC') and r.get('Current VP') != r.get('Cycle VP')]
+    under_review = [(p, r) for p, r in ordinary if 'review' in r.get('Action', '').lower()]
+    vios = [(p, r) for p, r in ordered if r.get('Role') == 'VIOS']
+    chosen = (under_review or ordinary)[:1] + vios[:1]
+    if len(chosen) != 2:
+        raise SystemExit('No ordinary LPAR with an EC and VP change, or no VIOS, on this frame. Name two with --lpar.')
+    return [(p, r['VM']) for p, r in chosen]
+
+
+def cut(text, names):
+    """The plan, the detail of each named LPAR and the reference, from a rationale with its published titles."""
+    lines = text.split('\n')
+    starts = [i - 1 for i, line in enumerate(lines) if line.startswith('# 5. LPAR Detail: ') and i > 0 and lines[i - 1] == BANNER]
+    reference = next((i for i, line in enumerate(lines) if line.startswith('6. Terminology & Abbreviations Reference')), None)
+    if not starts or reference is None or reference < starts[-1]:
+        raise SystemExit('The rationale does not carry its published titles (5. LPAR Detail, 6. Terminology & Abbreviations Reference).')
+    ends = starts[1:] + [reference]
+    detail = {}
+    for start, end in zip(starts, ends):
+        name = lines[start + 1][len('# 5. LPAR Detail: '):].strip()
+        detail[name] = '\n'.join(lines[start:end]).rstrip() + '\n'
+    missing = [n for n in names if n not in detail]
+    if missing:
+        raise SystemExit('%d of the LPARs chosen have no detail in the rationale.' % len(missing))
+    plan = '\n'.join(lines[:starts[0]]).rstrip() + '\n'
+    return plan, [detail[n] for n in names], '\n'.join(lines[reference:]).rstrip() + '\n'
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Cut a redacted review pack from a kept acceptance work tree.')
+    parser.add_argument('work', type=Path, help='the kept work tree (dev/planning-cycle-acceptance --keep)')
+    parser.add_argument('system', metavar='sys_PSEUDONYM', help='the frame whose plan goes into the pack')
+    parser.add_argument('--lpar', action='append', default=[], metavar='vm_PSEUDONYM', help='an LPAR whose detail goes into the pack; repeatable')
+    parser.add_argument('--model', default='hybrid-state-decay', help='the model of the kept cycle (default: %(default)s)')
+    parser.add_argument('--out', type=Path, default=REPO / 'tmp' / 'review-pack', help='output directory (default: tmp/review-pack)')
+    parser.add_argument('--allow-pool-names', action='store_true', help='keep Shared Processor Pool names (they are not redacted)')
+    args = parser.parse_args()
+    work = args.work.expanduser().resolve()
+    if not (work / 'cycle-1' / 'cycle.json').is_file():
+        parser.error('no kept work tree with a cycle there.')
+    if not re.fullmatch(r'sys_[0-9a-f]{6,64}', args.system) or any(not re.fullmatch(r'vm_[0-9a-f]{6,64}', p) for p in args.lpar):
+        parser.error('Name the frame as sys_... and each LPAR as vm_....')
+
+    engine = redactor()
+    name_of = engine.pseudonym
+    serial, outputs = registration(work, args.system, args.model, name_of)
+    known = staged_names(work, serial)
+    if 'csv' not in outputs or 'rationale' not in outputs:
+        raise SystemExit('The registration of the frame names no CSV or no rationale.')
+    with open(outputs['csv'], newline='') as fh:
+        rows = list(csv.DictReader(fh))
+    lpars = choose(rows, name_of, args.lpar)
+    if any(name not in known for _, name in lpars):
+        raise SystemExit('An LPAR of the pack is not in the configuration states of its frame in the work tree: the privacy '
+                         'filter would not know its name. Nothing is cut.')
+    text = outputs['rationale'].read_text(errors='replace')
+    plan, details, reference = cut(text, [name for _, name in lpars])
+    if not args.allow_pool_names and re.search(r'^\s*Shared Processor Pool \d+ \(', plan, re.M):
+        raise SystemExit('The plan names a Shared Processor Pool; pool names are not redacted. Run again with --allow-pool-names if they identify nothing.')
+    footprint = work / 'cycle-1' / 'cycle-footprint.txt'
+    parts = [('1-plan-%s.txt' % args.system, plan)]
+    parts += [('%d-lpar-%s.txt' % (n, p), d) for n, ((p, _), d) in enumerate(zip(lpars, details), 2)]
+    parts += [('4-terminology.txt', reference)]
+    if footprint.is_file():
+        parts += [('5-cycle-footprint.txt', footprint.read_text(errors='replace'))]
+
+    filter_cmd = [sys.executable, str(REPO / 'dev' / 'nfit-redact'), '--extra-root', str(work), '--vm-config', str(work / 'etc' / 'nfit.vms.cfg')]
+    redacted = []
+    for name, content in parts:
+        run = subprocess.run(filter_cmd, input=content, capture_output=True, text=True)
+        if run.returncode != 0:
+            print('The privacy filter could not run; the pack is withheld.', file=sys.stderr)
+            return 2
+        redacted.append((name, run.stdout))
+
+    out = args.out.expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    written = []
+    for name, content in redacted:
+        path = out / name
+        path.write_text(content)
+        written.append(path)
+    # The audit counts what the filter would still change: on a redacted file that must be nothing.
+    audit = subprocess.run(filter_cmd + ['--audit'] + [str(p) for p in written], capture_output=True, text=True)
+    hits = re.search(r'total hits:\s*(\d+)', audit.stdout)
+    if audit.returncode != 0 or not hits or int(hits.group(1)) != 0:
+        for path in written:
+            path.unlink()
+        print('The audit found confidential terms in the redacted files (or could not run); the pack is withheld and its files removed.', file=sys.stderr)
+        return 2
+    print('Review pack for %s (model %s): %s' % (args.system, args.model, out))
+    print('  LPARs: %s (ordinary), %s (VIOS)' % (lpars[0][0], lpars[1][0]) if not args.lpar else '  LPARs: %s' % ', '.join(p for p, _ in lpars))
+    for path in written:
+        print('  %-40s %6d lines' % (path.name, len(path.read_text().splitlines())))
+    print('  Audit: no confidential term found.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
