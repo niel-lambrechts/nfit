@@ -54,3 +54,22 @@ def plan(text):
 def terminology(text):
     """Key Terminology: the reference at the end of the file."""
     return text[text.index('\nKey Terminology Reference'):]
+
+
+def table_status(table, names):
+    """The status of each row of the LPAR table, whole: {name: status}. A long status continues on the
+    lines below its row, under its own column (v10 step 2a)."""
+    import re
+    row = re.compile(r'^  (\S+)\s+(\S+)\s+(\S+) / (\S+)\s+(\S+) / (\S+)\s+(\S+) / (\S+)\s+(\S.*)$')
+    out, last = {}, None
+    for line in table.split('\n'):
+        m = row.match(line)
+        if m and m.group(1) in names:
+            last = m.group(1)
+            out[last] = m.group(9)
+        elif last is not None and re.match(r' {10,}\S', line):
+            out[last] += ' ' + line.strip()
+        else:
+            last = None
+    return {k: ' '.join(v.split()) for k, v in out.items()}
+

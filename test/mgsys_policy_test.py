@@ -83,7 +83,7 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         # The same policy in [GLOBAL] gives the same row.
         self.assertEqual(rows[0], P.standby_row(self.run_cycle(P.SHARE, ('SYSHA2', 'SYSHA1'))))
         text = rationale(roots[0], 'SYSHA1')
-        self.assertIn("policy of the standby hanodeA, from its managed system's defaults", text)
+        self.assertIn("policy of the standby hanodeA, from its managed system's defaults", ' '.join(text.split()))
 
     def test_the_active_nodes_managed_system_does_not_size_the_standby(self):
         root = self.run_cycle(ON_ACTIVE_FRAME, ('SYSHA2', 'SYSHA1'))

@@ -56,7 +56,7 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
         os.makedirs(cls.capture)
         shutil.move(os.path.join(cls.repo, 'stage'), os.path.join(cls.capture, 'stage'))
         os.makedirs(os.path.join(cls.repo, 'dev'))
-        for tool in (TOOL, 'nfit-redact'):
+        for tool in (TOOL, 'nfit-redact', 'rationale-lint'):
             shutil.copy(os.path.join(H.REPO, 'dev', tool), os.path.join(cls.repo, 'dev', tool))
         secret = os.path.join(cls.root, 'secret')
         with open(secret, 'wb') as fh:
@@ -233,6 +233,44 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
         self.assertEqual(tree_hash(work), before)
         for name in ('SYSHA1', 'SYSHA2', 'hanodeA', 'hanodeB'):
             self.assertNotIn(name, again.stdout)
+        # v10 step 2a: the layout of every file is checked, and a value is read under its heading.
+        for frame in (self.standby, self.primary):
+            self.assertIn('[ok] frame %s: the rationale passes the layout check' % frame, report)
+            self.assertIn('[ok] frame %s: the profiles file passes the layout check' % frame, report)
+            self.assertRegex(report, r'\[ok\] frame %s: in the LPAR table each pair stands under its heading \((\d+) of \1 rows\)' % frame)
+            self.assertRegex(report, r'\[ok\] frame %s: in the tables of the other profiles each pair stands under its heading, as saved \((\d+) of \1 rows\)' % frame)
+        self.assertIn('[ok] the footprint text passes the layout check', report)
+        # A second run against the first, as a layout-only change: the same words in every file.
+        second = self.tool(self.standby, self.primary, '--enddate', self.last, '--model', 'state-based', '--compare', work, '--layout-only')
+        self.assertEqual(second.returncode, 0, "\n".join(l[:300] for l in second.stdout.splitlines() if 'FAIL' in l or 'Words of' in l or 'earlier:' in l or 'now    :' in l))
+        for frame in (self.standby, self.primary):
+            self.assertIn('[ok] frame %s: the rationale file holds the same words as in the earlier run (layout only)' % frame, second.stdout)
+            self.assertIn('[ok] frame %s: the profiles file holds the same words as in the earlier run (layout only)' % frame, second.stdout)
+
+    def test_the_words_of_a_file_are_compared_across_reflow(self):
+        # Reflow and the dashed rule of a table header leave the words equal; a changed word does not.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            def words(text):
+                path = os.path.join(tmp, 'f.txt')
+                with open(path, 'w') as fh:
+                    fh.write(text)
+                return self.module.parity_text(path)
+            base = 'Identity 2026-11-01 10:00:00\nIn this file: x.\n  A    : one two three\n  LPAR  Pool\n  ----  ----\n  a     4\n'
+            self.assertEqual(words(base), words('Other identity\nIn this file: x.\n  A : one two\n      three\n  LPAR  Pool\n  a        4\n'))
+            self.assertNotEqual(words(base), words(base.replace('three', 'four')))
+            self.assertEqual(words('In this file: see nfit-profile.sys_0a1b2c.state-based.20261128.profiles.txt and x.20261128.log\n'),
+                             words('In this file: see nfit-profile.sys_0a1b2c.state-based.20261129.profiles.txt and x.20261129.log\n'))
+            self.assertEqual(words('In this file: cycle 20261128T191030-6ec608 at 2026-11-28 19:10:30 UTC\n'), words('In this file: cycle 20261129T010203-abcdef at 2026-11-29 01:02:03 UTC\n'))
+
+    def test_a_cell_is_read_under_its_heading(self):
+        rows = self.module.headed_rows(['  LPAR   Pool  Installed  Status', '  app    20         1.50  reduce', '  viosA  4         12.00  no change',
+                                        '                           continued'])
+        self.assertEqual(rows[0], {'LPAR': 'app', 'Pool': '20', 'Installed': '1.50', 'Status': 'reduce'})
+        self.assertEqual(rows[1]['Installed'], '12.00')
+        self.assertIsNone(rows[2])                                                          # a continuation is not a row
+        # A figure that has slipped out of its column stands under no heading.
+        self.assertIsNone(self.module.headed_rows(['  LPAR   Pool  Installed  Status', '  app    20         1.50  reduce', '  viosA  4       12.00   no change'])[1])
 
     def test_an_unknown_frame_stops_the_tool(self):
         run = self.tool('sys_000000', self.primary)

@@ -21,7 +21,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_frame_use_summary _frame_check _frame_check_lines _frame_check_csv_cells _lpar_present _days_before_end _safe_dig _ha_target_of_member
-                 _structural_shown_value _pool_units_text _rationale_wrap))
+                 _structural_shown_value _pool_units_text _rationale_wrap _rationale_table _rationale_table_rows))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -33,6 +33,7 @@ use Scalar::Util qw(looks_like_number);
 use List::Util qw(max min sum);
 use JSON;
 use Time::Piece;
+our \$RATIONALE_LINE_WIDTH = 118;
 our \$FLOAT_EPSILON = 1e-9;
 our \$STRUCTURAL_ENT_TOLERANCE = 0.005;
 our \$PRESENCE_GRACE_DAYS = $grace;

@@ -22,7 +22,7 @@ close $fh;
 my $code = '';
 for my $name (qw(_rationale_assemble _plan_lpar_records _plan_lpar_status_text _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines
                  _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _cycle_frame_attention _cycle_attention_lines
-                 _rationale_lpar_split _rationale_lpar_context _rationale_lpar_derived _rationale_lpar_layout _rationale_profiles_path _rationale_align_labels
+                 _rationale_lpar_split _rationale_lpar_context _rationale_lpar_derived _rationale_lpar_layout _rationale_profiles_path _rationale_align_labels _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_fit_prose
                  _plan_lpar_summary_blocks _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -40,6 +40,7 @@ use Time::Piece;
 our \$FLOAT_EPSILON = 1e-9;
 our \$MIN_ENT_PER_VP = 0.05;
 our \$RATIONALE_LINE_WIDTH = 118;
+our \$RATIONALE_UNBREAKABLE = 60;
 our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P';
 our \$RATIONALE_LPAR_MARK = "\\x01nfit-lpar:";
 our \@LPAR_CONTEXT_LABELS = ($context_labels);
@@ -94,6 +95,8 @@ unlike($seasonal, qr/CPU and Pool Plan/, 'and announces no plan');
     is(join('', $split->{prefix}, map { ($_->{banner}, $_->{pre}, map { $_->{text} } @{ $_->{blocks} }) } @{ $split->{lpars} }), $detail, 'split: no text is changed or dropped');
 
     my ($main, $profiles) = UUT::_rationale_lpar_layout($detail, $derived);
+    # The layout pass is made over every part when the file is assembled (v10 step 2a).
+    ($main, $profiles) = map { UUT::_rationale_layout($_) } ($main, $profiles);
     my @seen = grep { /^(?:PREFIX|# Rationale|Summary|LPAR context|HINT|BODY|PEAK|Other profiles)/ } split /\n/, $main;
     is_deeply(\@seen, [ 'PREFIX', '# Rationale for VM: one', 'Summary (planning profile G3)', 'LPAR context (the same for every profile of this LPAR)', 'BODY one G3', 'HINT one',
                         'Other profiles: table one',
@@ -328,6 +331,64 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     (my $two = $long) =~ s/\s+/ /g;
     is($one, $two, 'no word is added, dropped or moved by the wrapping');
     is(UUT::_rationale_align_labels($wrapped), $wrapped, 'and a second pass changes nothing');
+}
+
+# --- Step 2a: one table function, prose within the line, the pass over a file --------------------
+{
+    my $words = sub { my ($t) = @_; $t =~ s/\s+/ /g; $t =~ s/^ | $//g; return $t; };
+    # Each column as wide as its widest cell, two spaces apart; figures right-aligned; no rule under the header.
+    my @t = UUT::_rationale_table([ { title => 'LPAR' }, { title => 'Installed', align => 'right' }, { title => 'Status', wrap => 1 } ],
+                                  [ [ 'a', '1.50', 'no change' ], [ 'a-long-lpar-name', '12.00', 'reduce' ] ]);
+    is_deeply(\@t, [ '  LPAR              Installed  Status', '  a                      1.50  no change', '  a-long-lpar-name      12.00  reduce' ],
+              'table: widths from the content, figures to the right, no trailing space');
+    # A long text column gives way and continues under its own column; nothing is cut.
+    my $status = join(' ', ('reduce entitlement and VPs;') x 8);
+    my @w = UUT::_rationale_table([ { title => 'LPAR' }, { title => 'Status', wrap => 1 } ], [ [ 'vm_0123456789', $status ], [ 'b', 'ok' ] ]);
+    ok(@w > 3 && !(grep { length($_) > 118 } @w), 'table: a wide table stays within the line width') or diag(join("\n", @w));
+    my $at = index($w[0], 'Status');
+    like($w[2], qr/^ {$at}\S/, 'table: the continuation stands under its own column');
+    is($words->(join(' ', @w)), $words->("LPAR Status vm_0123456789 $status b ok"), 'table: every word is kept, in order');
+    # Where the columns that may wrap cannot make room, the last of them is written under its row, after its title.
+    my @wide = map { 'identifier-' . ('x' x 30) . $_ } 1 .. 3;
+    my @b = UUT::_rationale_table([ { title => 'One' }, { title => 'Two' }, { title => 'Three' }, { title => 'Note', wrap => 1 } ], [ [ @wide, join(' ', ('word') x 30) ] ]);
+    like($b[0], qr/^  One +Two +Three$/, 'table: the column written below leaves the header');
+    like($b[1], qr/^  \Q$wide[0]\E  \Q$wide[1]\E  \Q$wide[2]\E$/, 'table: identifiers are never cut, even past the line width');
+    like($b[2], qr/^      Note: word word/, 'table: the text continues under its row, after its title');
+    ok(!(grep { length($_) > 118 } @b[2 .. $#b]), 'and within the line width');
+    # Without titles there is no header row; the rows of a table can be had one group at a time.
+    is_deeply([ UUT::_rationale_table([ {}, {}, {} ], [ [ 'viosA', 'P', 'own' ], [ 'vios-b', 'P-99', 'x' ] ], 6) ], [ '      viosA   P     own', '      vios-b  P-99  x' ], 'table: no header without titles; its own indent');
+    is(scalar(my @groups = UUT::_rationale_table_rows([ { title => 'A' }, { title => 'B', wrap => 1 } ], [ [ 1, 2 ], [ 3, 4 ] ])), 3, 'table: one group for the header and one a row');
+    is_deeply([ UUT::_rationale_table([], []) ], [], 'table: nothing without columns');
+
+    # Prose longer than the line continues under the first character of its text; a table row and a path are left.
+    my $long = '      * ' . join(' ', ('constraint') x 20) . "\n";
+    my $fit = UUT::_rationale_fit_prose($long);
+    ok(!(grep { length($_) > 118 } split /\n/, $fit), 'prose: within the line width');
+    like($fit, qr/\n {8}constraint/, 'prose: continued under its text, after the bullet');
+    is($words->($fit), $words->($long), 'prose: no word added, dropped or moved');
+    my $row = '  name   ' . ('1.00 / 2      ' x 12) . "status\n";
+    is(UUT::_rationale_fit_prose($row), $row, 'prose: a table row is left to its table');
+    my $path = '  Written to /' . ('directory/' x 12) . 'file.txt and ' . join(' ', ('more') x 20) . "\n";
+    is(UUT::_rationale_fit_prose($path), $path, 'prose: a line with a token that cannot be broken is left as it is');
+    is(UUT::_rationale_fit_prose("short\n"), "short\n", 'prose: a line that fits is not touched');
+
+    # A value continued past the line width is laid out again under its column; a continuation a column off moves with it.
+    my $block = "  Label     : " . join(' ', ('value') x 25) . "\n               continued here\n  Longer label : x\n";
+    my $laid = UUT::_rationale_layout($block);
+    ok(!(grep { length($_) > 118 } split /\n/, $laid), 'layout: a continued value within the line width');
+    like($laid, qr/^  Label        : value.*\n {17}value/m, 'layout: one label width, the value continued under its column');
+    is($words->($laid), $words->($block), 'layout: whitespace only');
+    is(UUT::_rationale_layout($laid), $laid, 'layout: a second pass changes nothing');
+    # In an assembled file the report identity keeps its lines.
+    my $head = "Report\nInvocation: " . join(' ', ('--option value') x 12) . "\n";
+    my $file = $head . "In this file: the plan.\n\n  A : 1\n  Longer : 2\n";
+    is(UUT::_rationale_layout_file($file), $head . "In this file: the plan.\n\n  A      : 1\n  Longer : 2\n", 'layout of a file: the identity above "In this file:" stays as written');
+    # acc11: a count and its unit parted by a continued line were no longer set right ("1 VPs").
+    my $vp = "HEAD\n${M}plan-summary\nS\n${M}detail\n  * " . ('x' x 54) . ' ' . ('y' x 54) . " -> 1 VPs; Peak is 97% of current reach, 11 VPs; 1 VPs\n${M}tail\nT\n";
+    my ($vp_file) = UUT::_rationale_assemble($vp);
+    unlike($vp_file, qr/(?<![\d.,])\b1\s+VPs\b/, 'one VP is "1 VP" although the layout continues the line');
+    like($vp_file, qr/->\s+1\s+VP;.*11\s+VPs;\s+1\s+VP\n/s, 'and a larger count keeps its plural');
+    is(UUT::_rationale_layout_file("no marker\n  A : 1\n  Longer : 2\n"), "no marker\n  A : 1\n  Longer : 2\n", 'and a text without that line is not touched');
 }
 
 # --- The table ----------------------------------------------------------------------------

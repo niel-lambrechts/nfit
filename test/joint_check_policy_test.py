@@ -117,7 +117,7 @@ class JointCheckPolicyTest(unittest.TestCase):
         cls.done = load(os.path.join(cycle, 'finalised.json'))
         cls.rows = cls.rows_of(cls.outputs['csv'])
         with open(cls.outputs['rationale'], encoding='utf-8') as fh:
-            cls.log = re.sub(r'[ \t]+', ' ', fh.read())
+            cls.log = ' '.join(fh.read().split())   # a long value is continued (v10 step 2a)
         with open(os.path.join(cycle, 'cycle-pools.csv'), newline='') as fh:
             cls.pools = [r for r in csv.DictReader(fh) if r['Pool'] == '20']
 

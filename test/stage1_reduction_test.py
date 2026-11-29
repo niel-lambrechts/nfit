@@ -126,9 +126,9 @@ class Stage1ReductionTests(unittest.TestCase):
         # The rationale states the safeguards: reduction safety CLEAR, and the peak-throughput VP floor.
         self.assertRegex(self.rationale, r'Reduction safety +: CLEAR')
         self.assertNotRegex(self.rationale, r'Reduction safety\s+: (?:BLOCK|CAUTION)')
-        self.assertRegex(self.rationale, r'Peak-throughput protection: credible peak 0\.8\d cores; tier retains 92% of estimated peak throughput '
+        self.assertRegex(' '.join(self.rationale.split()), r'Peak-throughput protection: credible peak 0\.8\d cores; tier retains 92% of estimated peak throughput '
                                          r'-> 0\.7\d cores; headroom \+0% -> floor 1 VP\b')
-        self.assertIn('rVCPU_EntBounded (2) preserves current entitlement', self.rationale)
+        self.assertIn('rVCPU_EntBounded (2) preserves current entitlement', ' '.join(self.rationale.split()))
         # The planner is told that the new width changes what will be measured.
         self.assertIn('re-measure before the next change', self.row['NFIT - Action'])
 

@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import member_exposure_test as mx
@@ -54,6 +55,7 @@ class PlanLayoutTest(unittest.TestCase):
         with open(log, encoding='utf-8') as fh:
             cls.log = fh.read()
         cls.log_name = os.path.basename(log)
+        cls.log_path = log
         with open(rp.profiles_path(log), encoding='utf-8') as fh:
             cls.profiles = fh.read()
         path, = [f for f in glob.glob(os.path.join(cls.root, 'output', '*.csv')) if 'state-based' in f and '.decisions.' not in f]
@@ -103,7 +105,7 @@ class PlanLayoutTest(unittest.TestCase):
         counted = re.search(r'Entitlement change : raised (\d+); reduced (\d+); unchanged (\d+) .*?VP change : added (\d+); removed (\d+); unchanged (\d+) '
                             r'For attention : held (\d+); for review (\d+); not assessed (\d+); not applicable (\d+) ', summary)
         self.assertIsNotNone(counted, summary)
-        status = {vm: m.group(9) for vm, m in rows.items()}
+        status = rp.table_status(table, self.rows)                                    # a long status is read whole
         up = sum(1 for m in rows.values() if float(m.group(5)) > float(m.group(3)) + 0.005)
         down = sum(1 for m in rows.values() if float(m.group(5)) < float(m.group(3)) - 0.005)
         more = sum(1 for m in rows.values() if int(m.group(6)) > int(m.group(4)))
@@ -140,7 +142,7 @@ class PlanLayoutTest(unittest.TestCase):
             self.assertEqual((m.group(3), m.group(6)), (self.rows[vm]['NFIT - ENT'], self.rows[vm]['NFIT - VCPU']), vm)                  # the CSV
             summary = ' '.join(detail[:detail.index('\n\n', 1)].split())
             # The status of the table; a role is stated once, on its own line of the summary (v10 B9c).
-            self.assertIn('Status : ' + re.sub(r'; VIOS, .*$', '', ' '.join(row.group(9).split())), summary)
+            self.assertIn('Status : ' + re.sub(r'; VIOS, .*$', '', rp.table_status(table, self.rows)[vm]), summary)
             self.assertIn('Action : ' + ' '.join(self.rows[vm]['NFIT - Action'].split()), summary)
             self.assertRegex(summary, r'VP target : \d+ VPs?( for its own workload, before the role)?; governed by \S')                     # recorded, never invented
             # The order: summary, context, the planning profile in full, the sizing hint, the other profiles.
@@ -152,6 +154,13 @@ class PlanLayoutTest(unittest.TestCase):
             self.assertEqual(detail.count('Overall Summary for Profile:'), 1, vm)
         self.assertIn('Role : VIOS, match_larger with viosA', ' '.join(details['viosB'].split()))
         self.assertIn('for its own workload, before the role', ' '.join(details['viosB'].split()))
+
+    def test_both_files_pass_the_layout_check(self):
+        # v10 step 2a: one line width, values of a block in one column, continuations under their value, cells in their columns.
+        lint = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'dev', 'rationale-lint')
+        run = subprocess.run([sys.executable, lint, '--show', self.log_path, rp.profiles_path(self.log_path)], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout[-3000:])
+        self.assertEqual(run.stdout.count('no finding'), 2)
 
     def test_the_other_profiles_are_whole_in_the_profiles_file(self):
         names = lambda text: re.findall(r'^# Rationale for VM: (\S+)\n#{70}\n(.*?)(?=\n#{70}\n# Rationale for VM: |\nKey Terminology Reference|\Z)', text, re.M | re.S)
@@ -219,11 +228,11 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertNotIn(': reduce entitlement from', exposure)
         self.assertIn('No pool competition observed for 2 (listed at -v).', ' '.join(protection.split()))
         self.assertNotIn('no pool competition observed (', protection)
-        self.assertIn('viosB P-99W1: 1.00 -> 0.50; not applicable: capped LPAR (it cannot borrow from the pool; this check concerns pool competition only).', protection)   # the known cause, stated     # not assessed is not clean
+        self.assertIn('viosB P-99W1: 1.00 -> 0.50; not applicable: capped LPAR (it cannot borrow from the pool; this check concerns pool competition only).', ' '.join(protection.split()))   # the known cause, stated     # not assessed is not clean
         self.assertIn('Fewer VPs proposed, with no minute observed near the installed or a proposed width: 2 LPARs (their lines at -v).', width)
         # A capped LPAR keeps its lines: with its planning profile, in its detail (v10 B9b); the plan says where.
         self.assertNotIn('viosB (capped at 1.00, 2 VPs', width)
-        self.assertIn('Assessed, with no VP increase under review: 1 LPAR; the width evidence of each is with its planning profile, in its detail.', width)
+        self.assertIn('Assessed, with no VP increase under review: 1 LPAR; the width evidence of each is with its planning profile, in its detail.', ' '.join(width.split()))
         detail = self.log[self.log.index('# Rationale for VM: viosB'):]
         self.assertRegex(detail, r'Overall Summary for Profile: P-99W1\n(?:.*\n)*?VP width evidence \(planning profile; diagnostic, changes no figure; Key Terminology, '
                                  r'Width evidence\)\nviosB \(capped at 1\.00, 2 VPs')

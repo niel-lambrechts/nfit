@@ -143,7 +143,7 @@ class PoolReconciliationTest(unittest.TestCase):
         self.assertIn(f'Exposed together: all 2: {together[2]}; exactly 1: {together[1]}; none: {together[0]} (of 65 full-pool minutes).', text)
         self.assertIn(f'Longest run with all exposed: {longest(both)} minutes.', text)
         self.assertIn(f"Per LPAR: vmA {len(at['vmA'])}, vmB {len(at['vmB'])}.", text)
-        self.assertIn(f"all exposed in {len(set(within['vmA']) & set(within['vmB']))}; per LPAR vmA {len(within['vmA'])}, vmB {len(within['vmB'])}.", text)
+        self.assertIn(f"all exposed in {len(set(within['vmA']) & set(within['vmB']))}; per LPAR vmA {len(within['vmA'])}, vmB {len(within['vmB'])}.", ' '.join(text.split()))
 
     def test_best_combination_within_each_budget(self):
         minutes, cand = full_minutes(), self.candidates()
@@ -179,7 +179,8 @@ class PoolReconciliationTest(unittest.TestCase):
     def test_saved_snapshot_replay_prints_the_same_section(self):
         p = run(str(self.root), str(self.cache), '--config', str(self.cfg), '--candidate-proposals', str(self.snapshot))
         out = p.stdout
-        self.assertIn(self.section.strip(), out)
+        # The same words: the rationale is laid out to its line width when it is assembled (v10 step 2a).
+        self.assertIn(' '.join(self.section.split()), ' '.join(out.split()))
 
 
 if __name__ == '__main__':

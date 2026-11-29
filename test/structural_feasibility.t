@@ -25,7 +25,7 @@ my @names = qw(
     _structural_shown_value _structural_tactical_vp _describe_ent_vp_pair
     _collect_structural_findings _structural_csv_tags
     _log_structural_feasibility _structural_pool_lines _resolve_vm_tier_pattern_policy
-    _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _log_recommended_actions
+    _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _rationale_table _rationale_table_rows _log_recommended_actions
     _structural_planning_profile _lpar_role_hint _entitlement_totals _log_entitlement_totals _ha_standby_target
     _cycle_provisional_note
 );
@@ -44,7 +44,8 @@ my ($tolerance)      = $src =~ /^my \$STRUCTURAL_ENT_TOLERANCE\s*=\s*([0-9.]+);/
 my $harness = qq{
 package UUT;
 use Scalar::Util qw(looks_like_number);
-use List::Util qw(sum0);
+use List::Util qw(sum sum0 min max);
+our \$RATIONALE_LINE_WIDTH = 118;
 our \$FLOAT_EPSILON = 1e-9;
 our \$MIN_ENT_PER_VP = $min_ent_per_vp;
 our \$STRUCTURAL_ENT_TOLERANCE = $tolerance;
