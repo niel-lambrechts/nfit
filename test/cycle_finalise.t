@@ -366,6 +366,17 @@ like($pool_row, qr/,"candidate","4","4","2","","reduce the members' entitlements
      'the row keeps eligibility (no reason) apart from the prerequisites');
 like(join(' ', map { s/^\s+//r } @$fp_text), qr/FA \| Shared Processor Pool 7 \| maximum: 12 \| .* \| holds this cycle and the full requirement \| reduction review: candidate, to 4, on conditions Reduction reviews are for the planner, never an instruction\. The conditions and the reasons are in 2\. Shared Processor Pool Plan of each rationale, and in cycle-pools\.csv/,
      'cycle-footprint.txt carries the candidate as a review item, in one line, and says where its conditions are');
+{
+    # The note after the pools is one sentence wrapped to the width: no line over it, and no fragment between its lines.
+    my ($from) = grep { $fp_text->[$_] =~ /^  Reduction reviews are for the planner/ } (0 .. $#$fp_text);
+    my @note;
+    for (my $i = $from // scalar(@$fp_text); $i <= $#$fp_text && $fp_text->[$i] =~ /\S/; $i++)
+    {
+        push @note, $fp_text->[$i];
+    }
+    ok(@note >= 2 && !(grep { length($_) > 110 } @note) && !(grep { length($_) < 60 } @note[0 .. $#note - 1]),
+       'cycle-footprint.txt: the note on reduction reviews is wrapped to the width, with no short line inside it');
+}
 like(join(' ', map { s/^\s+//r } @$fp_text), qr/Takeover check +: known single takeover; standby: 1; requirement known for: 1; largest increment this cycle: 1\.80.*, at target: 1\.80.* Detail +: 1\.3 Shared Capacity Summary, in the rationale of this managed system/,
      'cycle-footprint.txt states the frame check in a few lines and refers to the rationale for the whole');
 # A plan without pool evidence: the footprint is as before.
