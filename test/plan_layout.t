@@ -23,7 +23,7 @@ my $code = '';
 for my $name (qw(_rationale_assemble _plan_lpar_records _plan_lpar_status_text _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines
                  _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _cycle_frame_attention _cycle_attention_lines
                  _rationale_lpar_split _rationale_lpar_context _rationale_lpar_derived _rationale_lpar_layout _rationale_profiles_path _rationale_align_labels _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_fit_prose
-                 _plan_lpar_summary_blocks _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
+                 _plan_lpar_summary_blocks _cycle_guarantee_check _assert_budget_invariant _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -260,7 +260,7 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     like($text, qr/^  Status       : reduce entitlement, add VPs; more in later cycles$/m, 'summary: the status of the LPAR table');
     like($text, qr/^  Action       : Reduce entitlement 2\.00 to 1\.50\.$/m, 'summary: the action as published');
     like($text, qr/^  VP target    : 4 VPs; governed by run-queue dispatch width$/m, 'summary: what governs the VP target, as recorded');
-    like(flat($text), qr/ This cycle : limited by the PowerVM minimum of 0\.05 entitlement per VP; the tier's pool-borrowing limit Detail/, 'summary: what limited this cycle');
+    like(flat($text), qr/ This cycle : limited by the PowerVM minimum of 0\.05 entitlement per VP; the tier's pool-borrowing limit Guarantee : not evaluated: the plan records no guarantee demand for the planning profile Detail/, 'summary: what limited this cycle');
     is(scalar(grep { $_ eq '' } @mixed), 0, 'summary: one block without an empty line');
     like(join("\n", @{ $blocks->{down}{summary} }), qr/^  VP target    : 2 VPs; governor not recorded$/m, 'a plan saved before the governor was recorded says so, and invents none');
     like(join("\n", @{ $blocks->{down}{summary} }), qr/^  This cycle   : no limit applied to the pair$/m, 'no limit is stated as none');
@@ -448,5 +448,30 @@ is_deeply([ UUT::_cycle_frame_attention({ %$footprint, uncommitted => { CurrentC
 my @attention = UUT::_cycle_attention_lines([ { frame => 'F1', state => 'final', footprint => $footprint }, { frame => 'F2', state => 'not analysed' } ]);
 like($attention[2], qr/^  F1\s+12\s+14\.00\s+12\.50\s+10\.70\s+-0\.50  shared-capacity shortfall; 1 pool maximum to raise$/, 'the attention table: a frame, its figures and its balance this cycle');
 like($attention[3], qr/^  F2\s+-\s+-\s+-\s+-\s+-  not analysed$/, 'and a frame without a footprint');
+
+# --- The guarantee check of a published pair (v10 B9c) ---------------------------------------
+{
+    my $check = sub { my (%in) = @_; return UUT::_cycle_guarantee_check({ current_ent => 2.00, current_vp => 4, demand => 1.50, budget => 0.60, %in }); };
+    # 1.50 demand, 60% budget: at 2 VPs the floor is (1.50 - 0.6 x 2) / 0.4 = 0.75; at 4 VPs none is needed.
+    is($check->(ent => 0.75, vp => 2)->{status}, 'met', 'guarantee check: a cut at the tier floor of its own VPs is met');
+    like($check->(ent => 0.75, vp => 2)->{text}, qr/^met by the Cycle pair \(guarantee demand 1\.50; 0\.75 entitlement, reach 2\.00 cores; tier limit 60%/, 'and states its figures');
+    is($check->(ent => 0.70, vp => 2)->{status}, 'notMet', 'a cut below that floor is a finding');
+    like($check->(ent => 0.70, vp => 2)->{text}, qr/^NOT MET by the Cycle pair, which reduces the configuration: the demand above the entitlement is beyond the tier limit/, 'stated as one');
+    is($check->(ent => 0.70, vp => 2, withheld => 1)->{status}, 'exempt', 'unless the borrowing limit is withheld (no competition observed)');
+    is($check->(ent => 0.70, vp => 2, pool_max => 1)->{status}, 'notMet', 'a pool maximum below the VPs is the reach');
+    is($check->(ent => 0.70, vp => 2, pool_max => 1, withheld => 1)->{status}, 'notMet', 'and demand beyond the reach is never exempt');
+    is($check->(ent => 0.50, vp => 1, current_ent => 0.40, current_vp => 1)->{status}, 'asInstalled', 'a raise that still does not meet it, on the installed VPs: as with the current configuration');
+    like($check->(ent => 0.50, vp => 1, current_ent => 0.40, current_vp => 1)->{text}, qr/^not met, as with the current configuration: the guarantee demand exceeds what 1 VP can reach/, 'with the cause');
+    is($check->(ent => 1.50, vp => 4, capped => 1)->{status}, 'met', 'a capped LPAR: the entitlement covers the demand');
+    is($check->(ent => 1.40, vp => 4, capped => 1)->{status}, 'notMet', 'or the cut is a finding');
+    # At the precision of the published figure: 0.23 published for a demand of 0.2316 is met; a hundredth less is not.
+    is($check->(ent => 0.23, vp => 1, capped => 1, demand => 0.2316, current_ent => 1.00, current_vp => 1)->{status}, 'met', 'a capped target rounded to the nearest hundredth is met');
+    is($check->(ent => 0.22, vp => 1, capped => 1, demand => 0.2316, current_ent => 1.00, current_vp => 1)->{status}, 'notMet', 'a hundredth below it is not');
+    is($check->(ent => 1.49, vp => 2, capped => 1, demand => 1.4904, current_ent => 1.00, current_vp => 1)->{status}, 'met', 'nor is a raise to the rounded demand reported as unmet');
+    is($check->(ent => 0.10, vp => 1, policy_figure => 'the standby figure is set by policy')->{status}, 'policy', 'a policy figure is not checked against the workload');
+    is($check->(ent => 0.75, vp => 2, demand => undef)->{status}, 'notEvaluated', 'no recorded demand: not evaluated');
+    is($check->(ent => undef, vp => undef)->{status}, 'notEvaluated', 'no published pair: not evaluated');
+    is($check->(ent => 0.10, vp => 4, budget => 1.0)->{status}, 'met', 'tier 4: the whole reach may be relied on');
+}
 
 done_testing();

@@ -251,7 +251,16 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
         for frame in (self.standby, self.primary):
             self.assertIn('[ok] frame %s: the file carries its published titles: the document title, then the Managed System, Shared Processor Pool and LPAR plans' % frame, report)
             self.assertIn('[ok] frame %s: every level-2 title ends in Summary, Actions, Recommendations, Checks, Evidence or Derivation' % frame, report)
+            # The published pair is checked against the tier guarantee rule on its own figures, and the derivation shows the CSV's pair (v10 B9c).
+            self.assertIn('[ok] frame %s: no published pair reduces the configuration below the tier guarantee rule, and every LPAR present states the check' % frame, report)
+            self.assertRegex(report, r'\[ok\] frame %s: the pair of each derivation \("At a glance"\) is the pair of the CSV \(\d+ LPARs without a role\)' % frame)
             self.assertIn('[ok] frame %s: the working titles are read back from the published file' % frame, report)
+        self.assertRegex(report, r'Guarantee check of the published pair, by LPAR: .*\bmet \d+')
+        # The frame of the standby is finalised from its primary: its rationale no longer says that this is to come (v10 B9c).
+        for frame in (self.standby, self.primary):
+            self.assertIn('[ok] frame %s: the finalised rationale says nowhere that the finalisation is still to come' % frame, report)
+        self.assertRegex(report, r'Finalisation notices: 2 section note\(s\) "Finalised"; 1 role entry marked as the calculation before it\.')
+        self.assertRegex(report, r'\[ok\] frame %s: the Entitlement Totals table states the totals of the finalisation' % self.standby)
         self.assertRegex(report, r'Titles: \d+ numbered; level 1: LPAR Detail; LPAR Plan; Managed System Plan; Shared Processor Pool Plan; Terminology & Abbreviations Reference; VIOS & PowerHA Role Plan')
         self.assertRegex(report, r'\[ok\] second finalisation')                    # a published file is refreshed and comes out the same
         # A second run against the first, as a layout-only change: the same words in every file.

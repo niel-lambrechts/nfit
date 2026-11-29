@@ -20,7 +20,7 @@ close $fh;
 
 my $code = '';
 for my $name (qw(_resolve_current_cycle_pair _ceil_ratio _current_cycle_action_text _cycle_entitlement_parts_text _coarse_note_text _coarse_review_text
-                 _coarse_review_advisories _coarse_review_action))
+                 _coarse_review_advisories _coarse_review_action _current_cycle_pair_from_results _profile_tier_floor _tier_guarantee_floor))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -36,6 +36,12 @@ our \$MIN_ENT_PER_VP = $min_ent_per_vp;
 our \$VCPU_RATIO_MAX = $ratio_max;
 our \$STRUCTURAL_ENT_TOLERANCE = 0.005;
 our \%EVIDENCE_INTERVAL = (reviewShare => 0.50);
+our \%WIDTH_TRACKERS;
+# Stand-ins for what the pair of a derivation reads besides the sizing: no coarse evidence, no width phrase.
+sub _coarse_cycle_terms { return (); }
+sub _width_review_phrase { return undef; }
+sub _review_reason_from_governor { return; }
+sub _safe_dig { my (\$h, \@k) = \@_; for my \$k (\@k) { return undef unless (ref(\$h) eq 'HASH'); \$h = \$h->{\$k}; } return \$h; }
 } . $code . "\n1;\n";
 eval $harness or die "harness eval failed: $@\n";
 
@@ -408,6 +414,23 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
     like($plain, qr/Review a VP increase to 4 \(run-queue or peak evidence\)\.$/, 'no width evidence: the review sentence as before');
     $review->{ReviewEvidence} = 'The width evidence is insufficient to assess the review.';
     is(UUT::_current_cycle_action_text($review, 2.00, 2, 0), "$plain The width evidence is insufficient to assess the review.", 'with width evidence: one sentence after it');
+}
+
+# --- The pair of a derivation ("At a glance") is resolved as the CSV resolves it (v10 B9c) ---------
+{
+    # Demand 1.50 at 60%: a target of 0.50 on 4 VPs is within the rule, but the 4 VPs are an increase left for
+    # review, and on the installed 2 VPs the floor is (1.50 - 0.6 x 2) / 0.4 = 0.75. The cut stops there.
+    my $results = { Configuration => { vm_name => 'lp', entitlement => 2.00, virtual_cpus => 2, pool_id => 0, is_capped => 0 },
+                    CoreResults => { ProfileValues => { G3 => 0.50 }, Profile_rVCPU => { G3 => 4 }, Profile_rVCPU_Tactical => { G3 => 2 },
+                                     ProfileDebugInfo => { G3 => { GuaranteeDemand => 1.50, DispatchBudgetFraction => 0.60 } } } };
+    my $shown = UUT::_current_cycle_pair_from_results($results, 'G3');
+    my $csv = pair(target_ent => 0.50, target_vp => 4, step_vp => 2, current_ent => 2.00, current_vp => 2,
+                   tier_floor => UUT::_profile_tier_floor($results->{CoreResults}{ProfileDebugInfo}{G3}, $results->{Configuration}));
+    is_deeply([ $shown->{Ent}, $shown->{VP}, [ sort @{ $shown->{Binding} } ] ], [ $csv->{Ent}, $csv->{VP}, [ sort @{ $csv->{Binding} } ] ],
+              'the pair of a derivation is the pair of the CSV where the tier floor binds');
+    check('the pair of a derivation, tier floor binding', $shown, Ent => 0.75, VP => 2, Binding => ['TIER_FLOOR']);
+    delete $results->{CoreResults}{ProfileDebugInfo};
+    check('without a recorded demand the target stands, as in the CSV', UUT::_current_cycle_pair_from_results($results, 'G3'), Ent => 0.50, VP => 2);
 }
 
 done_testing();

@@ -26,7 +26,7 @@ my @names = qw(
     _collect_structural_findings _structural_csv_tags
     _log_structural_feasibility _structural_pool_lines _resolve_vm_tier_pattern_policy
     _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_table _rationale_table_rows _log_recommended_actions
-    _structural_planning_profile _lpar_role_hint _entitlement_totals _log_entitlement_totals _ha_standby_target
+    _structural_planning_profile _lpar_role_hint _entitlement_totals _entitlement_totals_table _log_entitlement_totals _ha_standby_target
     _cycle_provisional_note
 );
 my $code = '';

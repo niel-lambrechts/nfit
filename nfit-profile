@@ -2743,6 +2743,15 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         print {$LOG_FH} "                     summary: what blocks the plan first, then prerequisites, then reviews.\n";
         print {$LOG_FH} "  Actions            \"No additional action identified by the pool and VP-count checks\" closes the list.\n";
         print {$LOG_FH} "\n";
+        print {$LOG_FH} "  Guarantee check    In each LPAR's summary: the tier's pool-borrowing rule tested on the pair\n";
+        print {$LOG_FH} "                     published for this cycle, on that pair's own entitlement and VPs. The demand\n";
+        print {$LOG_FH} "                     above the entitlement must stay within the tier's share of the room between\n";
+        print {$LOG_FH} "                     the entitlement and what the VPs can reach (a capped LPAR's entitlement covers\n";
+        print {$LOG_FH} "                     the demand). \"Not met, as with the current configuration\" = the pair reduces\n";
+        print {$LOG_FH} "                     nothing and an increase is left for review. \"NOT MET\" = a reduction that\n";
+        print {$LOG_FH} "                     leaves the rule unmet: a finding. The \"VP-step check at current entitlement\"\n";
+        print {$LOG_FH} "                     of a derivation is another check: a VP step with the entitlement unchanged.\n";
+        print {$LOG_FH} "\n";
         print {$LOG_FH} "  Pool use           A user-defined pool's measured use against its maximum, in cores, over the\n";
         print {$LOG_FH} "                     analysis window: median, P95, P99, peak, and how long it was at its maximum.\n";
         print {$LOG_FH} "                     A pool repeatedly at its maximum while its LPARs had busy work above their\n";
@@ -5241,14 +5250,16 @@ sub log_profile_rationale
 
         my $imm_holds = !defined($re->{ImmediateInvariantHolds}) ? 'N/A'
                       : ($re->{ImmediateInvariantHolds} ? 'Yes' : 'No');
-        printf {$fh} "  - Current-cycle capacity check                       : %s\n", $imm_holds;
+        # The check of a VP step on the entitlement as installed (the VPs-first order). The pair published for this
+        # cycle is checked on its own figures in the LPAR's summary (Guarantee check).
+        printf {$fh} "  - VP-step check at current entitlement               : %s\n", $imm_holds;
         printf {$fh} "    Candidate / reachable                              : %s VPs / %s cores\n",
             (defined $re->{ImmediateCandidate} ? $re->{ImmediateCandidate} : $na),
             (defined $re->{ImmediateReachable} ? sprintf('%.2f', $re->{ImmediateReachable}) : $na);
         printf {$fh} "    Basis                                               : %s\n",
             ($re->{ImmediateInvariant} // $na);
         if (defined $re->{ImmediateInvariantHolds} && !$re->{ImmediateInvariantHolds}) {
-            printf {$fh} "    CURRENT-CYCLE CAPACITY CHECK FAILED: Tactical held at current VPs.\n";
+            printf {$fh} "    VP-STEP CHECK FAILED: VPs held at the current count.\n";
         }
     }
 
@@ -7922,6 +7933,9 @@ sub _current_cycle_pair_from_results
         current_ent => $cfg->{entitlement},
         current_vp  => $cfg->{virtual_cpus},
         pool_size   => ($user_pool ? $cfg->{pool_cpu} : undef),
+        # As the CSV resolves it: a cut stops at the tier floor of the pair's own VPs (omitted here until v10 B9c, so
+        # that this pair could show a lower entitlement than the CSV where an increase of VPs was left for review).
+        tier_floor  => _profile_tier_floor((ref($core->{ProfileDebugInfo}) eq 'HASH' ? $core->{ProfileDebugInfo}{$profile_name} : undef), $cfg),
         _coarse_cycle_terms($cfg->{vm_name}, $profile_name, $cfg, (ref($core->{ProfileDebugInfo}) eq 'HASH' ? $core->{ProfileDebugInfo}{$profile_name} : undef)),
     });
     # The same sentence on the review of an increase as the CSV row carries (VP width evidence, B10).
@@ -8325,6 +8339,56 @@ sub _tier_floor_record
         demandSource => $dbg->{'GuaranteeDemandSource'}, budget => $dbg->{'DispatchBudgetFraction'},
         withheld => ($dbg->{'TierFloorWithheld'} ? JSON::true : JSON::false),
     });
+}
+
+# What the check of a published pair needs, saved with every sized profile (v10 B9c; additive): the guarantee
+# demand of the tier, its dispatch budget, and whether the pool-borrowing rule was withheld because no
+# competition for the pool was observed. Empty when the sizing recorded no demand or budget.
+sub _guarantee_record
+{
+    my ($dbg) = @_;
+    return () unless (ref($dbg) eq 'HASH' && looks_like_number($dbg->{'GuaranteeDemand'} // '') && looks_like_number($dbg->{'DispatchBudgetFraction'} // ''));
+    return (guarantee => { demand => 0 + $dbg->{'GuaranteeDemand'}, budget => 0 + $dbg->{'DispatchBudgetFraction'},
+                           withheld => ((($dbg->{'PeakUpliftGate'} // '') =~ /^withheld/) ? JSON::true : JSON::false) });
+}
+
+# The tier guarantee rule on a published pair, on that pair's own figures (v10 B9c). Pure; it reports, and
+# changes nothing. The rule is the one the tier floor enforces: the demand above the entitlement stays within
+# the tier's share of the room between the entitlement and what the VPs can reach (the pool maximum, if
+# smaller). A capped LPAR cannot borrow: its entitlement covers the demand.
+#   in:  ent, vp (the pair), current_ent, current_vp, demand, budget, withheld, capped, pool_max, policy_figure
+#   out: { status, text }; status is one of
+#        met | asInstalled (not met, the pair reduces nothing and the installed pair does not meet it either)
+#        | exempt (the borrowing rule is not applied: no competition observed) | policy (a figure set by policy)
+#        | notMet (a reduction that leaves the rule unmet: a finding) | notEvaluated
+sub _cycle_guarantee_check
+{
+    my ($in) = @_;
+    $in = {} unless (ref($in) eq 'HASH');
+    my $num = sub { my ($v) = @_; return (defined $v && looks_like_number($v)) ? $v + 0 : undef; };
+    my ($ent, $vp, $cur_ent, $cur_vp, $demand, $budget, $pool) = map { $num->($in->{$_}) } qw(ent vp current_ent current_vp demand budget pool_max);
+    return { status => 'policy', text => "not applicable: $in->{policy_figure}" } if (defined $in->{policy_figure} && $in->{policy_figure} ne '');
+    return { status => 'notEvaluated', text => 'not evaluated: no pair is published for this cycle' } unless (defined $ent && defined $vp);
+    return { status => 'notEvaluated', text => 'not evaluated: the plan records no guarantee demand for the planning profile' } unless (defined $demand && defined $budget);
+    my $capped = $in->{capped} ? 1 : 0;
+    my $reach_of = sub { my ($v) = @_; return undef unless (defined $v); return (defined $pool && $pool > 0 && $pool < $v) ? $pool : $v; };
+    my $reach = $capped ? $ent : $reach_of->($vp);
+    # The pair is published to two decimals, and a target is rounded to the nearest hundredth: the rule is tested at
+    # that precision (the tolerance the plan uses for every entitlement comparison), so that 0.23 published for a
+    # demand of 0.2316 is not reported as a shortfall.
+    my ($ok) = _assert_budget_invariant($demand, $ent + $STRUCTURAL_ENT_TOLERANCE, ($capped ? $ent + $STRUCTURAL_ENT_TOLERANCE : $reach), $capped, $budget, 'cycle');
+    my $figures = $capped ? sprintf('guarantee demand %.2f; capped LPAR, so the entitlement of %.2f carries it all', $demand, $ent)
+                : sprintf('guarantee demand %.2f; %.2f entitlement, reach %.2f cores; tier limit %.0f%% of the room above the entitlement',
+                          $demand, $ent, $reach, 100 * $budget);
+    return { status => 'met', text => "met by the Cycle pair ($figures)" } if ($ok);
+    return { status => 'exempt', text => "limit not applied: no competition for the pool was observed, so the tier's pool-borrowing limit is withheld ($figures)" }
+        if ($in->{withheld} && !$capped && $demand <= $reach + $FLOAT_EPSILON);
+    my $reduces = ((defined $cur_ent && $ent < $cur_ent - $STRUCTURAL_ENT_TOLERANCE) || (defined $cur_vp && $vp < $cur_vp)) ? 1 : 0;
+    my $why = $capped ? 'the entitlement is below the guarantee demand'
+            : ($demand > $reach + $FLOAT_EPSILON) ? sprintf('the guarantee demand exceeds what %s can reach', ($vp == 1 ? '1 VP' : sprintf('%d VPs', $vp)))
+            : 'the demand above the entitlement is beyond the tier limit';
+    return { status => 'notMet', text => "NOT MET by the Cycle pair, which reduces the configuration: $why ($figures). Do not apply before review" } if ($reduces);
+    return { status => 'asInstalled', text => "not met, as with the current configuration: $why ($figures). The Cycle pair reduces nothing; see the Action for what is left to review" };
 }
 
 # The tier guarantee floor of one profile as a function of the VP count, for
@@ -16603,6 +16667,98 @@ sub _entitlement_totals
 #                only from its SystemType until ha_peer is applied
 # RETURNS:    hashref from _entitlement_totals
 # ==============================================================================
+# The table of the Entitlement Totals from its groups: made at the analysis, and again at the finalisation of a
+# planning cycle on the final groups. One table (v10 step 2a): each column as wide as its content. Pure.
+sub _entitlement_totals_table
+{
+    my ($groups) = @_;
+    return () unless (ref($groups) eq 'HASH' && ref($groups->{All}) eq 'HASH');
+    my ($standbys, $vios) = (($groups->{Standby} // {})->{Count}, ($groups->{Vios} // {})->{Count});
+    my $row = sub
+    {
+        my ($label, $group) = @_;
+        return [ $label, $group->{Count}, map { sprintf('%.2f', $group->{$_}) } qw(Installed CurrentCycle Target) ];
+    };
+    return _rationale_table([ { title => '' }, map { { title => $_, align => 'right' } } ('LPARs', 'Current EC', 'Cycle EC', 'Target EC') ],
+        [ $row->('All LPARs', $groups->{All}),
+          ($standbys ? $row->('Excluding standbys', $groups->{ExclStandby}) : ()),
+          ($vios ? $row->(($standbys ? 'Excluding standbys and VIOS' : 'Excluding VIOS'), $groups->{ExclStandbyVios}) : ()),
+          ($standbys ? $row->('  Standbys', $groups->{Standby}) : ()),
+          ($vios ? $row->('  VIOS', $groups->{Vios}) : ()) ], 4);
+}
+
+# What a rationale written at the analysis still says of a finalisation to come, set right once the planning
+# cycle is finalised (v10 B9c). Pure; a second finalisation gives the same text.
+#   - the note "Provisional: ..." of the Entitlement Totals and of the Entitlement and VP Count becomes "Finalised: ...";
+#   - the table of the Entitlement Totals is made again from the final groups;
+#   - the PowerHA Roles entry of a standby set at finalisation is marked as the calculation before it.
+# $standbys: the standbys of the finalisation ({ lpar, state, before => [ent, VPs], after => [ent, VPs] }).
+sub _cycle_finalised_notices
+{
+    my ($text, $standbys, $groups) = @_;
+    my @all = grep { ref($_) eq 'HASH' && defined $_->{lpar} } @{ $standbys // [] };
+    return $text unless (defined $text && @all);
+    my @set = grep { ($_->{state} // '') eq 'resolved' } @all;
+    my @open = grep { ($_->{state} // '') ne 'resolved' } @all;
+    my $same = sub { my ($s) = @_; return (join('/', map { looks_like_number($_ // '') ? sprintf('%.2f', $_) : '?' } @{ $s->{before} // [] })
+                                         eq join('/', map { looks_like_number($_ // '') ? sprintf('%.2f', $_) : '?' } @{ $s->{after} // [] })) ? 1 : 0; };
+    my @changed = sort map { $_->{lpar} } grep { !$same->($_) } @set;
+    my $count = sub { my ($n) = @_; return sprintf('%d PowerHA standby floor%s', $n, ($n == 1 ? '' : 's')); };
+    my $state = join(' ', (@set ? sprintf('Finalised: %s %s set at the finalisation of the planning cycle (see Cycle Finalisation).', $count->(scalar @set), (@set == 1 ? 'was' : 'were')) : ()),
+                          (@open ? sprintf('%s: %s could not be set at the finalisation (see Cycle Finalisation); %s as sized on %s own workload.',
+                                           (@set ? 'Not resolved' : 'Finalised, not resolved'), $count->(scalar @open), (@open == 1 ? 'it stands' : 'they stand'), (@open == 1 ? 'its' : 'their')) : ()));
+    my $note = sub
+    {
+        my ($after) = @_;
+        return join("\n", _rationale_wrap("$state $after", '  ', '  ')) . "\n";
+    };
+    my $section = sub
+    {
+        my ($title, $edit) = @_;
+        my $banner = "\n" . ('=' x 70) . "\n$title\n" . ('=' x 70) . "\n";
+        my $at = index($text, $banner);
+        return if ($at < 0);
+        my $rest = substr($text, $at + length($banner));
+        my $end = ($rest =~ /\n={70}\n|\n#{70}\n/) ? $-[0] : length($rest);
+        my $body = substr($rest, 0, $end);
+        $edit->(\$body);
+        substr($text, $at + length($banner), $end) = $body;
+    };
+    my $note_re = qr/^  (?:Provisional|Finalised)[:,] [^\n]*\n(?:  \S[^\n]*\n)*/m;
+    $section->('Entitlement Totals', sub
+    {
+        my ($body) = @_;
+        my $sensitivity = ($$body =~ /^  Standby share sensitivity/m) ? ' The standby share sensitivity below was calculated before the finalisation.' : '';
+        my $text_note = $note->('The totals below are the final figures.' . $sensitivity);
+        $$body =~ s/$note_re/$text_note/;
+        my @table = _entitlement_totals_table($groups);
+        if (@table)
+        {
+            my $table = join("\n", @table) . "\n";
+            $$body =~ s/^ +LPARs +Current EC +Cycle EC +Target EC *\n(?:  [^\n]*\n)+/$table/m;
+        }
+    });
+    $section->('Entitlement and VP Count', sub
+    {
+        my ($body) = @_;
+        my $text_note = $note->(@changed
+            ? sprintf('The checks of this section were made before it: for %s the CSV, the LPAR table and Cycle Finalisation hold the final figures.', join(', ', @changed))
+            : 'No figure of this section changed.');
+        $$body =~ s/$note_re/$text_note/;
+    });
+    $section->('PowerHA Roles', sub
+    {
+        my ($body) = @_;
+        foreach my $s (@all)
+        {
+            my $label = (($s->{state} // '') eq 'resolved') ? 'before finalisation - superseded (final figures: Cycle Finalisation)'
+                      : 'before finalisation; not resolved at the finalisation (see Cycle Finalisation)';
+            $$body =~ s/^(\s+\Q$s->{lpar}\E: )provisional,\s+its\s+floor\s+is\s+set\s+when\s+the\s+planning\s+cycle\s+is\s+finalised\./$1$label./m;
+        }
+    });
+    return $text;
+}
+
 # One line for the sections whose figures a planning cycle's finalisation may still change.
 sub _cycle_provisional_note
 {
@@ -16624,23 +16780,12 @@ sub _log_entitlement_totals
     return $totals unless (defined $log_fh && ref($log_fh) && $groups->{All}{Count});
 
     my ($standbys, $vios) = ($groups->{Standby}{Count}, $groups->{Vios}{Count});
-    my $row = sub
-    {
-        my ($label, $group) = @_;
-        return [ $label, $group->{Count}, map { sprintf('%.2f', $group->{$_}) } qw(Installed CurrentCycle Target) ];
-    };
     my @out = ('', '=' x 70, 'Entitlement Totals', '=' x 70);
     push @out, '  Entitled Capacity (EC) in processing units, each LPAR on its planning profile, by role (the shared-capacity';
     push @out, '  summary counts the same LPARs by Shared Processor Pool). Cycle EC and Target EC are the columns of the CSV.';
     push @out, '';
     push @out, _cycle_provisional_note($args[0]);
-    # One table (v10 step 2a): each column as wide as its content, the figures right-aligned.
-    push @out, _rationale_table([ { title => '' }, map { { title => $_, align => 'right' } } ('LPARs', 'Current EC', 'Cycle EC', 'Target EC') ],
-        [ $row->('All LPARs', $groups->{All}),
-          ($standbys ? $row->('Excluding standbys', $groups->{ExclStandby}) : ()),
-          ($vios ? $row->(($standbys ? 'Excluding standbys and VIOS' : 'Excluding VIOS'), $groups->{ExclStandbyVios}) : ()),
-          ($standbys ? $row->('  Standbys', $groups->{Standby}) : ()),
-          ($vios ? $row->('  VIOS', $groups->{Vios}) : ()) ], 4);
+    push @out, _entitlement_totals_table($groups);
     push @out, '';
     if ($totals->{Held})
     {
@@ -20107,6 +20252,7 @@ sub _write_standard_csv_report {
                     entitlementBoundedVPs => $numeric_cell->("${name}_rVCPU_EntBounded"),
                     tacticalVPs => $numeric_cell->("${name}_rVCPU_Tactical"),
                     _tier_floor_record($core->{ProfileDebugInfo}{$name}),
+                    _guarantee_record($core->{ProfileDebugInfo}{$name}),
                     ((ref(($core->{ProfileDebugInfo}{$name} // {})->{'ContestedLevelRecord'}) eq 'HASH')
                         ? (contestedLevel => $core->{ProfileDebugInfo}{$name}{'ContestedLevelRecord'}) : ()),
                     ((ref(($core->{ProfileDebugInfo}{$name} // {})->{'BusyShareRecord'}) eq 'ARRAY')
@@ -21781,6 +21927,18 @@ sub _plan_lpar_summary_blocks
             push @lines, $line->('This cycle', join('; ', grep { $_ ne '' } $raised_text, (@bound ? 'limited by ' . join('; ', @bound) : ($raised_text ne '' ? '' : 'no limit applied to the pair')))
                 . ((defined $cc->{reason} && $cc->{reason} ne '') ? " ($cc->{reason})" : ''));
         }
+        # The tier guarantee rule on the pair published for this cycle, on its own figures (v10 B9c). A historic record has no action to check.
+        if ($r->{state} ne 'historic')
+        {
+            my $g = (ref($own->{guarantee}) eq 'HASH') ? $own->{guarantee} : {};
+            my $type = _safe_dig($m, 'role', 'type') // '';
+            my $check = _cycle_guarantee_check({ ent => $r->{cycle}[0], vp => $r->{cycle}[1], current_ent => $r->{installed}[0], current_vp => $r->{installed}[1],
+                demand => $g->{demand}, budget => $g->{budget}, withheld => ($g->{withheld} ? 1 : 0), capped => ($m->{capped} ? 1 : 0),
+                pool_max => (($p && !$p->{Default}) ? $p->{Maximum} : undef),
+                policy_figure => (($type eq 'haStandbyFixed' || $type eq 'haStandby') ? 'the standby figure is set by policy, not sized on this node\'s workload' : undef) });
+            push @lines, $line->('Guarantee', $check->{text});
+            $out{ $r->{lpar} }{guarantee} = $check->{status};
+        }
         push @lines, $line->('Detail', 'the planning profile in full follows; then the sizing-hint inputs and the other profiles');
         $out{ $r->{lpar} }{summary} = \@lines;
 
@@ -22116,7 +22274,9 @@ sub _plan_derived_blocks
 # plan existed keeps its text, with the record at its end as before.
 sub _plan_refresh_text
 {
-    my ($text, $doc, $finalisation_lines, $takeover_lookup) = @_;
+    my ($text, $doc, $finalisation_lines, $takeover_lookup, $finalised) = @_;
+    # What the analysis said of a finalisation to come is set right ($finalised: { standbys, totals }; v10 B9c).
+    $text = _cycle_finalised_notices($text, $finalised->{standbys}, $finalised->{totals}) if (ref($finalised) eq 'HASH');
     $text =~ s/\n={70}\nCycle Finalisation \(planning cycle [^\n]*\n.*?\[End of Cycle Finalisation\]\n\n?//s;
     my $record = @$finalisation_lines ? join("\n", @$finalisation_lines) . "\n" : '';
     my $banner = "\n" . ('=' x 70) . "\nCPU and Pool Plan\n" . ('=' x 70) . "\n";
@@ -23334,7 +23494,8 @@ sub _cycle_finalise
             $as_written = _rationale_working($as_written) unless ($RATIONALE_WORKING_TITLES);
             my $in_plan = (index($as_written, "\nPools of the Plan\n" . ('=' x 70) . "\n") >= 0) ? 1 : 0;
             my $text = _plan_refresh_text($as_written, $job->{doc}, [ _cycle_finalise_lines($cycle->{id}, $job, $job->{totals}, $in_plan) ],
-                                          _cycle_fixed_takeovers($job->{doc}, $r, \%frames_of_model, $plan_of, $cycle->{id}));
+                                          _cycle_fixed_takeovers($job->{doc}, $r, \%frames_of_model, $plan_of, $cycle->{id}),
+                                          { standbys => $job->{standbys}, totals => $job->{totals} });
             $text = _rationale_layout_file(_rationale_present($text, 0)) if ($in_plan && !$RATIONALE_WORKING_TITLES);
             $now{ $path{rationale} } = _cycle_replace($path{rationale}, $text);
         }
@@ -24035,7 +24196,7 @@ sub log_multiplicative_seasonal_rationale
                     ($rvcpu_explain->{ReductionSafetyReasons} // 'N/A');
                 printf {$fh} "  %-${label_width}s : %s\n", "  Strategic Guarantee Check",
                     $strategic_invariant;
-                printf {$fh} "  %-${label_width}s : %s\n", "  Immediate Guarantee Check",
+                printf {$fh} "  %-${label_width}s : %s\n", "  VP-Step Check at Current EC",
                     $immediate_holds;
                 printf {$fh} "  %-${label_width}s : %s VPs / %s cores\n",
                     "  Candidate / Reachable",
@@ -24045,7 +24206,7 @@ sub log_multiplicative_seasonal_rationale
                     (defined $rvcpu_explain->{ImmediateReachable}
                      && looks_like_number($rvcpu_explain->{ImmediateReachable})
                         ? sprintf('%.2f', $rvcpu_explain->{ImmediateReachable}) : 'N/A');
-                printf {$fh} "  %-${label_width}s : %s\n", "  Immediate Check Basis",
+                printf {$fh} "  %-${label_width}s : %s\n", "  VP-Step Check Basis",
                     ($rvcpu_explain->{ImmediateInvariant} // 'N/A');
                 printf {$fh} "  %-${label_width}s : %s\n", "Pool Availability Status",
                     ($rvcpu_explain->{ReductionPoolAvailabilityStatus} // 'N/A');

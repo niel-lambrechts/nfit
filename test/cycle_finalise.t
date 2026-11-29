@@ -44,7 +44,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold
                      _plan_refresh_text _plan_derived_blocks _plan_pool_lines _plan_pool_measured _plan_pool_notes _plan_lpar_records _plan_lpar_status_text
                      _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines _structural_pool_lines _pool_shortfall_action
-                     _plan_lpar_summary_blocks _plan_frame_action_lines _plan_place_frame_action))
+                     _plan_lpar_summary_blocks _cycle_finalised_notices _entitlement_totals_table _cycle_guarantee_check _assert_budget_invariant _plan_frame_action_lines _plan_place_frame_action))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n";
@@ -629,6 +629,39 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
          'pool block: the joint check of the default pool, with what was not assessed');
     is(scalar(() = $text =~ /^  Shared Processor Pool \d+$/mg), 4, 'pool block: one block for each user-defined pool');
     unlike($text, qr/not a simulation of how PowerVM dispatches/, 'pool block: the method is in Key Terminology, not repeated');
+}
+
+# --- What the analysis said of a finalisation to come, once the cycle is finalised (v10 B9c) ---
+{
+    my $R = '=' x 70;
+    my $flat = sub { my ($t) = @_; $t =~ s/\s+/ /g; return $t; };
+    my $groups = sub { my ($cycle, $target) = @_; return { All => { Count => 3, Installed => 6.00, CurrentCycle => $cycle, Target => $target },
+        ExclStandby => { Count => 2, Installed => 4.00, CurrentCycle => 3.00, Target => 3.00 }, Standby => { Count => 1, Installed => 2.00, CurrentCycle => $cycle - 3, Target => $target - 3 },
+        Vios => { Count => 0 }, ExclStandbyVios => { Count => 2 } }; };
+    my $written = join("\n", '', $R, 'Entitlement Totals', $R, '  Entitled Capacity (EC), by role.', '',
+        '  Provisional: 1 PowerHA standby floor is set when the planning cycle is finalised; these figures can', '  rise then (see Cycle Finalisation).', '',
+        UUT::_entitlement_totals_table($groups->(3.50, 3.50)), '', '  Standby share sensitivity, target entitlement of the 1 standby: 25%: 0.50.', '',
+        $R, 'Entitlement and VP Count', $R, '  Each LPAR against its VP count.', '',
+        '  Provisional: 1 PowerHA standby floor is set when the planning cycle is finalised; these figures can', '  rise then (see Cycle Finalisation).', '', '  No finding.', '',
+        $R, 'PowerHA Roles', $R, '    nodeA, nodeB', '        nodeA: provisional, its floor is set when the planning cycle', '          is finalised. 25% of the primary\'s installed 2.00 limits a cut to 0.50.', '');
+    my $standby = { lpar => 'nodeA', state => 'resolved', before => [ 0.50, 1 ], after => [ '0.90', 1 ] };
+    my $final = UUT::_cycle_finalised_notices($written, [$standby], $groups->(3.90, 3.90));
+    unlike($final, qr/Provisional|set when the planning\s+cycle\s+is\s+finalised/, 'finalised: nothing still says that the finalisation is to come');
+    like($flat->($final), qr/Entitlement Totals =+ Entitled Capacity \(EC\), by role\. Finalised: 1 PowerHA standby floor was set at the finalisation of the planning cycle \(see Cycle Finalisation\)\. The totals below are the final figures\. The standby share sensitivity below was calculated before the finalisation\./,
+         'the Entitlement Totals say so, and which of their lines is of the analysis');
+    like($final, qr/^\s+All LPARs\s+3\s+6\.00\s+3\.90\s+3\.90$/m, 'and their table is made again from the final groups');
+    like($final, qr/^\s+Standbys\s+1\s+2\.00\s+0\.90\s+0\.90$/m, 'the standbys among them');
+    like($flat->($final), qr/Each LPAR against its VP count\. Finalised: 1 PowerHA standby floor was set .*? The checks of this section were made before it: for nodeA the CSV, the LPAR table and Cycle Finalisation hold the final figures\. No finding\./,
+         'the checks made before it name the LPAR whose figures changed');
+    like($flat->($final), qr/nodeA: before finalisation - superseded \(final figures: Cycle Finalisation\)\. 25% of the primary's installed 2\.00 limits a cut to 0\.50\./,
+         'the role entry is kept, marked as the calculation before the finalisation');
+    is(UUT::_cycle_finalised_notices($final, [$standby], $groups->(3.90, 3.90)), $final, 'a second finalisation gives the same text');
+    my $unchanged = UUT::_cycle_finalised_notices($written, [ { %$standby, after => [ '0.50', 1 ] } ], $groups->(3.50, 3.50));
+    like($flat->($unchanged), qr/Each LPAR against its VP count\. Finalised: 1 PowerHA standby floor was set .*?\(see Cycle Finalisation\)\. No figure of this section changed\. No finding\./, 'a floor that changed no figure: the checks stand');
+    my $open = UUT::_cycle_finalised_notices($written, [ { %$standby, state => 'unresolved' } ], $groups->(3.50, 3.50));
+    like($flat->($open), qr/Finalised, not resolved: 1 PowerHA standby floor could not be set at the finalisation \(see Cycle Finalisation\); it stands as sized on its own workload\./, 'a standby the finalisation could not set is stated as such');
+    like($flat->($open), qr/nodeA: before finalisation; not resolved at the finalisation \(see Cycle Finalisation\)\./, 'in its role entry too');
+    is(UUT::_cycle_finalised_notices($written, [], $groups->(3.50, 3.50)), $written, 'a frame without a standby of the finalisation is left as written');
 }
 
 done_testing();
