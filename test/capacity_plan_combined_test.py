@@ -10,7 +10,8 @@
 #              assessed", and the record lists no combined event. A combined
 #              requirement needs the other event's effect in the figure, not its
 #              name in the run's metadata (the positive case is in
-#              test/capacity_plan.t).
+#              test/capacity_plan.t). Since D-023 group 2 the overlap is assessed
+#              (outcome C) and the plan states why it is not combined.
 #            - Recency decay names no later occurrence: no plan, said once.
 # USAGE    : python3 test/capacity_plan_combined_test.py
 # ==============================================================================
@@ -78,12 +79,16 @@ class CapacityPlanCombinedTests(unittest.TestCase):
         self.assertIn('Active seasonal events: 2 (ev, bf)', run['stderr'])          # named in the run's metadata
         self.assertTrue(run['plan'])
         for vm, row in run['plan'].items():
-            self.assertEqual(row['Overlap'], 'bf 2026-09-02 to 2026-10-03, overlapping 2026-10-01 to 2026-10-01: combined requirement '
-                                             'not assessed (no saved plan of that event on the same data)', vm)
+            # v10 D-023 group 2: the overlap is assessed (outcome C) and the reason stated.
+            self.assertEqual(row['Overlap'], 'bf 2026-09-02 to 2026-10-03, overlapping 2026-10-01 to 2026-10-01: Combined requirement '
+                                             'not assessed: bf has 0 separate occurrences against a minimum of 1 occurrence (0 joint, '
+                                             '0 partly joint, 0 without an established window, 0 excluded) (no saved plan of that event '
+                                             'on the same data)', vm)
             self.assertIn('overlapping event', row['Unresolved'].split('; '), vm)
             self.assertEqual(run['snapshot']['members'][vm]['capacityPlan']['combinedEvents'], [], vm)
         flat = ' '.join(run['log'].split())
-        self.assertIn('bf (02 Sep to 03 Oct 2026) overlaps this occurrence on 01 Oct 2026; combined requirement not assessed for all', flat)
+        self.assertIn('bf (02 Sep to 03 Oct 2026) overlaps this occurrence on 01 Oct 2026; for all 4 LPARs analysed: Combined requirement '
+                      'not assessed: bf has 0 separate occurrences against a minimum of 1 occurrence', flat)
         self.assertNotIn('combined in this forecast', flat)
 
     def test_recency_decay_names_no_occurrence(self):

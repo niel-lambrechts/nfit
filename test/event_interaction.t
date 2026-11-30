@@ -11,6 +11,7 @@
 #            - the overlap detector on a target window: a future-only overlap is found, a past-only one is not,
 #              each overlap keeps its dates; another model of the same event (same window, linked by
 #              fallback_event or source_event) is marked as such, an unlinked event on the same dates is not;
+#            - the target of an event and the events that meet it (D-038);
 #            - the VM scope of an event.
 # USAGE    : perl event_interaction.t      (from test/; or via dev/run-tests)
 # ==============================================================================
@@ -26,7 +27,7 @@ close $fh;
 my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse Time::Piece; use Time::Seconds;\nour \$FLOAT_EPSILON = 1e-9;\n";
 for my $name (qw(parse_seasonality_config _build_vm_scope_filter_from_strings _event_windows_between _event_applies_to_vm
                  _events_linked_as_alternatives _detect_concurrent_events_strict _get_recurring_monthly_period add_months
-                 days_in_month _parse_day_of_week))
+                 days_in_month _parse_day_of_week determine_event_period _seasonal_forecast_target _seasonal_target_overlaps))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -123,6 +124,23 @@ my $windows = sub
     ok(UUT::_events_linked_as_alternatives({ a => { source_event => 'b' }, b => { fallback_event => 'c' }, c => {} }, 'a', 'c'),
        'a link through another event counts');
     ok(!UUT::_events_linked_as_alternatives({ a => { fallback_event => 'gone' }, c => {} }, 'a', 'c'), 'a link to an event not configured does not');
+}
+
+# --- The target and the events that meet it (D-038; shared by the predictive-peak column) ----------
+{
+    my %config = (
+        primary   => { model => 'multiplicative_seasonal', period => 'monthly', day_of_period => -1, duration_days => 7 },
+        sale      => { model => 'multiplicative_seasonal', dates => '2026-09-10:2026-09-15, 2026-11-27:2026-12-03' },
+        predictor => { model => 'predictive_peak', period => 'monthly', day_of_period => -1, duration_days => 7, fallback_event => 'primary' },
+        once      => { model => 'predictive_peak', dates => '2025-03-01:2025-03-07' },
+    );
+    my ($target, @meeting) = UUT::_seasonal_target_overlaps('primary', $config{primary}, \%config, $day->('2026-11-15'));
+    is_deeply([ @$target{qw(target_start target_date)} ], [ '2026-11-24', '2026-11-30' ], 'the target: the next occurrence after the data end');
+    is_deeply([ map { $_->{_eventName} } @meeting ], [ 'sale' ], 'the events meeting it; another model of the same event is left out');
+    (undef, @meeting) = UUT::_seasonal_target_overlaps('primary', $config{primary}, \%config, $day->('2026-09-20'));
+    is_deeply([ map { $_->{_eventName} } @meeting ], [], 'a sale earlier in the month does not meet the target');
+    my @none = UUT::_seasonal_target_overlaps('once', $config{once}, \%config, $day->('2026-11-15'));
+    is_deeply(\@none, [ undef ], 'no date after the data end: no target and no overlap');
 }
 
 # --- The VM scope of an event (D-033) ------------------------------------------------------

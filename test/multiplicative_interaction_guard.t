@@ -18,7 +18,9 @@ open my $fh, '<', $path or die "$path: $!";
 my $source = do { local $/; <$fh> };
 my $code = '';
 for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable _capacity_observation _capacity_series_basis
-                 _seasonal_forecast_target _event_windows_between _event_applies_to_vm _events_linked_as_alternatives)) {
+                 _seasonal_forecast_target _event_windows_between _event_applies_to_vm _events_linked_as_alternatives
+                 _compute_event_definition_fingerprint _participant_snapshots _occurrence_window _exclusion_days_for_vm _expand_date_range
+                 _participant_minimum _combination_assessment _combination_record)) {
     $source =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "missing $name";
     $code .= "$1\n";
 }

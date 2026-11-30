@@ -2797,7 +2797,18 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
             print {$LOG_FH} "                         up; the pool's maximum must be at least that, in whole processing units.\n";
             print {$LOG_FH} "                       - Overlapping event: another configured event on some of the same days. Its\n";
             print {$LOG_FH} "                         effect is included only where this forecast applied that event's own\n";
-            print {$LOG_FH} "                         uplift; otherwise \"combined requirement not assessed\".\n";
+            print {$LOG_FH} "                         uplift; otherwise \"combined requirement not assessed\", with the reason.\n";
+            print {$LOG_FH} "                       - Separate occurrence: a past occurrence of an event whose dates met none of\n";
+            print {$LOG_FH} "                         the other events combined with it; joint: one that met all of them.\n";
+            print {$LOG_FH} "                       - Combination scenario: both events (interaction_policy = combined) have\n";
+            print {$LOG_FH} "                         enough separate occurrences. Each event's uplift is measured on its\n";
+            print {$LOG_FH} "                         separate occurrences only, the uplifts are multiplied, and the whole uplift\n";
+            print {$LOG_FH} "                         is dampened (interaction_dampening_factor). A planning assumption: the\n";
+            print {$LOG_FH} "                         effects are taken as independent, which their history cannot show.\n";
+            print {$LOG_FH} "                       - Already in this event's history: every past occurrence met the other\n";
+            print {$LOG_FH} "                         event, so its uplift is in this event's own figure and nothing is added.\n";
+            print {$LOG_FH} "                         Settled only where the coming overlap, in days, lies within the range of the\n";
+            print {$LOG_FH} "                         past overlaps; otherwise left open.\n";
             print {$LOG_FH} "                       - Confirm before the event: an increase resting on run-queue readings flagged\n";
             print {$LOG_FH} "                         as doubtful (XRQ, DBW). The full figure stays in the plan; find the cause first.\n";
             print {$LOG_FH} "                       - This cycle adds VPs only to carry the entitlement: a normal recommendation\n";
@@ -11979,7 +11990,7 @@ sub _format_layer_a_source_summary {
 #   - A hash reference containing historical data for verbose reporting.
 # ==============================================================================
 sub calculate_multiplicative_forecast {
-    my ($system_cache_dir, $system_identifier, $event_name, $event_config, $full_seasonality_config, $initial_results_table_href, $exclusions_href, $asof_start_obj, $asof_end_obj, $precomputed_baselines_href, $baseline_at_cref) = @_;
+    my ($system_cache_dir, $system_identifier, $event_name, $event_config, $full_seasonality_config, $initial_results_table_href, $exclusions_href, $asof_start_obj, $asof_end_obj, $precomputed_baselines_href, $baseline_at_cref, $baseline_at_factory) = @_;
 
     # This subroutine implements a robust, multi-stage forecast for multiplicative seasonal events.
     # It intelligently determines the most appropriate recent baseline and applies a recency-weighted
@@ -12270,7 +12281,9 @@ sub calculate_multiplicative_forecast {
     # Detect other concurrent events on the occurrence this forecast is for (v10 D-023b): the target the stored
     # record states (the first occurrence after the data ends), never the analysis window, which lies in the past.
     # Without a target no overlap is assessed: the analysis window is not put in its place.
-    my $interaction_target = _seasonal_forecast_target($event_config, $today_for_recency, $today_for_recency, 'next occurrence after the data ends');
+    # Anchored on the end of the analysis window (the end of the data, or the as-of end), as the Capacity Plan is.
+    my $interaction_target = _seasonal_forecast_target($event_config, $analysis_end_obj, $analysis_end_obj, 'next occurrence after the data ends');
+    my $interaction_window = $interaction_target ? { start => $interaction_target->{target_start}, end => $interaction_target->{target_date} } : undef;
     my @detected_concurrent;
     if ($interaction_target)
     {
@@ -12279,7 +12292,7 @@ sub calculate_multiplicative_forecast {
     }
     elsif ($verbose)
     {
-        print STDERR "  Φ Concurrent Event Interaction: no target occurrence after $today_for_recency->ymd can be established; overlaps not assessed\n";
+        print STDERR "  Φ Concurrent Event Interaction: no target occurrence after " . $analysis_end_obj->ymd . " can be established; overlaps not assessed\n";
     }
 
     my @overlap_event_names;
@@ -12370,12 +12383,31 @@ sub calculate_multiplicative_forecast {
         }
     }
 
+    # The history of each participant (v10 D-023a, group 2): the primary's as selected above; every other event's own
+    # occurrences, complete by the end of the analysis window, divided by its own like-for-like baseline (built with its
+    # own window, coverage, scope and exclusions) where the primary's is. Each occurrence carries its window
+    # (_occurrence_window): established, or not.
+    my (%participant_snapshots, %participant_baseline_at, %participant_cfg, %overlap_cache);
+    foreach my $participant (@active_events)
+    {
+        my $name = $participant->{_eventName};
+        $participant_cfg{$name} = $participant;
+        my $definition_fp = _compute_event_definition_fingerprint($full_seasonality_config->{$name} // $participant);
+        my @snapshots = ($name eq $event_name) ? @event_history_final : _participant_snapshots($unified_history, $name, $analysis_end_obj);
+        $_->{_window} = _occurrence_window($_, $participant, $definition_fp) foreach (@snapshots);
+        next if ($name eq $event_name);
+        $participant_snapshots{$name} = \@snapshots;
+        $participant_baseline_at{$name} = $baseline_at_factory->($full_seasonality_config->{$name} // $participant)
+            if ($like_for_like_cref && ref($baseline_at_factory) eq 'CODE');
+    }
+
     # Main processing loop: iterate through each VM that has a valid baseline.
     foreach my $vm_name (sort keys %current_baseline_results) {
         my $vm_forecasts = {};
         my %vm_historic_multipliers;
         my %vm_historic_residuals;
         my %vm_historic_capacity;
+        my (%vm_occurrences, %vm_excluded);    # each participant's eligible occurrences, and those its exclusions leave out
 
         # Gather historical data for all active events for this VM.
         foreach my $active_event_cfg (@active_events) {
@@ -12383,12 +12415,11 @@ sub calculate_multiplicative_forecast {
             # An overlapping event applies only to the LPARs of its own scope (v10 D-033).
             next if ($active_event_name ne $event_name && !_event_applies_to_vm($active_event_cfg, $vm_name));
 
-            my @history_for_this_event;
-            foreach my $hist_event (@event_history_final) {
-                if ($hist_event->{eventName} eq $active_event_name) {
-                    push @history_for_this_event, $hist_event;
-                }
-            }
+            my $is_primary = ($active_event_name eq $event_name);
+            my @history_for_this_event = $is_primary ? (grep { $_->{eventName} eq $active_event_name } @event_history_final)
+                                                     : @{ $participant_snapshots{$active_event_name} // [] };
+            # The days the event's exclusions leave out for this LPAR now (eligibility condition 5, decision 5).
+            my $excluded_days = _exclusion_days_for_vm($active_event_cfg, $vm_name);
 
             # Only proceed to calculate multipliers if history exists for this event.
             if (@history_for_this_event) {
@@ -12397,6 +12428,7 @@ sub calculate_multiplicative_forecast {
 
                     my @multipliers;
                     my @capacity_multipliers;
+                    my @occurrences;
                     my @residuals;
                     foreach my $hist_event (@history_for_this_event) {
                         my $hist_results  = $hist_event->{results};
@@ -12408,25 +12440,41 @@ sub calculate_multiplicative_forecast {
                             $SEASONAL_UNVERIFIED_SNAPSHOTS{"$active_event_name $hist_month"} = $why_not;
                             next;
                         }
+                        # An occurrence with a day the event's exclusions now leave out for this LPAR is left out whole:
+                        # its stored ratio cannot be rebuilt without that day (eligibility condition 5, decision 5).
+                        my $window = $hist_event->{_window} // {};
+                        my @window_days = defined($window->{start}) ? _expand_date_range($window->{start}, $window->{end})
+                                                                    : grep { defined } ($window->{end});
+                        if (grep { $excluded_days->{$_} } @window_days)
+                        {
+                            $vm_excluded{$p_name}{$active_event_name}++;
+                            next;
+                        }
+                        my ($multiplier_entry, $capacity_entry);
                         my $hist_base     = _safe_dig($hist_results, 'HistoricBaseline', $vm_name, $p_name);
                         my $hist_residual = _safe_dig($hist_results, 'PeakResidual', $vm_name, $p_name);
                         if ($like_for_like_cref)
                         {
                             # The denominator on the basis of the baseline it will be multiplied with.
                             my $as_of    = eval { Time::Piece->strptime($hist_event->{periodEndDate} // '', '%Y-%m-%d') };
-                            my $earlier  = $as_of ? $like_for_like_cref->($as_of) : undef;
+                            # Another participant is divided by its own baseline on the same basis (none: left out).
+                            my $basis_cref = $is_primary ? $like_for_like_cref : $participant_baseline_at{$active_event_name};
+                            my $earlier  = ($as_of && $basis_cref) ? $basis_cref->($as_of) : undef;
                             my $same     = (ref($earlier) eq 'HASH' && ref($earlier->{$vm_name}) eq 'HASH') ? $earlier->{$vm_name}{$p_name} : undef;
-                            $SEASONAL_MULTIPLIER_BASIS{denominator} = 'history baseline as of each occurrence (mean of the daily profile values of its window)';
-                            $SEASONAL_MULTIPLIER_BASIS{occurrencePairs}++;
+                            if ($is_primary)
+                            {
+                                $SEASONAL_MULTIPLIER_BASIS{denominator} = 'history baseline as of each occurrence (mean of the daily profile values of its window)';
+                                $SEASONAL_MULTIPLIER_BASIS{occurrencePairs}++;
+                            }
                             unless (defined $same && looks_like_number($same) && $same > 0.001)
                             {
                                 # No like-for-like denominator: the occurrence is left out, not divided by another quantity.
-                                $SEASONAL_MULTIPLIER_BASIS{occurrencePairsWithoutIt}++;
+                                $SEASONAL_MULTIPLIER_BASIS{occurrencePairsWithoutIt}++ if ($is_primary);
                                 next;
                             }
                             $hist_base = $same;
                         }
-                        else
+                        elsif ($is_primary)
                         {
                             $SEASONAL_MULTIPLIER_BASIS{denominator} = 'stored baseline of each occurrence';
                         }
@@ -12447,7 +12495,7 @@ sub calculate_multiplicative_forecast {
                         my ($capacity_value, $capacity_basis) = _capacity_observation($capacity_peak, $hist_residual);
                         if (defined $capacity_value && defined $hist_base && looks_like_number($hist_base) && $hist_base > 0.001)
                         {
-                            push @capacity_multipliers, {
+                            push @capacity_multipliers, $capacity_entry = {
                                 value => $capacity_value / $hist_base,
                                 date  => Time::Piece->strptime($hist_event->{periodEndDate}, '%Y-%m-%d'),
                                 basis => $capacity_basis,
@@ -12461,7 +12509,7 @@ sub calculate_multiplicative_forecast {
                             && looks_like_number($hist_base)
                             && $hist_base > 0.001) {
 
-                            push @multipliers, {
+                            push @multipliers, $multiplier_entry = {
                                 value          => $resolved_peak->{value} / $hist_base,
                                 date           => Time::Piece->strptime($hist_event->{periodEndDate}, '%Y-%m-%d'),
                                 layer_a_source => $resolved_peak->{layer_a_source},
@@ -12474,8 +12522,14 @@ sub calculate_multiplicative_forecast {
                                 date  => Time::Piece->strptime($hist_event->{periodEndDate}, '%Y-%m-%d')
                             };
                         }
+                        # The eligible occurrence, with its window, for the combination assessment.
+                        push @occurrences, { %$window, multiplier => $multiplier_entry, capacity => $capacity_entry } if ($multiplier_entry);
                     }
+                    $vm_occurrences{$p_name}{$active_event_name} = \@occurrences;
                     next unless @multipliers;
+                    # Only the primary's own history makes its forecast; another participant's enters only a
+                    # combination scenario (outcome A), below.
+                    next unless ($is_primary);
 
                     my $event_multiplier = calculate_recency_weighted_average(\@multipliers, $today_for_recency, 365);
                     $vm_historic_multipliers{$p_name}{$active_event_name} = { 'multiplier' => $event_multiplier, 'history' => \@multipliers };
@@ -12520,8 +12574,46 @@ sub calculate_multiplicative_forecast {
                 $is_bootstrap_run = 1;
             }
 
+            # The combination with the events that meet the target, for this LPAR and profile (v10 D-023, group 2):
+            # A, a combination scenario on separate occurrences; B, the primary's own ratio on a history that always
+            # overlapped; C, not assessed. Only A changes the figure; B and C keep the primary's own forecast.
+            my @vm_participants = grep { $_ eq $event_name || _event_applies_to_vm($participant_cfg{$_}, $vm_name) }
+                                  map { $_->{_eventName} } @active_events;
+            my $combination;
+            if (!$is_bootstrap_run && @vm_participants > 1 && $interaction_window)
+            {
+                $combination = _combination_assessment({
+                    primary      => $event_name,
+                    participants => \@vm_participants,
+                    configs      => \%participant_cfg,
+                    occurrences  => { map { ($_ => $vm_occurrences{$p_name}{$_} // []) } @vm_participants },
+                    excluded     => $vm_excluded{$p_name} // {},
+                    target       => $interaction_window,
+                    cache        => \%overlap_cache,
+                });
+            }
+            my $is_scenario = ($combination && $combination->{outcome} eq 'A') ? 1 : 0;
+
             my $final_multiplier = 1.0;
-            unless ($is_bootstrap_run) {
+            if ($is_scenario)
+            {
+                # The product of each participant's ratio over its separate occurrences (decision 6), with the
+                # whole uplift dampened by the smallest factor configured among them (decision 2, the existing rule).
+                foreach my $name (@vm_participants)
+                {
+                    my $ratio = calculate_recency_weighted_average([ map { $_->{multiplier} } @{ $combination->{separate}{$name} } ], $today_for_recency, 365);
+                    $combination->{ratios}{$name} = $ratio;
+                    $final_multiplier *= $ratio;
+                }
+                my @factors = sort { $a <=> $b } grep { defined && looks_like_number($_) }
+                              map { $participant_cfg{$_}{interaction_dampening_factor} } @vm_participants;
+                if (@factors)
+                {
+                    $combination->{dampening} = $factors[0];
+                    $final_multiplier = 1 + (($final_multiplier - 1) * $factors[0]);
+                }
+            }
+            elsif (!$is_bootstrap_run) {
                 foreach my $event_data (values %{$vm_historic_multipliers{$p_name}}) {
                     $final_multiplier *= $event_data->{'multiplier'};
                 }
@@ -12546,7 +12638,8 @@ sub calculate_multiplicative_forecast {
             my $primary_event_cfg = (grep { $_->{_eventName} eq $event_name } @active_events)[0] || $active_events[0];
             # fix: handle 'true' (string) occurrences
             if (($primary_event_cfg->{volatility_adjustment} // 0) =~ /^(1|true|yes)$/i && exists $vm_historic_multipliers{$p_name}{$primary_event_cfg->{_eventName}}) {
-                my $primary_event_history_ref = $vm_historic_multipliers{$p_name}{$primary_event_cfg->{_eventName}}{'history'};
+                my $primary_event_history_ref = $is_scenario ? [ map { $_->{multiplier} } @{ $combination->{separate}{$event_name} } ]
+                                                             : $vm_historic_multipliers{$p_name}{$primary_event_cfg->{_eventName}}{'history'};
                 my $confidence = $primary_event_cfg->{seasonal_confidence_level} // '0.95';
                 $volatility_buffer = calculate_volatility_buffer($primary_event_history_ref, $confidence);
             }
@@ -12573,7 +12666,38 @@ sub calculate_multiplicative_forecast {
             # the occurrence peaks. The residual belongs to it only where the peak it was built from is
             # itself a profile value (no occurrence peak stored); a raw or latent peak already contains it.
             my ($peak_capacity, $peak_capacity_source, $peak_capacity_unavailable, %peak_capacity_observations);
-            if (!$is_bootstrap_run && exists $vm_historic_capacity{$p_name})
+            if ($is_scenario)
+            {
+                # The peak-capacity estimate of the scenario, on the same separate occurrences.
+                my $capacity_multiplier = 1.0;
+                my %sources;
+                foreach my $name (@vm_participants)
+                {
+                    my @capacity = map { $_->{capacity} } @{ $combination->{separate}{$name} };
+                    if (grep { !defined } @capacity)
+                    {
+                        $peak_capacity_unavailable //= "no peak-capacity observation for every separate occurrence of $name";
+                        next;
+                    }
+                    my ($source, $counts, $unavailable) = _capacity_series_basis(\@capacity);
+                    $peak_capacity_observations{$_} += $counts->{$_} foreach (keys %{ $counts // {} });
+                    unless (defined $source)
+                    {
+                        $peak_capacity_unavailable //= ($unavailable // 'no stored occurrence');
+                        next;
+                    }
+                    $sources{$source} = 1;
+                    $capacity_multiplier *= calculate_recency_weighted_average(\@capacity, $today_for_recency, 365);
+                }
+                $peak_capacity_unavailable //= 'mixed occurrence and legacy observations' if (scalar(keys %sources) > 1);
+                unless (defined $peak_capacity_unavailable)
+                {
+                    $capacity_multiplier = 1 + (($capacity_multiplier - 1) * $combination->{dampening}) if (defined $combination->{dampening});
+                    ($peak_capacity_source) = keys %sources;
+                    $peak_capacity = $trend_adjusted_baseline * $capacity_multiplier * $volatility_buffer * $amplification;
+                }
+            }
+            elsif (!$is_bootstrap_run && exists $vm_historic_capacity{$p_name})
             {
                 my $capacity_multiplier = 1.0;
                 my %sources;
@@ -12640,7 +12764,8 @@ sub calculate_multiplicative_forecast {
                 is_bootstrap_run       => $is_bootstrap_run,
                 # The other events whose multiplier entered this forecast. An event named in active_events
                 # without a multiplier of its own (no stored history of it) had no effect, and is not listed.
-                combined_events        => ($is_bootstrap_run ? [] : [ sort grep { $_ ne $event_name } keys %{ $vm_historic_multipliers{$p_name} } ]),
+                combined_events        => ($is_scenario ? [ sort grep { $_ ne $event_name } @vm_participants ] : []),
+                combination            => _combination_record($combination),
             };
         }
         $final_forecasts{$vm_name} = $vm_forecasts;
@@ -24687,13 +24812,13 @@ sub calculate_predictive_peak_forecast {
     }
 
     # --- Generate Active Events String ---
-    # Even though predictive usually targets one event, we check for concurrent overlap for consistency.
-    my ($next_start, $next_end) = determine_event_period($event_config);
-    my $forecast_date_obj = $next_start // gmtime();
-    my @active_events = detect_active_events($forecast_date_obj, $full_seasonality_config);
-    my $active_events_str = join(", ", map { $_->{_eventName} } @active_events);
-    # Fallback if detection fails (e.g. fixed dates in past)
-    $active_events_str ||= $event_name;
+    # The event and the events that meet its next occurrence after the data end, as the multiplicative model and the
+    # Seasonal Capacity Plan find them (v10 D-038); another model of the same event is not listed. Reported only:
+    # predictive peak does not combine events.
+    my $data_end_for_target = (defined $asof_end_obj && ref($asof_end_obj) eq 'Time::Piece')
+        ? $asof_end_obj : (_get_cache_date_range(File::Spec->catfile($system_cache_dir, '.nfit.cache.data')))[1];
+    my (undef, @meeting_target) = _seasonal_target_overlaps($event_name, $event_config, $full_seasonality_config, $data_end_for_target);
+    my $active_events_str = join(", ", $event_name, map { $_->{_eventName} } @meeting_target);
 
     # --- Step 4: Synthesise Final Results ---
     print STDERR "  ⧉ Completing final forecast synthesis (peak, residuals, baseline)\n";
@@ -24928,6 +25053,333 @@ sub _get_true_baseline_results {
 
     return \%baseline_results;
 
+}
+
+# ==============================================================================
+# SUBROUTINE: _exclusion_days_for_vm
+# PURPOSE:    The days an event's exclude_dates exclude for one LPAR as the event is configured now: an entry for all
+#             LPARs ('*' or ALL), a pattern that matches the LPAR, or the LPAR by name (v10 D-023 group 2,
+#             eligibility condition 5). Entries that cannot be read are skipped (the configuration reader reports
+#             them). Pure.
+# RETURNS:    { 'YYYY-MM-DD' => 1, ... }
+# ==============================================================================
+sub _exclusion_days_for_vm
+{
+    my ($event_config, $vm_name) = @_;
+    my %days;
+    my $raw = (ref($event_config) eq 'HASH') ? $event_config->{exclude_dates} : undef;
+    return \%days unless (defined $raw && $raw ne '' && defined $vm_name);
+    foreach my $entry (grep { $_ ne '' } map { s/^\s+|\s+$//gr } split /[,\n]+/, $raw)
+    {
+        my ($pattern, $start, $end) = map { defined($_) ? s/^\s+|\s+$//gr : $_ } split /:/, $entry;
+        next unless (defined $start && $start =~ /^\d{4}-\d{2}-\d{2}$/);
+        $end = $start unless (defined $end && $end ne '');
+        next unless ($end =~ /^\d{4}-\d{2}-\d{2}$/);
+        my $applies = 0;
+        if ($pattern eq '*' || uc($pattern) eq 'ALL')
+        {
+            $applies = 1;
+        }
+        elsif ($pattern =~ /\*/)
+        {
+            my $regex = quotemeta($pattern);
+            $regex =~ s/\\\*/.*/g;
+            $applies = ($vm_name =~ /^$regex$/i) ? 1 : 0;
+        }
+        else
+        {
+            $applies = ($pattern eq $vm_name) ? 1 : 0;
+        }
+        next unless ($applies);
+        $days{$_} = 1 foreach (_expand_date_range($start, $end));
+    }
+    return \%days;
+}
+
+# ==============================================================================
+# SUBROUTINE: _occurrence_window
+# PURPOSE:    The window of a stored occurrence and whether it is established (v10 D-023 group 2, obstacle 1): from
+#             the start date stored with it where it has one; otherwise from the event's definition where that can
+#             be shown to be the one measured: a range the event's dates still list, or a recurrence whose
+#             definition is the one the snapshot's own records were made on. A window derived from a recurrence
+#             that may have changed is still returned (exclusions are checked on it) but is not established. A
+#             weekly or daily event is stored as a monthly aggregate of several occurrences: no single window. Pure.
+# ARGS:       $snapshot (hash), $event_config (hash), $current_def_fp (the event's definition fingerprint now).
+# RETURNS:    { start, end (YYYY-MM-DD, or undef), established (0 or 1), basis }
+# ==============================================================================
+sub _occurrence_window
+{
+    my ($snapshot, $event_config, $current_def_fp) = @_;
+    my $end = (ref($snapshot) eq 'HASH') ? ($snapshot->{periodEndDate} // '') : '';
+    return { start => undef, end => undef, established => 0, basis => 'no end date stored' } unless ($end =~ /^\d{4}-\d{2}-\d{2}$/);
+    my $period = lc($event_config->{period} // '');
+    return { start => undef, end => $end, established => 0, basis => "stored as a monthly aggregate of a $period event" }
+        if ($period eq 'weekly' || $period eq 'daily');
+    my $stored_start = $snapshot->{periodStartDate} // '';
+    return { start => $stored_start, end => $end, established => 1, basis => 'stored with the occurrence' }
+        if ($stored_start =~ /^\d{4}-\d{2}-\d{2}$/ && $stored_start le $end);
+    my $end_obj = Time::Piece->strptime($end, '%Y-%m-%d');
+    my ($window) = grep { $_->{end}->ymd eq $end } _event_windows_between($event_config, $end_obj, $end_obj);
+    return { start => undef, end => $end, established => 0, basis => "not derivable from the event's current definition" } unless ($window);
+    my $start = $window->{start}->ymd;
+    return { start => $start, end => $end, established => 1, basis => "listed in the event's dates" }
+        if (defined $event_config->{dates} && $event_config->{dates} ne '');
+    my @made_on = grep { defined } map { _safe_dig($snapshot, 'ModelForecasts', $_, '_meta', 'fingerprints', 'event_def') }
+                  sort keys %{ (ref($snapshot->{ModelForecasts}) eq 'HASH') ? $snapshot->{ModelForecasts} : {} };
+    return { start => $start, end => $end, established => 1, basis => 'recurrence unchanged since the occurrence' }
+        if (defined $current_def_fp && grep { $_ eq $current_def_fp } @made_on);
+    return { start => $start, end => $end, established => 0, basis => 'derived from the current recurrence, which may have changed since' };
+}
+
+# ==============================================================================
+# SUBROUTINE: _participant_snapshots
+# PURPOSE:    The stored occurrences of one event, newest first, that were complete by the end of the analysis
+#             window, as the primary event's are selected (v10 D-023a, eligibility condition 2).
+# RETURNS:    a list of snapshot hashes (with _month_key and eventName set).
+# ==============================================================================
+sub _participant_snapshots
+{
+    my ($unified_history, $event_name, $analysis_end_obj) = @_;
+    my @snapshots;
+    return @snapshots unless (ref($unified_history) eq 'HASH' && defined $analysis_end_obj);
+    foreach my $month_key (sort { $b cmp $a } keys %$unified_history)
+    {
+        my $snapshot = _safe_dig($unified_history, $month_key, 'SeasonalEventSnapshots', $event_name);
+        next unless (ref($snapshot) eq 'HASH');
+        my $end = eval { Time::Piece->strptime($snapshot->{periodEndDate} // '', '%Y-%m-%d') };
+        next unless ($end && $end <= $analysis_end_obj);
+        $snapshot->{_month_key} //= $month_key;
+        $snapshot->{eventName}  //= $event_name;
+        push @snapshots, $snapshot;
+    }
+    return @snapshots;
+}
+
+# ==============================================================================
+# SUBROUTINE: _participant_minimum
+# PURPOSE:    The minimum history of an event, in occurrences (min_historical_periods) or in calendar years with an
+#             occurrence (min_historical_years); 1 occurrence where neither is set (v10 D-023, decision 4). The
+#             configuration reader has applied [Global] already.
+# RETURNS:    { kind => 'occurrences' | 'years', value => n }
+# ==============================================================================
+sub _participant_minimum
+{
+    my ($event_config) = @_;
+    foreach my $setting (['min_historical_periods', 'occurrences'], ['min_historical_years', 'years'])
+    {
+        my $value = (ref($event_config) eq 'HASH') ? $event_config->{ $setting->[0] } : undef;
+        return { kind => $setting->[1], value => int($value) } if (defined $value && looks_like_number($value) && $value >= 1);
+    }
+    return { kind => 'occurrences', value => 1 };
+}
+
+# ==============================================================================
+# SUBROUTINE: _combination_assessment
+# PURPOSE:    The combination of a multiplicative event with the events that meet its target occurrence, for one
+#             LPAR and profile (v10 D-023 group 2; proposal revision 3, sections 2 and 3). Each eligible occurrence
+#             (conditions 1 to 5 already applied by the caller) is separate (its established window meets no other
+#             participant), joint (it meets every other one), partly joint, or without an established window. Then:
+#             A  every participant has its minimum on separate occurrences: a combination scenario, each ratio over
+#                that participant's separate occurrences only (decision 6);
+#             B  the primary has no separate and no partly joint occurrence, and its minimum on joint ones: its own
+#                ratio, applied once (decision 1); the combined requirement is resolved only where the target's
+#                overlap lies within the overlaps of its history;
+#             C  otherwise: not assessed, with the reason.
+#             Pure.
+# ARGS:       { primary => name, participants => [names, the primary first], configs => { name => config },
+#               occurrences => { name => [ { start, end, established, ... } ] }, excluded => { name => n },
+#               target => { start, end }, cache => {} (optional: overlap days, shared between calls) }
+# RETURNS:    { outcome => 'A' | 'B' | 'C', label, reason, assessment, participants => [ per event: counts and
+#               minimum ], separate => { name => [occurrences] }, targetOverlap => { name => days },
+#               historyOverlap => { name => [days, one an occurrence of the primary] } }
+# ==============================================================================
+sub _combination_assessment
+{
+    my ($args) = @_;
+    my ($primary, $configs, $occurrences) = @$args{qw(primary configs occurrences)};
+    my @names = @{ $args->{participants} };
+    my $cache = $args->{cache} // {};
+    my $overlap_days = sub
+    {
+        my ($other, $start, $end) = @_;
+        my $key = "$other|$start|$end";
+        return $cache->{$key} if (exists $cache->{$key});
+        my ($from, $to) = map { Time::Piece->strptime($_, '%Y-%m-%d') } ($start, $end);
+        my %days;
+        foreach my $window (_event_windows_between($configs->{$other}, $from, $to))
+        {
+            my $first = ($window->{start} > $from) ? $window->{start} : $from;
+            my $last  = ($window->{end} < $to) ? $window->{end} : $to;
+            for (my $day = $first; $day <= $last; $day += ONE_DAY)
+            {
+                $days{ $day->ymd } = 1;
+            }
+        }
+        return $cache->{$key} = scalar(keys %days);
+    };
+    my $count_of = sub
+    {
+        my ($minimum, @ends) = @_;
+        return ($minimum->{kind} eq 'years') ? scalar(keys %{ { map { (substr($_, 0, 4) => 1) } @ends } }) : scalar(@ends);
+    };
+
+    my (@rows, %separate, %joint_ends, %history_overlap);
+    foreach my $name (@names)
+    {
+        my %count = (separate => 0, joint => 0, partial => 0, unknown => 0, excluded => ($args->{excluded}{$name} // 0));
+        my @others = grep { $_ ne $name } @names;
+        foreach my $occurrence (@{ $occurrences->{$name} // [] })
+        {
+            unless ($occurrence->{established} && defined $occurrence->{start})
+            {
+                $count{unknown}++;
+                next;
+            }
+            my %days = map { ($_ => $overlap_days->($_, $occurrence->{start}, $occurrence->{end})) } @others;
+            my $met = scalar(grep { $days{$_} > 0 } @others);
+            if ($met == 0)
+            {
+                $count{separate}++;
+                push @{ $separate{$name} }, $occurrence;
+            }
+            elsif ($met == scalar(@others))
+            {
+                $count{joint}++;
+                push @{ $joint_ends{$name} }, $occurrence->{end};
+                if ($name eq $primary)
+                {
+                    push @{ $history_overlap{$_} }, $days{$_} foreach (@others);
+                }
+            }
+            else
+            {
+                $count{partial}++;
+            }
+        }
+        my $minimum = _participant_minimum($configs->{$name});
+        my $separate_count = $count_of->($minimum, map { $_->{end} } @{ $separate{$name} // [] });
+        push @rows, { event => $name, %count, minimum => $minimum, separateCount => $separate_count,
+                      separateMet => (($separate_count >= $minimum->{value}) ? 1 : 0) };
+    }
+    my %target_overlap = map { ($_ => $overlap_days->($_, $args->{target}{start}, $args->{target}{end})) } grep { $_ ne $primary } @names;
+    my %result = (participants => \@rows, separate => \%separate, targetOverlap => \%target_overlap, historyOverlap => \%history_overlap);
+    my $unit = sub { my ($minimum) = @_; return $minimum->{value} . ' ' . (($minimum->{kind} eq 'years') ? 'year' : 'occurrence') . (($minimum->{value} == 1) ? '' : 's'); };
+
+    # Only multiplicative events with single, dated occurrences can be combined.
+    foreach my $name (@names)
+    {
+        my $model  = $configs->{$name}{model} // '';
+        my $period = lc($configs->{$name}{period} // '');
+        return { %result, outcome => 'C', reason => "$name is a $model event; its history gives no multiplicative ratio" }
+            unless ($model eq 'multiplicative_seasonal');
+        return { %result, outcome => 'C', reason => "$name recurs $period; its occurrences are stored as monthly aggregates and cannot be told apart" }
+            if ($period eq 'weekly' || $period eq 'daily');
+    }
+    unless (grep { !$_->{separateMet} } @rows)
+    {
+        return { %result, outcome => 'A', label => 'Combination scenario (product of separate event ratios; independence assumed, not shown)' };
+    }
+    my ($first) = grep { $_->{event} eq $primary } @rows;
+    my $primary_minimum = _participant_minimum($configs->{$primary});
+    if ($first->{separate} == 0 && $first->{partial} == 0 && $count_of->($primary_minimum, @{ $joint_ends{$primary} // [] }) >= $primary_minimum->{value})
+    {
+        my @others = grep { $_ ne $primary } @names;
+        my @outside = grep
+        {
+            my @seen = @{ $history_overlap{$_} // [] };
+            my ($low, $high) = (sort { $a <=> $b } @seen)[0, -1];
+            !(@seen && $target_overlap{$_} >= $low && $target_overlap{$_} <= $high);
+        } @others;
+        my $label = sprintf('Primary history includes overlapping events (%s); no additional factor applied',
+                            join('; ', map { "$_: overlap days " . join(', ', @{ $history_overlap{$_} }) } @others));
+        my $assessment = @outside
+            ? 'Combined requirement unresolved: the target overlaps ' . join(', ', map { "$_ on $target_overlap{$_} days" } @outside)
+              . ', outside the overlap of the history'
+            : 'The target overlap lies within the overlap of the history';
+        return { %result, outcome => 'B', label => $label, assessment => $assessment, resolved => (@outside ? 0 : 1) };
+    }
+    my ($short) = grep { !$_->{separateMet} } @rows;
+    my $have = ($short->{minimum}{kind} eq 'years')
+        ? sprintf('separate occurrences in %d year%s', $short->{separateCount}, ($short->{separateCount} == 1 ? '' : 's'))
+        : sprintf('%d separate occurrence%s', $short->{separateCount}, ($short->{separateCount} == 1 ? '' : 's'));
+    return { %result, outcome => 'C',
+             reason => sprintf('%s has %s against a minimum of %s (%d joint, %d partly joint, %d without an established window, %d excluded)',
+                               $short->{event}, $have, $unit->($short->{minimum}), @$short{qw(joint partial unknown excluded)}) };
+}
+
+# ==============================================================================
+# SUBROUTINE: _combination_record
+# PURPOSE:    What a combination assessment leaves in the forecast record of an LPAR and profile, and what the plan
+#             and the rationale read: the outcome with its label, reason or assessment, each participant's counts
+#             and minimum, the ratios and dampening of a scenario, and the overlap days. undef where nothing was
+#             assessed (no other event meets the target for this LPAR). Pure.
+# ==============================================================================
+sub _combination_record
+{
+    my ($combination) = @_;
+    return undef unless (ref($combination) eq 'HASH');
+    my %record = (outcome => $combination->{outcome});
+    foreach my $key (qw(label reason assessment resolved dampening))
+    {
+        $record{$key} = $combination->{$key} if (defined $combination->{$key});
+    }
+    $record{ratios} = { map { ($_ => sprintf('%.4f', $combination->{ratios}{$_}) + 0) } keys %{ $combination->{ratios} } }
+        if (ref($combination->{ratios}) eq 'HASH');
+    $record{participants} = [ map
+    {
+        my $row = $_;
+        +{ (map { ($_ => $row->{$_}) } qw(event separate joint partial unknown excluded)),
+           minimum => $row->{minimum}{value} . ' ' . (($row->{minimum}{kind} eq 'years') ? 'year' : 'occurrence') . (($row->{minimum}{value} == 1) ? '' : 's') }
+    } @{ $combination->{participants} // [] } ];
+    $record{targetOverlapDays}  = { %{ $combination->{targetOverlap} // {} } };
+    $record{historyOverlapDays} = { map { ($_ => [ @{ $combination->{historyOverlap}{$_} } ]) } keys %{ $combination->{historyOverlap} // {} } };
+    return \%record;
+}
+
+# ==============================================================================
+# SUBROUTINE: _participant_definitions_fingerprint
+# PURPOSE:    The events combined with a multiplicative event at its target occurrence, as a fingerprint for the
+#             stored forecast (v10 D-035): the target window and, for each event that meets it and is `combined`
+#             on both sides, its event-definition fingerprint (dates, recurrence, exclude_dates, scope, policy,
+#             dampening, minimums). A stored forecast is thereby reconsidered when an event enters or leaves the
+#             target, or the definition of one changes; a change to an event that does not meet the target leaves
+#             it alone. 'NONE' where nothing is combined, so that the records of every other event keep their
+#             fingerprint. Pure.
+# ARGS:       $event_name, $event_config, $config (the whole seasonality configuration), $after_obj (Time::Piece:
+#             the end of the data the forecast is made from).
+# RETURNS:    an MD5 hex string, or 'NONE'.
+# ==============================================================================
+sub _participant_definitions_fingerprint
+{
+    my ($event_name, $event_config, $config, $after_obj) = @_;
+    return 'NONE' unless (ref($event_config) eq 'HASH' && ref($config) eq 'HASH');
+    return 'NONE' unless (($event_config->{model} // '') eq 'multiplicative_seasonal'
+                          && lc($event_config->{interaction_policy} // 'exclusive') eq 'combined');
+    my ($target, @overlapping) = _seasonal_target_overlaps($event_name, $event_config, $config, $after_obj);
+    my %participants = map { ($_->{_eventName} => _compute_event_definition_fingerprint($config->{ $_->{_eventName} })) }
+                       grep { lc($_->{interaction_policy} // 'exclusive') eq 'combined' } @overlapping;
+    return 'NONE' unless (%participants);
+    require Digest::MD5;
+    return Digest::MD5::md5_hex(JSON->new->utf8->canonical->encode(
+        { target => "$target->{target_start}:$target->{target_date}", participants => \%participants }));
+}
+
+# ==============================================================================
+# SUBROUTINE: _seasonal_target_overlaps
+# PURPOSE:    The target occurrence of an event (the first after a given day, as _seasonal_forecast_target
+#             resolves it) and the other events that meet it, from the strict detector. Another model of the same
+#             event (same window, linked by source_event or fallback_event; v10 D-036) is left out. Pure.
+# ARGS:       $event_name, $event_config, $config (the whole seasonality configuration), $after_obj (Time::Piece).
+# RETURNS:    ($target, @overlapping): $target as _seasonal_forecast_target returns it, or undef when none can be
+#             established (then no overlap); each overlapping event as the detector returns it.
+# ==============================================================================
+sub _seasonal_target_overlaps
+{
+    my ($event_name, $event_config, $config, $after_obj) = @_;
+    my $target = _seasonal_forecast_target($event_config, $after_obj, $after_obj, 'next occurrence after the data ends');
+    return (undef) unless ($target);
+    my ($start, $end) = map { Time::Piece->strptime($_, '%Y-%m-%d') } @$target{qw(target_start target_date)};
+    return ($target, grep { !$_->{_alternative} } _detect_concurrent_events_strict($start, $end, $event_name, $config));
 }
 
 # ==============================================================================
@@ -25969,7 +26421,9 @@ sub _assemble_seasonal_snapshot {
             startDate => $baseline_start ? $baseline_start->ymd : undef,
             endDate   => $baseline_end ? $baseline_end->ymd : undef,
         },
-        periodEndDate => $peak_end->ymd,
+        # The first day of the window the occurrence was measured over (v10 D-023, group 2). With periodEndDate it
+        # establishes the window from the record itself, so a later edit of the event's dates cannot move it.
+        (defined $peak_start ? (periodStartDate => $peak_start->ymd) : ()),
         generatedOn   => localtime()->datetime(),
         results       => {
             $peak_key        => \%peak_period_results,
@@ -26244,6 +26698,7 @@ sub _store_model_forecast_to_history {
             exec_ctx       => $fingerprints_href->{exec_ctx},
             chain          => $fingerprints_href->{chain},
             engine_version => $fingerprints_href->{engine_version},
+            ((($fingerprints_href->{participants} // 'NONE') ne 'NONE') ? (participants => $fingerprints_href->{participants}) : ()),
         };
     }
 
@@ -26320,6 +26775,12 @@ sub _store_model_forecast_to_history {
                             forecasted_residual  => $debug->{forecasted_residual},
                             amplification_factor => $debug->{amplification_factor},
                         };
+                    }
+                    # The combination with the events that meet the target (v10 D-023, group 2): outcome, label or
+                    # reason, contributors and counts.
+                    if (ref($debug->{combination}) eq 'HASH') {
+                        $components_by_profile{$profile_key} //= {};
+                        $components_by_profile{$profile_key}{combination} = $debug->{combination};
                     }
                     # Phase 3.2: synthesis distribution metadata (if aggregated)
                     if (exists $debug->{synthesis} && ref($debug->{synthesis}) eq 'HASH') {
@@ -33188,9 +33649,24 @@ sub _capacity_plan_build
         foreach my $o (@{ _safe_dig($ctx, 'calendar', 'Overlaps') // [] })
         {
             my %entry = (%$o);
+            # The assessment of this LPAR's combination with the event (v10 D-023, group 2), where one was made.
+            my $assessed = $ctx->{combination}{$vm};
+            if (ref($assessed) eq 'HASH' && grep { $_->{event} eq $o->{event} } @{ $assessed->{participants} // [] })
+            {
+                $entry{outcome} = $assessed->{outcome};
+                $entry{assessment} = ($assessed->{outcome} eq 'A') ? $assessed->{label}
+                                   : ($assessed->{outcome} eq 'B') ? "$assessed->{label}. $assessed->{assessment}"
+                                   : "Combined requirement not assessed: $assessed->{reason}";
+                $entry{resolved} = ($assessed->{outcome} eq 'A' || ($assessed->{outcome} eq 'B' && $assessed->{resolved})) ? JSON::true : JSON::false;
+            }
             if (grep { $_ eq $o->{event} } @{ $row{combinedEvents} })
             {
                 $entry{combined} = JSON::true;
+            }
+            elsif ($entry{resolved})
+            {
+                # Already in this event's own history, with an overlap like the target's: nothing is added, nothing open.
+                $entry{combined} = JSON::false;
             }
             else
             {
@@ -33402,12 +33878,12 @@ sub _capacity_plan_lines
 
     # Overlaps, one line per event and verdict with the LPARs concerned, then the separate requirements
     # where a compatible stored plan of the other event gives them.
-    my (@unresolved, @combined, %by_overlap, @order);
+    my (@unresolved, @combined, @in_history, %by_overlap, @order);
     foreach my $r (@{ $plan->{Rows} })
     {
         foreach my $o (@{ $r->{overlaps} })
         {
-            my $key = join('|', $o->{event}, ($o->{combined} ? 1 : 0));
+            my $key = join('|', $o->{event}, ($o->{combined} ? 1 : 0), ($o->{assessment} // ''));
             push @order, $key unless ($by_overlap{$key});
             $by_overlap{$key}{overlap} //= $o;
             push @{ $by_overlap{$key}{rows} }, [ $r, $o ];
@@ -33423,10 +33899,15 @@ sub _capacity_plan_lines
                            ($o->{sameDates} ? ' (the same dates; another model of the same event is linked to it by fallback_event or source_event, and this one is not)' : ''));
         if ($o->{combined})
         {
-            push @combined, "$head; combined in this forecast for $lpars.";
+            push @combined, "$head; combined in this forecast for $lpars" . (defined $o->{assessment} ? ": $o->{assessment}." : '.');
             next;
         }
-        push @unresolved, "$head; combined requirement not assessed for $lpars.";
+        if ($o->{resolved})
+        {
+            push @in_history, "$head; for $lpars: $o->{assessment}.";
+            next;
+        }
+        push @unresolved, defined($o->{assessment}) ? "$head; for $lpars: $o->{assessment}." : "$head; combined requirement not assessed for $lpars.";
         my @refs = grep { $_->[1]{reference} && $_->[0]{pair} } @pairs;
         if (@refs)
         {
@@ -33452,6 +33933,11 @@ sub _capacity_plan_lines
     {
         push @lines, '  Overlaps combined in this forecast:';
         push @lines, _rationale_wrap($_, '    ', '      ') foreach (@combined);
+    }
+    if (@in_history)
+    {
+        push @lines, '  Overlaps already in this event\'s history:';
+        push @lines, _rationale_wrap($_, '    ', '      ') foreach (@in_history);
     }
 
     my $normal = $ctx->{normal} // {};
@@ -33515,10 +34001,13 @@ sub _write_capacity_plan_csv
     {
         my $pr = $r->{pair} // {};
         my $overlap = join('; ', map {
+            my $reference = $_->{reference} ? sprintf('%s %.2f, %s', $_->{event}, $_->{reference}{entitlement}, $_->{referenceStatus})
+                                            : ($_->{referenceStatus} // '');
             sprintf('%s %s to %s, overlapping %s to %s: %s', $_->{event}, $_->{start}, $_->{end}, $_->{overlapStart}, $_->{overlapEnd},
-                    $_->{combined} ? 'combined in this forecast'
-                    : 'combined requirement not assessed (' . ($_->{reference}
-                        ? sprintf('%s %.2f, %s)', $_->{event}, $_->{reference}{entitlement}, $_->{referenceStatus}) : "$_->{referenceStatus})"))
+                    $_->{combined} ? 'combined in this forecast' . (defined $_->{assessment} ? " ($_->{assessment})" : '')
+                    : $_->{resolved} ? $_->{assessment}
+                    : defined($_->{assessment}) ? "$_->{assessment} ($reference)"
+                    : "combined requirement not assessed ($reference)")
         } @{ $r->{overlaps} });
         my $conflict = $r->{normalConflict}
             ? sprintf('normal recommendation (%s) of %.2f / %s is below the event requirement', $ctx->{normalModel}, $r->{normalConflict}{entitlement}, $r->{normalConflict}{VPs} // '?') : '';
@@ -33577,6 +34066,10 @@ sub _capacity_plan_for_run
         my $combined = (($occurrence->{model} // '') eq 'multiplicative_seasonal' && defined $p)
             ? _safe_dig(\%seasonal_debug_info, $vm, $p, 'combined_events') : undef;
         $ctx{combined}{$vm} = [ @$combined ] if (ref($combined) eq 'ARRAY' && @$combined);
+        # How the overlapping events were assessed for this LPAR (v10 D-023, group 2): outcome A, B or C.
+        my $combination = (($occurrence->{model} // '') eq 'multiplicative_seasonal' && defined $p)
+            ? _safe_dig(\%seasonal_debug_info, $vm, $p, 'combination') : undef;
+        $ctx{combination}{$vm} = $combination if (ref($combination) eq 'HASH');
         # A run-queue evidence concern on the planning profile: the run's own anomaly flags (XRQ, DBW).
         my $flag = defined $p ? (_safe_dig($map_ref, $vm, 'CoreResults', 'ProfileDebugInfo', $p, 'RunQ_Potential') // '') : '';
         # A fixed standby entitlement configured for this node (resolved as for a standby on this managed system).
@@ -39170,11 +39663,13 @@ sub _compute_execution_context_fingerprint {
 #     engine_version - Current engine version
 # ==============================================================================
 sub _compute_bucket_fingerprint {
-    my ($event_cfg, $exec_ctx, $model_type, $prev_bucket_fp, $dependency_fp, $baseline_fp) = @_;
+    my ($event_cfg, $exec_ctx, $model_type, $prev_bucket_fp, $dependency_fp, $baseline_fp, $participants_fp) = @_;
 
     require Digest::MD5;
 
     my $event_def_fp = _compute_event_definition_fingerprint($event_cfg);
+    # The events combined with this one at its target occurrence (v10 D-035): 'NONE' where there are none.
+    my $participants_fp_str = (defined $participants_fp && $participants_fp ne '') ? $participants_fp : 'NONE';
     my $exec_ctx_fp  = _compute_execution_context_fingerprint($exec_ctx, $model_type);
 
     # Chain-of-custody: hash of previous bucket's combined fingerprint
@@ -39203,6 +39698,8 @@ sub _compute_bucket_fingerprint {
         dependencies   => $dep_fp_str,
         # Ensure engine version is captured if available in scope, else default
         engine_version => $SEASONAL_ENGINE_VERSION // '1.0',
+        # Only where events are combined, so that every other record keeps the fingerprint it was stored with.
+        ($participants_fp_str ne 'NONE' ? (participants => $participants_fp_str) : ()),
     };
 
     # Encode with options to ensure stability:
@@ -39220,6 +39717,7 @@ sub _compute_bucket_fingerprint {
         chain          => $chain_fp,
         dependencies   => $dep_fp_str,
         engine_version => $fingerprint_components->{engine_version},
+        participants   => $participants_fp_str,
     };
 }
 
@@ -39333,7 +39831,7 @@ sub _compute_bucket_fingerprint {
 #     stored_fp        - Stored fingerprint hashref (or undef)
 # ==============================================================================
 sub _should_reprocess_bucket {
-    my ($system_cache_dir, $event_name, $event_cfg, $model_type, $bucket_key, $exec_ctx, $prev_bucket_fp, $dependency_fp, $force_flag, $baseline_fp_href) = @_;
+    my ($system_cache_dir, $event_name, $event_cfg, $model_type, $bucket_key, $exec_ctx, $prev_bucket_fp, $dependency_fp, $force_flag, $baseline_fp_href, $participants_fp) = @_;
 
     # ------------------------------------------------------------------
     # Idempotency & Dependency Awareness: DEBUG: argument sanity probe (only when --debug)
@@ -39372,7 +39870,7 @@ sub _should_reprocess_bucket {
                         ? $baseline_fp_href->{fingerprint} : undef;
 
     # Compute current fingerprint (always, to ensure provenance is persisted even under --force)
-    my $current_fp = _compute_bucket_fingerprint($event_cfg, $exec_ctx, $model_type, $prev_bucket_fp, $dependency_fp, $baseline_fp_str);
+    my $current_fp = _compute_bucket_fingerprint($event_cfg, $exec_ctx, $model_type, $prev_bucket_fp, $dependency_fp, $baseline_fp_str, $participants_fp);
 
     # Always reprocess if forced (but still return fingerprint for storage)
     if ($force_flag) {
@@ -39414,6 +39912,7 @@ sub _should_reprocess_bucket {
             : 0;
     };
     my $event_def_changed = (($stored_fp->{event_def} // '') ne ($current_fp->{event_def} // ''));
+    my $participants_changed = (($stored_fp->{participants} // 'NONE') ne ($current_fp->{participants} // 'NONE'));
     my $baseline_changed  = do {
         my $stored_bl  = $stored_fp->{baseline_fingerprint} // '';
         my $current_bl = ($baseline_fp_href && ref($baseline_fp_href) eq 'HASH')
@@ -39424,6 +39923,7 @@ sub _should_reprocess_bucket {
     if ($stored_window_days > $current_window_days
         && $current_window_days > 0
         && !$event_def_changed
+        && !$participants_changed
         && !$baseline_changed) {
         return {
             reprocess        => 0,
@@ -39471,6 +39971,12 @@ sub _should_reprocess_bucket {
     # Check event definition fingerprint (config changes)
     if (($stored_fp->{event_def} // '') ne ($current_fp->{event_def} // '')) {
         push @diff_reasons, "event configuration changed (dates, vms, exclude_dates, etc.)";
+    }
+
+    # The events combined with this one at its target occurrence (v10 D-035): one entered or left the target, or the
+    # definition of one changed.
+    if ($participants_changed) {
+        push @diff_reasons, "events combined with this one changed (an event entered or left the target occurrence, or its definition changed)";
     }
 
     # Check execution context fingerprint (window/anchor changes)
@@ -40095,7 +40601,8 @@ sub _execute_automatic_seasonal_discovery {
                 $prev_bucket_combined_fp,
                 $dependency_fp,
                 $force_update,       # Use the global --force flag
-                $baseline_fp_href    # Phase 6: baseline staleness input
+                $baseline_fp_href,   # Phase 6: baseline staleness input
+                _participant_definitions_fingerprint($event_name, $event_cfg, $seasonality_config, $exec_ctx->{effective_end_date})
             );
 
             if (!$reprocess_decision->{reprocess}) {
@@ -40181,26 +40688,40 @@ sub _execute_automatic_seasonal_discovery {
                     # The same baseline as of an earlier date, on the same rules (window, coverage, scope and
                     # exclusions): what a past occurrence is divided by must be the quantity its ratio is then
                     # multiplied with. { vm => { profile => value } }, or undef when history gives none.
-                    my %baseline_as_of;
-                    $exec_ctx->{_baseline_at} = sub {
-                        my ($end_obj) = @_;
-                        return undef unless ($end_obj);
-                        my $key = $end_obj->ymd;
-                        return $baseline_as_of{$key} if (exists $baseline_as_of{$key});
-                        my @periods = find_all_historical_periods($seasonality_config, $end_obj - (($bl_canonical_days + 31) * ONE_DAY), $end_obj);
-                        my $earlier = eval {
-                            _get_baseline_from_history({
-                                system_cache_dir   => $current_cache_path,
-                                end_date_obj       => $end_obj,
-                                canonical_days     => $bl_canonical_days,
-                                coverage_threshold => $event_cfg->{baseline_coverage_threshold} // 0.7,
-                                vm_scope_filter    => $bl_vm_scope,
-                                date_exclusions    => $bl_exclusions,
-                                peak_periods       => \@periods,
-                                profiles           => [map { $_->{name} } @$profiles_aref],
-                            });
+                    my $baseline_at_with = sub {
+                        my ($canonical_days, $coverage_threshold, $vm_scope, $date_exclusions) = @_;
+                        my %baseline_as_of;
+                        return sub {
+                            my ($end_obj) = @_;
+                            return undef unless ($end_obj);
+                            my $key = $end_obj->ymd;
+                            return $baseline_as_of{$key} if (exists $baseline_as_of{$key});
+                            my @periods = find_all_historical_periods($seasonality_config, $end_obj - (($canonical_days + 31) * ONE_DAY), $end_obj);
+                            my $earlier = eval {
+                                _get_baseline_from_history({
+                                    system_cache_dir   => $current_cache_path,
+                                    end_date_obj       => $end_obj,
+                                    canonical_days     => $canonical_days,
+                                    coverage_threshold => $coverage_threshold,
+                                    vm_scope_filter    => $vm_scope,
+                                    date_exclusions    => $date_exclusions,
+                                    peak_periods       => \@periods,
+                                    profiles           => [map { $_->{name} } @$profiles_aref],
+                                });
+                            };
+                            return $baseline_as_of{$key} = ((ref($earlier) eq 'HASH' && ref($earlier->{baselines}) eq 'HASH') ? $earlier->{baselines} : undef);
                         };
-                        return $baseline_as_of{$key} = ((ref($earlier) eq 'HASH' && ref($earlier->{baselines}) eq 'HASH') ? $earlier->{baselines} : undef);
+                    };
+                    $exec_ctx->{_baseline_at} = $baseline_at_with->($bl_canonical_days, $event_cfg->{baseline_coverage_threshold} // 0.7,
+                                                                    $bl_vm_scope, $bl_exclusions);
+                    # Another event's, on its own window, coverage, scope and exclusions (v10 D-023a, group 2): what
+                    # that event's occurrences are divided by in a combination.
+                    $exec_ctx->{_baseline_at_for} = sub {
+                        my ($cfg) = @_;
+                        my $date_exclusions = defined($cfg->{exclude_dates})
+                            ? _parse_exclusion_dates($cfg->{exclude_dates}, _get_known_vms_from_cache($current_cache_path)) : undef;
+                        return $baseline_at_with->($cfg->{baseline_canonical_days} // 90, $cfg->{baseline_coverage_threshold} // 0.7,
+                                                   _parse_vm_scope_filter($cfg), $date_exclusions);
                     };
 
                     if (($verbose // 0) >= 1) {
@@ -41188,7 +41709,8 @@ sub _execute_multiplicative_seasonal {
         $exec_ctx->{effective_start_date},
         $exec_ctx->{effective_end_date},
         $precomputed_baselines,    # Phase 6: history-based baseline (undef → L1 fallback)
-        ($precomputed_baselines ? $exec_ctx->{_baseline_at} : undef)   # the same baseline as of a past occurrence
+        ($precomputed_baselines ? $exec_ctx->{_baseline_at} : undef),   # the same baseline as of a past occurrence
+        ($precomputed_baselines ? $exec_ctx->{_baseline_at_for} : undef) # and another event's, for a combination
     );
 
     # Merge Forecast Results (preserving event-period measurement values)
