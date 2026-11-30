@@ -1,6 +1,6 @@
 # Regression for D-023: overlap without a usable secondary multiplier must not dampen the primary.
 use strict; use warnings; use Test::More;
-use Time::Piece; use Time::Seconds; use File::Spec; use Scalar::Util qw(looks_like_number); use List::Util qw(sum0); use JSON::PP;
+use Time::Piece; use Time::Seconds; our $FLOAT_EPSILON = 1e-9; use File::Spec; use Scalar::Util qw(looks_like_number); use List::Util qw(sum0); use JSON::PP;
 
 our (@profiles,%SEASONAL_MULTIPLIER_BASIS,%SEASONAL_UNVERIFIED_SNAPSHOTS,%seasonal_debug_info,%outlier_warnings,$verbose,$MANDATORY_PEAK_PROFILE_FOR_HINT,$DEFAULT_PERCENTILE,$HISTORY);
 @profiles=({name=>'P'}); $verbose=0; $MANDATORY_PEAK_PROFILE_FOR_HINT='measurement'; $DEFAULT_PERCENTILE=95;
@@ -17,7 +17,8 @@ my $path = $ENV{NFIT_PROFILE} // '../nfit-profile';
 open my $fh, '<', $path or die "$path: $!";
 my $source = do { local $/; <$fh> };
 my $code = '';
-for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable _capacity_observation _capacity_series_basis)) {
+for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable _capacity_observation _capacity_series_basis
+                 _seasonal_forecast_target _event_windows_between _event_applies_to_vm _events_linked_as_alternatives)) {
     $source =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "missing $name";
     $code .= "$1\n";
 }
@@ -32,7 +33,9 @@ sub run_case {
  my $snapshot=sub { my ($name,$v)=@_; return {eventName=>$name,generatedOn=>'2026-08-02',periodEndDate=>'2026-08-01',results=>{HistoricPeak=>{vm=>{P=>$v}},HistoricBaseline=>{vm=>{P=>10}},PeakResidual=>{vm=>{P=>0}}}};};
  $HISTORY={'2026-08'=>{SeasonalEventSnapshots=>{ev=>$snapshot->('ev',$primary_value)}}};
  $HISTORY->{'2026-08'}{SeasonalEventSnapshots}{bf}=$snapshot->('bf',15) if $secondary;
- my ($forecast)=calculate_multiplicative_forecast('/unused','SYN','ev',$primary,$config,{},undef,undef,undef,{vm=>{P=>10}},undef);
+ # The data end on 30 September: the target occurrence is 1-7 October (the stub of determine_event_period), and the
+ # other event's dates meet it there (v10 D-023b: overlaps are found on the target, not on the analysis window).
+ my ($forecast)=calculate_multiplicative_forecast('/unused','SYN','ev',$primary,$config,{},undef,undef,Time::Piece->strptime('2026-09-30','%Y-%m-%d'),{vm=>{P=>10}},undef);
  my $d=$seasonal_debug_info{vm}{P};
  is($forecast->{vm}{P},$primary_value,$label . ': missing secondary multiplier leaves primary demand unchanged');
  is_deeply($d->{combined_events},[],$label . ': no combined effect claimed');

@@ -33,7 +33,7 @@ my $code = "package UUT; use Scalar::Util qw(looks_like_number); use List::Util 
          . "use Time::Piece; use Time::Seconds; use File::Basename qw(basename);\n"
          . "our \$FLOAT_EPSILON = 1e-9; our \$MIN_ENT_PER_VP = 0.05; our \$STRUCTURAL_ENT_TOLERANCE = 0.005;\n";
 foreach my $name (qw(_safe_dig _rationale_wrap add_months days_in_month _get_recurring_monthly_period determine_event_period
-                     _detect_concurrent_events_strict _capacity_plan_pair _capacity_plan_pools _capacity_plan_event_days
+                     _detect_concurrent_events_strict _event_windows_between _events_linked_as_alternatives _parse_day_of_week _capacity_plan_pair _capacity_plan_pools _capacity_plan_event_days
                      _capacity_plan_calendar _capacity_plan_time_basis _capacity_plan_member_figures _capacity_plan_step_limit
                      _capacity_plan_build _capacity_plan_lines))
 {
@@ -85,7 +85,7 @@ my %config = (
     Global => { min_history_days => 1 },
     'month-end-adaptive'   => { model => 'adaptive_peak', source_event => 'month-end-predictive' },
     'month-end-predictive' => { model => 'predictive_peak', period => 'monthly', day_of_period => -1, duration_days => 7 },
-    'month-end-strategic'  => { model => 'multiplicative_seasonal', period => 'monthly', day_of_period => -1, duration_days => 7 },
+    'month-end-strategic'  => { model => 'multiplicative_seasonal', period => 'monthly', day_of_period => -1, duration_days => 7, fallback_event => 'month-end-predictive' },
     'black-friday'         => { model => 'multiplicative_seasonal', dates => '2025-11-21:2025-11-28, 2026-11-20:2026-11-27' },
     'payday'               => { model => 'multiplicative_seasonal', dates => '2026-11-15', duration_days => 3 },
     'quarter-end'          => { model => 'multiplicative_seasonal', period => 'monthly', day_of_period => -1, duration_days => 3 },
@@ -96,6 +96,11 @@ is_deeply([ sort @{ $cal->{Alternatives} } ], [ 'month-end-predictive', 'month-e
 is_deeply([ map { [ @{$_}{qw(event start end overlapStart overlapEnd)} ] } @{ $cal->{Overlaps} } ],
           [ [ 'black-friday', '2026-11-20', '2026-11-27', '2026-11-24', '2026-11-27' ], [ 'quarter-end', '2026-11-28', '2026-11-30', '2026-11-28', '2026-11-30' ] ],
           'overlaps from the calendar with their own days and the shared days');
+# v10 D-036: an event on the same days that nothing links to this one is a distinct event, so an overlap, marked as on the same dates.
+$cal = UUT::_capacity_plan_calendar('month-end-adaptive', '2026-11-24', '2026-11-30', { %config, 'payroll-close' => { model => 'multiplicative_seasonal', period => 'monthly', day_of_period => -1, duration_days => 7 } });
+is_deeply([ map { [ $_->{event}, $_->{sameDates} // 0 ] } grep { $_->{event} eq 'payroll-close' } @{ $cal->{Overlaps} } ], [ [ 'payroll-close', 1 ] ],
+          'the same dates without a link: an overlap, marked so');
+ok(!grep({ $_ eq 'payroll-close' } @{ $cal->{Alternatives} }), 'and not taken as another model of the event');
 $cal = UUT::_capacity_plan_calendar('payday', '2026-11-16', '2026-11-16', { payday => $config{payday}, x => { dates => '2026-11-17', duration_days => 2 } });
 is_deeply($cal->{Overlaps}, [], 'an event outside the occurrence is not an overlap');
 my @days = UUT::_capacity_plan_event_days($config{payday}, Time::Piece->strptime('2026-11-16', '%Y-%m-%d'), Time::Piece->strptime('2026-11-16', '%Y-%m-%d'));

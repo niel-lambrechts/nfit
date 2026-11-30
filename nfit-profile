@@ -11487,7 +11487,8 @@ sub parse_seasonality_config {
     # 'allow_compounding' has been removed in favour of the more explicit
     # 'interaction_policy = exclusive|combined'. We do NOT support both keys,
     # as mixed semantics are error-prone and undermine auditability.
-    foreach my $section (keys %config_data) {
+    my (@config_errors, %proximity_ignored);
+    foreach my $section (sort keys %config_data) {
         # 1. Deprecation Check (Hard Fail)
         if (exists $config_data{$section}{allow_compounding}) {
             die "[ERROR] Config deprecated: 'allow_compounding' is no longer supported (found in section '$section').\n" .
@@ -11500,18 +11501,49 @@ sub parse_seasonality_config {
             $config_data{$section}{interaction_policy} //= $config_data{$section}{concurrent_interaction};
         }
 
-        # 3. Centralised Defaulting
-        # Ensure the key always exists so downstream code doesn't need '// exclusive'
-        $config_data{$section}{interaction_policy} //= 'exclusive';
-
-        # 4. Input Sanitisation
-        # Handle case variations (Exclusive vs exclusive)
-        $config_data{$section}{interaction_policy} = lc($config_data{$section}{interaction_policy});
-        unless ($config_data{$section}{interaction_policy} =~ /^(exclusive|combined)$/) {
-            warn "[WARN] Invalid interaction_policy in [$section]: '$config_data{$section}{interaction_policy}' (defaulting to 'exclusive')\n";
-            $config_data{$section}{interaction_policy} = 'exclusive';
+        # 3. Input validation (v10 D-031): a setting that sizing reads is either valid or a configuration error,
+        #    never silently replaced by another value. Case variations are accepted.
+        #    The built-in default of interaction_policy is applied after inheritance (D-030), below: a default
+        #    inserted here would hide the [Global] value from every event that sets none of its own.
+        my $cfg = $config_data{$section};
+        if (defined $cfg->{interaction_policy})
+        {
+            $cfg->{interaction_policy} = lc($cfg->{interaction_policy});
+            push @config_errors, "[$section] interaction_policy must be exclusive or combined; '$cfg->{interaction_policy}' is not"
+                unless ($cfg->{interaction_policy} =~ /^(?:exclusive|combined)$/);
+        }
+        if (defined $cfg->{aggregation_method})
+        {
+            $cfg->{aggregation_method} = lc($cfg->{aggregation_method});
+            push @config_errors, "[$section] aggregation_method must be one of median, mean, max, p75; '$cfg->{aggregation_method}' is not"
+                unless ($cfg->{aggregation_method} =~ /^(?:median|mean|max|p75)$/);
+        }
+        if (defined $cfg->{interaction_dampening_factor})
+        {
+            my $d = $cfg->{interaction_dampening_factor};
+            push @config_errors, "[$section] interaction_dampening_factor must be a number from 0 to 1; '$d' is not"
+                unless (looks_like_number($d) && $d !~ /nan|inf/i && $d >= 0 && $d <= 1);
+        }
+        # Proximate event interaction is not implemented in v10 (D-035): the setting is reported, not silently accepted.
+        $proximity_ignored{$section} = 1 if (exists $cfg->{interaction_proximity_days});
+    }
+    die "[ERROR] Seasonality configuration '$filepath':\n" . join('', map { "        $_\n" } @config_errors) if (@config_errors);
+    warn sprintf("[WARN] Seasonality configuration: interaction_proximity_days is not implemented in this version and has no effect (%s).\n",
+                 join(', ', map { "[$_]" } sort keys %proximity_ignored)) if (%proximity_ignored);
+    # A source_event or fallback_event that names no section links to nothing (v10 D-037): the fallback is never taken
+    # and the two are not treated as models of the same event. Reported, so the calendar can be corrected.
+    my @dangling_links;
+    foreach my $section (sort keys %config_data)
+    {
+        foreach my $key (qw(source_event fallback_event))
+        {
+            my $target = $config_data{$section}{$key};
+            push @dangling_links, "[$section] $key = $target"
+                if (defined $target && $target ne '' && !exists $config_data{$target});
         }
     }
+    warn sprintf("[WARN] Seasonality configuration: %s names no configured event, so it has no effect.\n", join('; ', @dangling_links))
+        if (@dangling_links);
 
     # ----------------------------------------------------------------------
     # Resolve inheritance EARLY (centralised): Global defaults + per-event overrides
@@ -11543,6 +11575,10 @@ sub parse_seasonality_config {
 
         # Ensure event name is always available to downstream code.
         $merged{_eventName} = $section;
+
+        # The built-in policy, where neither the event nor [Global] sets one (v10 D-030): applied after the merge,
+        # so that a [Global] value reaches every event that does not set its own.
+        $merged{interaction_policy} //= 'exclusive';
 
         # --- VM Scope Resolution (Phase 3.3) ---
         # Resolve inheritance and reserved keyword handling here.
@@ -12231,15 +12267,20 @@ sub calculate_multiplicative_forecast {
     my $current_event_cfg_copy = { %$event_config, _eventName => $event_name };
     push @active_events, $current_event_cfg_copy;
 
-    # Detect other concurrent events using STRICT overlap detection.
-    # This checks for actual interval intersection with the analysis window,
-    # NOT horizon-expanded discovery ranges.
-    my @detected_concurrent = _detect_concurrent_events_strict(
-        $analysis_start_obj,
-        $analysis_end_obj,
-        $event_name,
-        $full_seasonality_config
-    );
+    # Detect other concurrent events on the occurrence this forecast is for (v10 D-023b): the target the stored
+    # record states (the first occurrence after the data ends), never the analysis window, which lies in the past.
+    # Without a target no overlap is assessed: the analysis window is not put in its place.
+    my $interaction_target = _seasonal_forecast_target($event_config, $today_for_recency, $today_for_recency, 'next occurrence after the data ends');
+    my @detected_concurrent;
+    if ($interaction_target)
+    {
+        my ($target_start, $target_end) = map { Time::Piece->strptime($_, '%Y-%m-%d') } @$interaction_target{qw(target_start target_date)};
+        @detected_concurrent = _detect_concurrent_events_strict($target_start, $target_end, $event_name, $full_seasonality_config);
+    }
+    elsif ($verbose)
+    {
+        print STDERR "  Φ Concurrent Event Interaction: no target occurrence after $today_for_recency->ymd can be established; overlaps not assessed\n";
+    }
 
     my @overlap_event_names;
     my @ignored_overlap_names;
@@ -12247,6 +12288,8 @@ sub calculate_multiplicative_forecast {
     foreach my $detected (@detected_concurrent) {
         my $detected_name = ($detected->{_eventName} // '');
         next if ($detected_name eq '' || $detected_name eq $event_name);
+        # Another model of the same event (linked by source_event or fallback_event, same window): never a second effect.
+        next if ($detected->{_alternative});
         push @overlap_event_names, $detected_name;
 
         if ($primary_interaction_policy eq 'combined') {
@@ -12337,6 +12380,8 @@ sub calculate_multiplicative_forecast {
         # Gather historical data for all active events for this VM.
         foreach my $active_event_cfg (@active_events) {
             my $active_event_name = $active_event_cfg->{_eventName};
+            # An overlapping event applies only to the LPARs of its own scope (v10 D-033).
+            next if ($active_event_name ne $event_name && !_event_applies_to_vm($active_event_cfg, $vm_name));
 
             my @history_for_this_event;
             foreach my $hist_event (@event_history_final) {
@@ -12986,97 +13031,160 @@ sub detect_active_events {
     return sort { ($b->{priority} // 0) <=> ($a->{priority} // 0) } @active_events;
 }
 
-# Find the end of detect_active_events (around line 5940, after the closing brace)
-# and insert this new subroutine:
-
 # ------------------------------------------------------------------------------
-# SUBROUTINE: _detect_concurrent_events_strict
-# PURPOSE:    Detect events that ACTUALLY overlap with a specific analysis window.
-#             Unlike detect_active_events(), this does NOT apply horizon expansion.
-#             Used for accurate concurrent event overlap reporting.
-# ARGUMENTS:
-#   $window_start_obj  - Time::Piece object for analysis window start
-#   $window_end_obj    - Time::Piece object for analysis window end
-#   $primary_event_name - Name of the primary event (excluded from results)
-#   $seasonality_config_href - Full seasonality config hash
-# RETURNS:    List of event config hashrefs that overlap the window
+# SUBROUTINE: _event_windows_between
+# PURPOSE:    The occurrence windows of one event that intersect a span of days (v10 D-032): explicit dates and
+#             ranges; monthly (day_of_period, duration_days, as determine_event_period builds them); weekly
+#             (day_of_week, duration_days); daily (duration_days). Each window is whole UTC days, start and end
+#             inclusive. An occurrence that begins before the span and reaches into it is included. Pure; prints
+#             nothing.
+# ARGUMENTS:  1. event configuration  2. first day of the span  3. last day of the span (Time::Piece)
+# RETURNS:    list of { start, end } (Time::Piece, UTC days), in order of start
 # ------------------------------------------------------------------------------
-sub _detect_concurrent_events_strict {
-    my ($window_start_obj, $window_end_obj, $primary_event_name, $seasonality_config_href) = @_;
-
-    my @overlapping_events;
-    return @overlapping_events unless (
-        defined $window_start_obj && ref($window_start_obj) eq 'Time::Piece' &&
-        defined $window_end_obj   && ref($window_end_obj)   eq 'Time::Piece'
-    );
-
-    # Normalise to UTC day boundaries for consistent comparison
-    my $win_start_epoch = gmtime($window_start_obj->epoch)->truncate(to => 'day')->epoch;
-    my $win_end_epoch   = gmtime($window_end_obj->epoch)->truncate(to => 'day')->epoch;
-
-    foreach my $event_name (keys %{$seasonality_config_href}) {
-        # Skip metadata sections and the primary event itself
-        next if $event_name =~ /^(?:Global|Adaptive)$/i;
-        next if $event_name eq $primary_event_name;
-
-        my $event_config = $seasonality_config_href->{$event_name};
-        my $duration_days = $event_config->{duration_days} // 1;
-
-        # For explicit dates, check each date/range for overlap
-        if (defined $event_config->{dates}) {
-            my @date_ranges = split /\s*,\s*/, $event_config->{dates};
-            foreach my $range (@date_ranges) {
-                $range =~ s/^\s+|\s+$//g;
-
-                my ($evt_start_epoch, $evt_end_epoch);
-
-                if ($range =~ /^(\d{4}-\d{2}-\d{2}):(\d{4}-\d{2}-\d{2})$/) {
-                    # Date range: YYYY-MM-DD:YYYY-MM-DD
-                    my $s = eval { Time::Piece->strptime($1, '%Y-%m-%d')->truncate(to => 'day') };
-                    my $e = eval { Time::Piece->strptime($2, '%Y-%m-%d')->truncate(to => 'day') };
-                    next unless ($s && $e);
-                    $evt_start_epoch = $s->epoch;
-                    $evt_end_epoch   = $e->epoch;
-                }
-                elsif ($range =~ /^(\d{4}-\d{2}-\d{2})$/) {
-                    # Single date: apply duration_days
-                    my $d = eval { Time::Piece->strptime($1, '%Y-%m-%d')->truncate(to => 'day') };
-                    next unless $d;
-                    $evt_start_epoch = $d->epoch;
-                    $evt_end_epoch   = $d->epoch + (($duration_days - 1) * 86400);
-                }
-                else {
-                    next;
-                }
-
-                # Check for interval overlap: NOT (A ends before B starts OR A starts after B ends)
-                if (!($evt_end_epoch < $win_start_epoch || $evt_start_epoch > $win_end_epoch)) {
-                    my $cfg_copy = { %$event_config, _eventName => $event_name };
-                    push @overlapping_events, $cfg_copy;
-                    last;  # One overlap is sufficient to include this event
-                }
+sub _event_windows_between {
+    my ($cfg, $from_obj, $to_obj) = @_;
+    return () unless (ref($cfg) eq 'HASH' && ref($from_obj) eq 'Time::Piece' && ref($to_obj) eq 'Time::Piece');
+    my $day = sub { my ($t) = @_; return Time::Piece->strptime(gmtime($t->epoch)->ymd, '%Y-%m-%d'); };
+    my ($from, $to) = ($day->($from_obj), $day->($to_obj));
+    return () if ($from->epoch > $to->epoch);
+    my %seen;
+    my @windows;
+    my $take = sub
+    {
+        my ($s, $e) = @_;
+        return unless (defined $s && defined $e && $s->epoch <= $e->epoch);
+        return if ($e->epoch < $from->epoch || $s->epoch > $to->epoch);
+        return if ($seen{ $s->ymd . ':' . $e->ymd }++);
+        push @windows, { start => $s, end => $e };
+    };
+    if (defined $cfg->{dates} && $cfg->{dates} =~ /\S/)
+    {
+        my $duration = (looks_like_number($cfg->{duration_days} // '') && $cfg->{duration_days} >= 1) ? int($cfg->{duration_days}) : 1;
+        foreach my $range (split /\s*,\s*/, $cfg->{dates})
+        {
+            $range =~ s/^\s+|\s+$//g;
+            if ($range =~ /^(\d{4}-\d{2}-\d{2}):(\d{4}-\d{2}-\d{2})$/)
+            {
+                my ($s, $e) = map { eval { Time::Piece->strptime($_, '%Y-%m-%d') } } ($1, $2);
+                $take->($s, $e) if ($s && $e);
             }
-        }
-        # For recurring events (monthly/weekly), determine the occurrence relative to the window
-        elsif (defined $event_config->{period}) {
-            # Use the window midpoint to find the relevant occurrence
-            my $midpoint_epoch = int(($win_start_epoch + $win_end_epoch) / 2);
-            my $midpoint_obj = gmtime($midpoint_epoch)->truncate(to => 'day');
-
-            my ($evt_start_obj, $evt_end_obj) = determine_event_period($event_config, $midpoint_obj);
-            next unless (defined $evt_start_obj && defined $evt_end_obj);
-
-            my $evt_start_epoch = $evt_start_obj->epoch;
-            my $evt_end_epoch   = $evt_end_obj->epoch;
-
-            # Check for interval overlap
-            if (!($evt_end_epoch < $win_start_epoch || $evt_start_epoch > $win_end_epoch)) {
-                my $cfg_copy = { %$event_config, _eventName => $event_name };
-                push @overlapping_events, $cfg_copy;
+            elsif ($range =~ /^(\d{4}-\d{2}-\d{2})$/)
+            {
+                my $s = eval { Time::Piece->strptime($1, '%Y-%m-%d') };
+                $take->($s, $s + ($duration - 1) * ONE_DAY) if ($s);
             }
         }
     }
+    elsif (lc($cfg->{period} // '') eq 'monthly')
+    {
+        my $day_of_period = $cfg->{day_of_period} // -1;
+        my $duration = (looks_like_number($cfg->{duration_days} // '') && $cfg->{duration_days} >= 1) ? int($cfg->{duration_days}) : 7;
+        # Every month whose window can reach the span: from the month before it to the month after it.
+        my $month = Time::Piece->strptime(sprintf('%04d-%02d-01', $from->year, $from->mon), '%Y-%m-%d');
+        $month = add_months($month, -1);
+        my $last = add_months(Time::Piece->strptime(sprintf('%04d-%02d-01', $to->year, $to->mon), '%Y-%m-%d'), 1);
+        while ($month->epoch <= $last->epoch)
+        {
+            $take->(_get_recurring_monthly_period($month, $day_of_period, $duration));
+            $month = add_months($month, 1);
+        }
+    }
+    elsif (lc($cfg->{period} // '') eq 'weekly' || lc($cfg->{period} // '') eq 'daily')
+    {
+        my $weekly = (lc($cfg->{period}) eq 'weekly') ? 1 : 0;
+        my $duration = (looks_like_number($cfg->{duration_days} // '') && $cfg->{duration_days} >= 1) ? int($cfg->{duration_days}) : 1;
+        my $dow = $weekly ? _parse_day_of_week($cfg->{day_of_week}) : undef;
+        return () if ($weekly && !defined $dow);
+        # From the first day whose window could still reach the span.
+        my $cursor = $from - ($duration - 1) * ONE_DAY;
+        $cursor = $cursor + ((($dow - $cursor->day_of_week) % 7) * ONE_DAY) if ($weekly);
+        while ($cursor->epoch <= $to->epoch)
+        {
+            $take->($cursor, $cursor + ($duration - 1) * ONE_DAY);
+            $cursor = $cursor + ($weekly ? 7 : 1) * ONE_DAY;
+        }
+    }
+    return sort { $a->{start}->epoch <=> $b->{start}->epoch } @windows;
+}
 
+# Whether an event applies to an LPAR: the VM scope of its configuration (vms, exclude_vms; v10 D-033). Pure.
+sub _event_applies_to_vm {
+    my ($cfg, $vm) = @_;
+    my $scope = (ref($cfg) eq 'HASH') ? $cfg->{_vm_scope_filter} : undef;
+    return 1 unless (ref($scope) eq 'HASH');
+    return 0 if (ref($scope->{include}) eq 'HASH' && %{ $scope->{include} } && !$scope->{include}{$vm});
+    return 0 if (ref($scope->{exclude}) eq 'HASH' && $scope->{exclude}{$vm});
+    return 1;
+}
+
+# Whether two events are configured as models of one business event (v10 D-036): linked, in either direction and
+# through other events, by source_event or fallback_event. Dates alone do not make two events one. Pure.
+sub _events_linked_as_alternatives {
+    my ($config, $first, $second) = @_;
+    return 0 unless (ref($config) eq 'HASH' && defined $first && defined $second);
+    my %next;
+    foreach my $name (keys %$config)
+    {
+        next if ($name =~ /^(?:Global|Adaptive)$/i || ref($config->{$name}) ne 'HASH');
+        foreach my $key (qw(source_event fallback_event))
+        {
+            my $to = $config->{$name}{$key};
+            next unless (defined $to && $to ne '' && ref($config->{$to}) eq 'HASH');
+            push @{ $next{$name} }, $to;
+            push @{ $next{$to} }, $name;
+        }
+    }
+    my %seen = ($first => 1);
+    my @queue = ($first);
+    while (@queue)
+    {
+        my $at = shift @queue;
+        return 1 if ($at eq $second);
+        push @queue, grep { !$seen{$_}++ } @{ $next{$at} // [] };
+    }
+    return 0;
+}
+
+# ------------------------------------------------------------------------------
+# SUBROUTINE: _detect_concurrent_events_strict
+# PURPOSE:    The events whose occurrence windows intersect a window of days (the target occurrence of the
+#             primary event; v10 D-023b). Every occurrence is enumerated (dates, monthly, weekly, daily: D-032)
+#             and kept with its dates. An event with the very same window as the primary that is linked to it
+#             by source_event or fallback_event is another model of the same event: it is marked
+#             _alternative and is never an overlap (D-036). No horizon expansion; no proximity.
+# ARGUMENTS:
+#   $window_start_obj   - Time::Piece: first day of the window
+#   $window_end_obj     - Time::Piece: last day of the window
+#   $primary_event_name - name of the primary event (excluded)
+#   $seasonality_config_href - resolved seasonality configuration
+# RETURNS:    list of event configuration copies, in order of name, each with _eventName, _alternative (0/1)
+#             and _overlaps: [ { start, end, overlapStart, overlapEnd, days } ] (YYYY-MM-DD; days of overlap)
+# ------------------------------------------------------------------------------
+sub _detect_concurrent_events_strict {
+    my ($window_start_obj, $window_end_obj, $primary_event_name, $seasonality_config_href) = @_;
+    my @overlapping_events;
+    return @overlapping_events unless (ref($window_start_obj) eq 'Time::Piece' && ref($window_end_obj) eq 'Time::Piece'
+                                       && ref($seasonality_config_href) eq 'HASH');
+    my ($from, $to) = map { Time::Piece->strptime(gmtime($_->epoch)->ymd, '%Y-%m-%d') } ($window_start_obj, $window_end_obj);
+    foreach my $event_name (sort keys %{$seasonality_config_href}) {
+        next if $event_name =~ /^(?:Global|Adaptive)$/i;
+        next if (defined $primary_event_name && $event_name eq $primary_event_name);
+        my $event_config = $seasonality_config_href->{$event_name};
+        next unless (ref($event_config) eq 'HASH');
+        my @windows = _event_windows_between($event_config, $from, $to);
+        next unless (@windows);
+        my @overlaps = map {
+            my ($s, $e) = ($_->{start}, $_->{end});
+            my $os = ($s->epoch > $from->epoch) ? $s : $from;
+            my $oe = ($e->epoch < $to->epoch) ? $e : $to;
+            { start => $s->ymd, end => $e->ymd, overlapStart => $os->ymd, overlapEnd => $oe->ymd,
+              days => int(($oe->epoch - $os->epoch) / 86400 + 0.5) + 1 }
+        } @windows;
+        my $same = (@overlaps == 1 && $overlaps[0]{start} eq $from->ymd && $overlaps[0]{end} eq $to->ymd) ? 1 : 0;
+        push @overlapping_events, { %$event_config, _eventName => $event_name, _overlaps => \@overlaps,
+            _alternative => (($same && _events_linked_as_alternatives($seasonality_config_href, $primary_event_name, $event_name)) ? 1 : 0),
+            _sameWindow => $same };
+    }
     return @overlapping_events;
 }
 
@@ -32896,25 +33004,31 @@ sub _capacity_plan_event_days
 }
 
 # The configured events on the occurrence's days (P6, P7): { Overlaps => [ { event, start, end,
-# overlapStart, overlapEnd } ], Alternatives => [ events configured on exactly the same days ] }.
+# overlapStart, overlapEnd, sameDates } ], Alternatives => [ other models of this event: the same days, and
+# linked to it by fallback_event or source_event ] }.
 sub _capacity_plan_calendar
 {
     my ($event, $start_ymd, $end_ymd, $config) = @_;
     my %found = (Overlaps => [], Alternatives => []);
     my ($start, $end) = map { eval { Time::Piece->strptime($_ // '', '%Y-%m-%d') } } ($start_ymd, $end_ymd);
     return \%found unless ($start && $end && ref($config) eq 'HASH');
-    foreach my $cfg (sort { ($a->{_eventName} // '') cmp ($b->{_eventName} // '') }
-                     _detect_concurrent_events_strict($start, $end, $event, $config))
+    # The detector's own windows (v10 D-032): every occurrence of the other event that meets the target, with its
+    # dates. Another model of the same event is one with the same window that source_event or fallback_event links
+    # to this one (D-036); an event on the same days without that link is a distinct event and an overlap, and the
+    # plan says that its dates match.
+    foreach my $cfg (_detect_concurrent_events_strict($start, $end, $event, $config))
     {
-        my ($s, $e) = _capacity_plan_event_days($cfg, $start, $end);
-        next unless (defined $s);
-        if ($s eq $start_ymd && $e eq $end_ymd)
+        if ($cfg->{_alternative})
         {
             push @{ $found{Alternatives} }, $cfg->{_eventName};
             next;
         }
-        push @{ $found{Overlaps} }, { event => $cfg->{_eventName}, start => $s, end => $e,
-                                      overlapStart => ($s gt $start_ymd ? $s : $start_ymd), overlapEnd => ($e lt $end_ymd ? $e : $end_ymd) };
+        foreach my $o (@{ $cfg->{_overlaps} // [] })
+        {
+            push @{ $found{Overlaps} }, { event => $cfg->{_eventName}, start => $o->{start}, end => $o->{end},
+                                          overlapStart => $o->{overlapStart}, overlapEnd => $o->{overlapEnd},
+                                          ($cfg->{_sameWindow} ? (sameDates => 1) : ()) };
+        }
     }
     return \%found;
 }
@@ -33304,8 +33418,9 @@ sub _capacity_plan_lines
         my ($o, @pairs) = ($by_overlap{$key}{overlap}, @{ $by_overlap{$key}{rows} });
         my $lpars = (@pairs == @{ $plan->{Rows} } && @pairs > 1) ? sprintf('all %d LPARs analysed', scalar(@pairs))
                   : sprintf('%d LPAR%s (%s)', scalar(@pairs), (@pairs == 1 ? '' : 's'), join(', ', map { $_->[0]{vm} } @pairs));
-        my $head = sprintf('%s (%s) overlaps this occurrence on %s', $o->{event}, $span->($o->{start}, $o->{end}),
-                           $span->($o->{overlapStart}, $o->{overlapEnd}));
+        my $head = sprintf('%s (%s) overlaps this occurrence on %s%s', $o->{event}, $span->($o->{start}, $o->{end}),
+                           $span->($o->{overlapStart}, $o->{overlapEnd}),
+                           ($o->{sameDates} ? ' (the same dates; another model of the same event is linked to it by fallback_event or source_event, and this one is not)' : ''));
         if ($o->{combined})
         {
             push @combined, "$head; combined in this forecast for $lpars.";

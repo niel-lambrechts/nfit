@@ -38,9 +38,10 @@ import profile_demand_test as P
 
 CONFIG = (E.EVENT % ('predictive_peak', P.DATES + ', ' + P.NEXT_DATES, 8, 2, 1)
           + '[ad]\nmodel = adaptive_peak\nsource_event = ev\npriority = 20\nmin_historical_peaks = 2\n'
-          # Another business event over the next occurrence, and another forecast of the same day.
+          # Another business event over the next occurrence, and another forecast of the same day (linked to it by
+          # fallback_event: an event on the same dates that nothing links is a distinct event, v10 D-036).
           + '[bf]\nmodel = multiplicative_seasonal\npriority = 5\ndates = 2026-09-28:2026-10-03\n'
-          + '[alt]\nmodel = predictive_peak\npriority = 1\ndates = 2026-10-01:2026-10-01\n')
+          + '[alt]\nmodel = predictive_peak\npriority = 1\ndates = 2026-10-01:2026-10-01\nfallback_event = ev\n')
 EPS = 0.005
 
 
