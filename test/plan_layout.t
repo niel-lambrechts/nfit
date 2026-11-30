@@ -454,7 +454,7 @@ like($attention[3], qr/^  F2\s+-\s+-\s+-\s+-\s+-  not analysed$/, 'and a frame w
     my $check = sub { my (%in) = @_; return UUT::_cycle_guarantee_check({ current_ent => 2.00, current_vp => 4, demand => 1.50, budget => 0.60, %in }); };
     # 1.50 demand, 60% budget: at 2 VPs the floor is (1.50 - 0.6 x 2) / 0.4 = 0.75; at 4 VPs none is needed.
     is($check->(ent => 0.75, vp => 2)->{status}, 'met', 'guarantee check: a cut at the tier floor of its own VPs is met');
-    like($check->(ent => 0.75, vp => 2)->{text}, qr/^met by the Cycle pair \(guarantee demand 1\.50; 0\.75 entitlement, reach 2\.00 cores; tier limit 60%/, 'and states its figures');
+    like($check->(ent => 0.75, vp => 2)->{text}, qr/^met by the Cycle pair at published precision \(guarantee demand 1\.50; 0\.75 entitlement, reach 2\.00 cores; tier limit 60%/, 'and states its figures');
     is($check->(ent => 0.70, vp => 2)->{status}, 'notMet', 'a cut below that floor is a finding');
     like($check->(ent => 0.70, vp => 2)->{text}, qr/^NOT MET by the Cycle pair, which reduces the configuration: the demand above the entitlement is beyond the tier limit/, 'stated as one');
     is($check->(ent => 0.70, vp => 2, withheld => 1)->{status}, 'exempt', 'unless the borrowing limit is withheld (no competition observed)');

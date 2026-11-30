@@ -84,9 +84,14 @@ $c = cfg("[GLOBAL]\nvios_sizing = combined\nvios_takeover_margin = 0.10\nha_sizi
        . "[v1]\nlpar_type = vios\nvios_sizing = Match_Larger\nvios_takeover_margin = 1.5\n[n1]\nha_sizing = standby_share\nha_sizing = bogus\n");
 is_deeply($c->{global}, { vios_sizing => 'combined', vios_takeover_margin => 0.10, ha_sizing => 'independent' }, '[GLOBAL]: the policy defaults');
 is_deeply($c->{vms}{v1}, { lpar_type => 'vios', vios_sizing => 'match_larger' }, 'vios_sizing read; an invalid margin ignored');
-ok((grep { /vios_takeover_margin must be a fraction from 0 to 1/ } @{ $c->{warnings} }), 'an invalid margin is warned');
+ok((grep { /\[v1\]: vios_takeover_margin must be a fraction from 0 to 1 \(for example 0\.10\); '1\.5' is not/ } @{ $c->{errors} }), 'an invalid margin is an error, with its stanza and value (v10 A4-3)');
 ok((grep { /\[n1\]: ha_sizing must be one of independent, standby_share, standby_fixed; 'bogus' is not/ } @{ $c->{errors} }), 'an invalid ha_sizing is an error');
-ok(!(grep { /vios_takeover_margin/ } @{ $c->{errors} }), 'an invalid setting that is not PowerHA policy stays a warning');
+{
+    my $bad = cfg("[GLOBAL]\nvios_sizing = combind\n[MGSYS:FRAME_B]\nvios_sizing = bigger\n[v1]\nlpar_type = vios\nvios_sizing = match_largest\n");
+    is(scalar(grep { /vios_sizing must be one of combined, match_larger, independent; '\S+' is not/ } @{ $bad->{errors} }), 3,
+       'a misspelt vios_sizing is an error for an LPAR, a managed system and [GLOBAL] alike');
+    ok(!exists $bad->{global}{vios_sizing} && !exists $bad->{vms}{v1}{vios_sizing}, 'and no other mode is stored in its place');
+}
 is($c->{vms}{n1}{ha_sizing}, 'standby_share', 'ha_sizing read');
 
 # --- [DEFAULT] is not [GLOBAL] ----------------------------------------------------

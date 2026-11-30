@@ -341,6 +341,58 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         self.assertNotIn('standbyPolicy', member)                                     # no standby role: no standby allocation
         self.assertNotIn('STANDBY_FIXED', P.standby_row(root)['Flags'])
 
+    def coarse_tree(self, config):
+        """The two frames sampled every 15 minutes: no role can be inferred and no node's own workload can be assessed.
+        A VM configuration file names hanodeA as the standby (supplementary, not timestamped)."""
+        root = tempfile.mkdtemp(prefix='nfit-mgsys-')
+        self.addCleanup(shutil.rmtree, root, True)
+        _, last = H.build(root, True, config)
+        for serial in ('SYSHA1', 'SYSHA2'):
+            path = os.path.join(root, 'stage', serial, '.nfit.cache.data')
+            with open(path) as fh:
+                lines = fh.read().splitlines()
+            kept = [lines[0]] + [line for line in lines[1:] if line[14:16] in ('00', '15', '30', '45')]
+            with open(path, 'w') as fh:
+                fh.write('\n'.join(kept) + '\n')
+        vm_config = os.path.join(root, 'vm-config.csv')
+        with open(vm_config, 'w') as fh:
+            fh.write('hostname,serial,systemtype,procpool_name,procpool_id,entitledcpu,maxcpu\n'
+                     'hanodeA,SYSHA1,PowerHA Standby (ACTIVE),DefaultPool,0,1.5,4\nhanodeB,SYSHA2,PowerHA Primary (ACTIVE),DefaultPool,0,1.5,4\n')
+        return root, last, vm_config
+
+    def test_a_standby_named_only_by_the_vm_configuration_keeps_its_sizing_where_its_workload_is_not_assessed(self):
+        # v10 A4-1: a role from the VM configuration file does not stand in for workload evidence. With ha_role = auto the
+        # fixed standby entitlement is withheld where the node's own workload could not be assessed.
+        root, last, vm_config = self.coarse_tree(FIXED % '0.10')
+        run = P.analyse(root, 'SYSHA1', last, '--config', vm_config)
+        self.assertEqual(run.returncode, 0, run.stderr[-800:])
+        member = P.load(F.outputs(root, 'SYSHA1')['plan'])['members']['hanodeA']
+        proof = member['roleEvidence']
+        self.assertEqual(proof['role']['effective'], 'standby')
+        self.assertIn('supplementary', proof['role']['source'])
+        self.assertFalse(proof['ownWorkload']['assessed'])
+        policy = member['standbyPolicy']
+        self.assertEqual((policy['type'], policy['applied'], policy['notApplied']['kind']), ('fixed', False, 'evidence'))
+        self.assertIn('whether this node carries workload could not be assessed', policy['notApplied']['cause'])
+        self.assertIn('its standby role is not configured (ha_role = standby)', policy['notApplied']['cause'])
+        row = P.standby_row(root)
+        own = member['profiles'][member['planningProfile']]['currentCycle']
+        self.assertEqual((float(row['Cycle EC']), int(row['Cycle VP'])), (float(own['entitlement']), int(own['VPs'])))      # its ordinary pair
+        self.assertGreater(float(row['Cycle EC']), 0.10)
+        self.assertIn('[STANDBY_FIXED_NOT_APPLIED]', row['Flags'])
+        self.assertNotIn('[STANDBY_FIXED]', row['Flags'])
+        self.assertIn('Fixed standby entitlement 0.10 (its managed system\'s default) not applied: whether this node carries workload could not be assessed',
+                      row['Action'])
+
+    def test_a_configured_standby_takes_the_fixed_figure_though_its_workload_is_not_assessed(self):
+        # The customer's own statement of the role (ha_role = standby) is policy: it is applied as before.
+        root, last, vm_config = self.coarse_tree(FIXED % '0.10' + '[hanodeA]\nha_role = standby\n')
+        run = P.analyse(root, 'SYSHA1', last, '--config', vm_config)
+        self.assertEqual(run.returncode, 0, run.stderr[-800:])
+        member = P.load(F.outputs(root, 'SYSHA1')['plan'])['members']['hanodeA']
+        self.assertEqual((member['roleEvidence']['role']['source'], member['standbyPolicy']['applied']), ('configured', True))
+        self.assertEqual(float(P.standby_row(root)['Cycle EC']), 0.10)
+
     def test_a_configured_standby_keeps_the_customers_policy_and_the_mismatch_is_reported(self):
         # ha_role = standby is the customer's statement: the fixed figure is applied where it can be set, and the
         # sustained workload on the node is reported as a mismatch. The settings of the test are set for the node.
