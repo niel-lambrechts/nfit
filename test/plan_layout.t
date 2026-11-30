@@ -23,7 +23,7 @@ my $code = '';
 for my $name (qw(_rationale_assemble _plan_lpar_records _plan_lpar_status_text _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines
                  _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _cycle_frame_attention _cycle_attention_lines
                  _rationale_lpar_split _rationale_lpar_context _rationale_lpar_derived _rationale_lpar_layout _rationale_profiles_path _rationale_align_labels _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_fit_prose
-                 _plan_lpar_summary_blocks _cycle_guarantee_check _assert_budget_invariant _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
+                 _plan_lpar_summary_blocks _cut_population_note _cycle_guarantee_check _assert_budget_invariant _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -472,6 +472,19 @@ like($attention[3], qr/^  F2\s+-\s+-\s+-\s+-\s+-  not analysed$/, 'and a frame w
     is($check->(ent => 0.75, vp => 2, demand => undef)->{status}, 'notEvaluated', 'no recorded demand: not evaluated');
     is($check->(ent => undef, vp => undef)->{status}, 'notEvaluated', 'no published pair: not evaluated');
     is($check->(ent => 0.10, vp => 4, budget => 1.0)->{status}, 'met', 'tier 4: the whole reach may be relied on');
+}
+
+# --- Whose cuts a count speaks of (v10 B9c) --------------------------------------------------
+{
+    my %map = (a => {}, b => { Presence => { left => 1 } }, c => { CoreResults => { RoleResult => { Source => 'VIOS_PAIR' } } },
+               d => { Presence => { left => 1 }, CoreResults => { RoleResult => {} } });
+    my $note = join(' ', map { s/^\s+//r } UUT::_cut_population_note(\%map, [qw(a b c d a)]));
+    is($note, 'Population: 4 LPARs whose own-workload target on the planning profile is below the installed entitlement, among them '
+            . '2 LPARs no longer on the frame (historic records, not a current change: b, d) and 1 LPAR whose published pair is set by a role (VIOS pair or PowerHA: c). '
+            . 'The plan summary counts the reductions published for the LPARs on the frame (Cycle EC against Current EC); the two counts need not agree.',
+       'the population of a count of cuts: each LPAR once, the historic records and the role figures named apart');
+    like(join(' ', UUT::_cut_population_note(\%map, ['a'])), qr/Population: 1 LPAR whose own-workload target on the planning profile is below the installed\s+entitlement\. The plan summary/, 'nothing apart: said plainly');
+    is_deeply([ UUT::_cut_population_note(\%map, []) ], [], 'no cut: no note');
 }
 
 done_testing();
