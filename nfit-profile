@@ -26775,6 +26775,8 @@ sub _store_model_forecast_to_history {
             chain          => $fingerprints_href->{chain},
             engine_version => $fingerprints_href->{engine_version},
             ((($fingerprints_href->{participants} // 'NONE') ne 'NONE') ? (participants => $fingerprints_href->{participants}) : ()),
+            # The observed history the forecast consumed (v10 D-039); absent where none could be verified.
+            ((($fingerprints_href->{dependencies} // 'NONE') ne 'NONE') ? (dependencies => $fingerprints_href->{dependencies}) : ()),
         };
     }
 
@@ -40103,6 +40105,13 @@ sub _should_reprocess_bucket {
     };
     my $event_def_changed = (($stored_fp->{event_def} // '') ne ($current_fp->{event_def} // ''));
     my $participants_changed = (($stored_fp->{participants} // 'NONE') ne ($current_fp->{participants} // 'NONE'));
+    # The observed history consumed (v10 D-039). Verified only where this run could fingerprint it ('NONE' means no
+    # history was found, and establishes nothing either way). A stored result without it was stored before the value
+    # was kept: not established, so made again once. A verified change makes the result again whatever its window.
+    my $current_deps = $current_fp->{dependencies} // 'NONE';
+    my $stored_deps  = $stored_fp->{dependencies};
+    my $dependencies_unrecorded = ($current_deps ne 'NONE' && (!defined $stored_deps || $stored_deps eq 'NONE'));
+    my $dependencies_changed    = ($current_deps ne 'NONE' && !$dependencies_unrecorded && $stored_deps ne $current_deps);
     my $baseline_changed  = do {
         my $stored_bl  = $stored_fp->{baseline_fingerprint} // '';
         my $current_bl = ($baseline_fp_href && ref($baseline_fp_href) eq 'HASH')
@@ -40114,6 +40123,7 @@ sub _should_reprocess_bucket {
         && $current_window_days > 0
         && !$event_def_changed
         && !$participants_changed
+        && !$dependencies_changed
         && !$baseline_changed) {
         return {
             reprocess        => 0,
@@ -40136,9 +40146,12 @@ sub _should_reprocess_bucket {
             $current_fp->{engine_version} // 'unknown');
     }
 
-    # Check Upstream Dependencies
-    if (($stored_fp->{dependencies} // 'NONE') ne ($current_fp->{dependencies} // 'NONE')) {
-        push @diff_reasons, "upstream history inputs changed (backfill or regeneration)";
+    # Check Upstream Dependencies (v10 D-039): the observed history the forecast consumed.
+    if ($dependencies_changed) {
+        push @diff_reasons, "observed history consumed changed (an earlier occurrence of this event or of a combined event was rewritten)";
+    }
+    elsif ($dependencies_unrecorded) {
+        push @diff_reasons, "observed history consumed not recorded with the stored result (stored before it was kept)";
     }
 
     # Phase 5: Check baseline source mode change (L1 <-> history)
@@ -40210,71 +40223,112 @@ sub _should_reprocess_bucket {
 }
 
 # ==============================================================================
-# SUBROUTINE: _resolve_upstream_dependency_fingerprint
-# PURPOSE:    Resolves the fingerprints of the historical inputs required for this anchor date.
-# Performs lightweight JSON reads of the history files to avoid loading full datasets.
-sub _resolve_upstream_dependency_fingerprint {
-    my ($cache_path, $event_cfg, $anchor_date_obj) = @_;
+# SUBROUTINE: _history_observation_digests
+# PURPOSE:    The observed part of every stored event occurrence in a history directory, as a digest each:
+#             { event => { "<periodEndDate>|<month>" => md5 } }. The observed part is what the history generator
+#             measured: periodStartDate, periodEndDate, results and definitions. Everything generated from it is left
+#             out (generatedOn, ModelForecasts, AdaptiveForecast, forecast, scoring, selections and the like), so
+#             that writing a forecast, a score or a selection never changes it (v10 D-039). Each month file is read
+#             once a run, and again only when it has changed (size or time), as when this run rewrites it.
+# ARGUMENTS:  1. history directory (APP_ROOT/history/SERIAL)
+# RETURNS:    hashref as above; {} where the directory holds no month file
+# ==============================================================================
+{
+    my %_observation_digest_cache;      # path => { stamp => 'size:mtime', events => { event => { key => md5 } } }
 
-    return 'NONE' unless ($cache_path && -d $cache_path);
-    require Digest::MD5;
-
-    my @dependency_parts;
-    my $target_month_idx = $anchor_date_obj->mon;
-    my $model_type = $event_cfg->{model} // 'multiplicative_seasonal';
-    my $lookback_days = $event_cfg->{seasonal_lookback_days} // 730;
-
-    # 1. Identify which past months are dependencies
-    #    For multiplicative models, we only care about the same calendar month in prior years.
-    my $is_month_matched = ($model_type eq 'multiplicative_seasonal');
-
-    # Scan back 5 years (or lookback limit) to find relevant history files
-    my $start_year = $anchor_date_obj->year - 5;
-    my $end_year   = $anchor_date_obj->year;
-
-    for my $y ($start_year .. $end_year) {
-        for my $m (1..12) {
-            # Skip future/current
-            my $candidate_str = sprintf("%04d-%02d", $y, $m);
-            my $candidate_date = Time::Piece->strptime($candidate_str, "%Y-%m");
-            next if $candidate_date >= $anchor_date_obj->truncate(to => 'month');
-
-            # Apply Model Logic (Same Month)
-            if ($is_month_matched) {
-                next unless $m == $target_month_idx;
-            }
-
-            # 2. Check if file exists and read its meta fingerprint
-            #    Assumes standard file naming: "$cache_path/$candidate_str.json"
-            #    (Adjust filename pattern if your system uses a prefix)
-            my $file = File::Spec->catfile($cache_path, "$candidate_str.json");
-
-            if (-f $file) {
-                my $fp = 'missing_meta';
-                # Lightweight Read: We only need the top-level structure or specific event key
-                eval {
+    sub _history_observation_digests
+    {
+        my ($history_dir) = @_;
+        require Digest::MD5;
+        my %out;
+        opendir(my $dh, $history_dir) or return {};
+        my @files = sort grep { /^nfit\.hist\.\d{4}-\d{2}\.json$/ } readdir($dh);
+        closedir($dh);
+        my $encoder = JSON->new->utf8->canonical->allow_nonref;
+        foreach my $file (@files)
+        {
+            my $path = File::Spec->catfile($history_dir, $file);
+            my @stat = stat($path);
+            next unless (@stat);
+            my $stamp = "$stat[7]:$stat[9]";
+            my $cached = $_observation_digest_cache{$path};
+            if (!$cached || $cached->{stamp} ne $stamp)
+            {
+                my %events;
+                my $data = eval
+                {
+                    open(my $fh, '<:encoding(utf8)', $path) or die "$!\n";
                     local $/;
-                    open(my $fh, '<', $file) or die $!;
-                    my $json_text = <$fh>;
-                    close $fh;
-                    my $data = decode_json($json_text);
-                    my $evt = $event_cfg->{_eventName};
-
-                    # Grab the stored fingerprint if it exists
-                    # Navigate to: SeasonalEventSnapshots -> {event} -> ModelForecasts -> {model} -> _meta -> fingerprints
-                    my $model_meta = $data->{SeasonalEventSnapshots}{$evt}{ModelForecasts}{$model_type}{'_meta'};
-                    if ($model_meta && ref($model_meta) eq 'HASH' && $model_meta->{fingerprints}) {
-                        # Use the combined fingerprint as the dependency marker
-                        $fp = $model_meta->{fingerprints}{combined} // 'missing_combined';
-                    }
+                    my $text = <$fh>;
+                    close($fh);
+                    JSON->new->allow_nonref->decode($text);
                 };
-                push @dependency_parts, "$candidate_str=$fp";
+                my ($month) = (ref($data) eq 'HASH') ? keys %$data : ();
+                my $snapshots = (defined $month && ref($data->{$month}) eq 'HASH') ? $data->{$month}{SeasonalEventSnapshots} : undef;
+                foreach my $event (ref($snapshots) eq 'HASH' ? keys %$snapshots : ())
+                {
+                    my $snap = $snapshots->{$event};
+                    next unless (ref($snap) eq 'HASH' && defined $snap->{periodEndDate} && ref($snap->{results}) eq 'HASH');
+                    my %observed = map { ($_ => $snap->{$_}) } grep { exists $snap->{$_} } qw(periodStartDate periodEndDate results definitions);
+                    $events{$event}{"$snap->{periodEndDate}|$month"} = Digest::MD5::md5_hex($encoder->encode(\%observed));
+                }
+                $cached = $_observation_digest_cache{$path} = { stamp => $stamp, events => \%events };
+            }
+            foreach my $event (keys %{ $cached->{events} })
+            {
+                $out{$event}{$_} = $cached->{events}{$event}{$_} for keys %{ $cached->{events}{$event} };
             }
         }
+        return \%out;
     }
+}
 
-    return 'NONE' unless @dependency_parts;
-    return Digest::MD5::md5_hex(join("|", @dependency_parts));
+# ==============================================================================
+# SUBROUTINE: _resolve_upstream_dependency_fingerprint
+# PURPOSE:    The fingerprint of the observed history a bucket's forecast consumes (v10 D-039): every stored occurrence
+#             of the event, and of the events combined with it at its target occurrence (their histories enter the
+#             combination), that ended on or before the bucket's anchor day. Read from the history directory the
+#             history locator gives (APP_ROOT/history/SERIAL). Generated forecasts, scores and selections are not
+#             part of it (_history_observation_digests), so storing them does not invalidate the bucket; a later
+#             occurrence, or an edit of the event's future dates, does not change it either (the event definition
+#             has its own fingerprint). The denominators read from daily history have theirs (baseline fingerprint).
+# ARGUMENTS:  1. system cache directory (stage/SERIAL)
+#             2. event name
+#             3. event configuration
+#             4. the whole seasonality configuration (for the combined events), or undef
+#             5. anchor day (Time::Piece)
+# RETURNS:    'deps-1:<md5>'; 'deps-1:verified-empty' where history exists and holds none of these occurrences;
+#             'NONE' only where no history directory is found (nothing can be verified)
+# ==============================================================================
+sub _resolve_upstream_dependency_fingerprint {
+    my ($cache_path, $event_name, $event_cfg, $config, $anchor_date_obj) = @_;
+
+    return 'NONE' unless ($cache_path && defined $event_name && ref($anchor_date_obj) eq 'Time::Piece');
+    my $history_dir = _get_history_dir($cache_path);
+    return 'NONE' unless (-d $history_dir);
+    require Digest::MD5;
+
+    # The events whose occurrences this forecast consumes: the event itself and those combined with it.
+    my %events = ($event_name => 1);
+    if (ref($config) eq 'HASH' && ref($event_cfg) eq 'HASH' && ($event_cfg->{model} // '') eq 'multiplicative_seasonal'
+        && lc($event_cfg->{interaction_policy} // 'exclusive') eq 'combined')
+    {
+        my (undef, @overlapping) = _seasonal_target_overlaps($event_name, $event_cfg, $config, $anchor_date_obj);
+        $events{ $_->{_eventName} } = 1 for grep { lc($_->{interaction_policy} // 'exclusive') eq 'combined' } @overlapping;
+    }
+    my $as_of = $anchor_date_obj->ymd;
+    my $digests = _history_observation_digests($history_dir);
+    my @parts;
+    foreach my $event (sort keys %events)
+    {
+        foreach my $key (sort keys %{ $digests->{$event} // {} })
+        {
+            my ($end) = split(/\|/, $key);
+            next if ($end gt $as_of);
+            push @parts, "$event|$key|$digests->{$event}{$key}";
+        }
+    }
+    return 'deps-1:' . (@parts ? Digest::MD5::md5_hex(join("\n", @parts)) : 'verified-empty');
 }
 
 # ==============================================================================
@@ -40707,7 +40761,9 @@ sub _execute_automatic_seasonal_discovery {
             # If a history month was backfilled/regenerated, its fingerprint will have changed.
             my $dependency_fp = _resolve_upstream_dependency_fingerprint(
                 $current_cache_path,
+                $event_name,
                 $event_cfg,
+                $seasonality_config,
                 $anchor_info->{anchor_date}
             );
 
