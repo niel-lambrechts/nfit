@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : test/censored_fit_test.py
+# PURPOSE  : nfit-forecast's censored path (forecast contract step 3, FCT-2 to FCT-4, D-043):
+#            - each occurrence is judged against its own ceiling: the record's, where it states the ceiling of a
+#              completely measured window, else the configuration timeline's where one ceiling covers the window; a
+#              legacy stored limit alone certifies nothing;
+#            - a value is censored only where its own clipping flag is set and it is at its limit; a set flag with the
+#              value below its limit is withheld; near the limit without a flag the value is observed;
+#            - the sampling interval is recorded, or declared for history before v10; unknown or mixed withholds;
+#            - at least two occurrences below their own limits after cleaning;
+#            - TobitModel takes a limit per observation and the caller's censoring classification, and behaves as
+#              before with one limit;
+#            - where no fit is made the result says why and keeps the engine's estimate as a named diagnostic; no
+#              breakout uplift: the daily series changes neither the forecast nor its interval.
+#            Functions are extracted from nfit-forecast with ast. The model cases need scipy and statsmodels.
+# USAGE    : python3 test/censored_fit_test.py   (NFIT_FORECAST=<path> to test another copy)
+# ==============================================================================
+import ast
+import json
+import os
+import tempfile
+import unittest
+from collections import defaultdict
+from datetime import datetime
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FORECAST = os.environ.get('NFIT_FORECAST') or os.path.abspath(os.path.join(HERE, '..', '..', 'nfit-forecast', 'nfit-forecast'))
+
+try:
+    import numpy as np
+    import pandas as pd
+except ImportError:
+    pd = None
+try:
+    import statsmodels.api as sm
+    from scipy import optimize, stats
+    from scipy.stats import norm
+except ImportError:
+    sm = None
+
+
+def load():
+    if pd is None or not os.path.exists(FORECAST):
+        return None
+    with open(FORECAST, encoding='utf-8') as fh:
+        tree = ast.parse(fh.read())
+    names = {'state_ceiling', 'load_states_timeline', 'timeline_ceiling', 'censored_fit_inputs'}
+    consts = {'CENSORED_NEAR_LIMIT_EPS', 'CENSORING_MECHANISM'}
+    classes = {'TobitModel', 'CLADModel', 'CensoredModelDiagnostics'} if sm is not None else set()
+    methods = {'_censored_timeline_rows', '_censored_fit_withheld', '_censored_projection_model'}
+    nodes = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in names:
+            nodes.append(node)
+        elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in consts for t in node.targets):
+            nodes.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name in classes:
+            nodes.append(node)
+        elif isinstance(node, ast.ClassDef):
+            nodes += [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name in methods]
+    ns = {'pd': pd, 'np': np, 'defaultdict': defaultdict, 'datetime': datetime, 'os': os, 'json': json}
+    if sm is not None:
+        ns.update({'sm': sm, 'optimize': optimize, 'stats': stats, 'norm': norm})
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), FORECAST, 'exec'), ns)
+    return ns if 'censored_fit_inputs' in ns else None
+
+
+NS = load()
+
+
+def obs(date, value, *, start=None, clipped=False, schema='v2', ceiling=4.0, interval=60,
+        source='configuration state of the measured segment', coverage='complete', reason=None):
+    return {'date': date, 'start': start or date, 'clipped': clipped, 'schema': schema, 'response': value,
+            'reason': reason, 'ceiling': ceiling, 'ceiling_source': source, 'window_coverage': coverage,
+            'sampling_interval_s': interval}
+
+
+DATES = ['2026-03-31', '2026-04-30', '2026-05-31', '2026-06-30', '2026-07-31']
+
+
+@unittest.skipUnless(NS, 'nfit-forecast, pandas or numpy unavailable')
+class ObservationRules(unittest.TestCase):
+
+    def inputs(self, observations, timeline=None, declared=None, kept=None):
+        return NS['censored_fit_inputs'](observations, set(kept if kept is not None else [o['date'] for o in observations]),
+                                         timeline or [], declared)
+
+    def test_each_value_against_its_own_ceiling_in_both_directions(self):
+        got = self.inputs([obs(DATES[0], 2.0), obs(DATES[1], 3.98, clipped=True), obs(DATES[2], 3.98, ceiling=6.0),
+                           obs(DATES[3], 5.95, clipped=True, ceiling=6.0), obs(DATES[4], 2.5, ceiling=3.0)])
+        self.assertIsNone(got['reason'])
+        self.assertEqual(got['limits'], [4.0, 4.0, 6.0, 6.0, 3.0])
+        self.assertEqual(got['censored'], [False, True, False, True, False], 'at its own limit and flagged: censored')
+        self.assertEqual(got['below_limit'], 3)
+
+    def test_near_the_limit_without_a_flag_is_observed(self):
+        got = self.inputs([obs(DATES[0], 3.99), obs(DATES[1], 2.0), obs(DATES[2], 2.5)])
+        self.assertEqual(got['censored'], [False, False, False])
+        self.assertEqual(got['below_limit'], 2, 'it is not below its limit either')
+
+    def test_a_flag_with_the_value_below_its_limit_is_withheld(self):
+        got = self.inputs([obs(DATES[0], 3.0, clipped=True), obs(DATES[1], 2.0), obs(DATES[2], 2.5), obs(DATES[3], 2.7)])
+        self.assertEqual(got['withheld'], {'clipping flag set but the value is below its limit': 1})
+        self.assertEqual(got['dates'], DATES[1:4])
+
+    def test_a_legacy_stored_limit_certifies_nothing_without_a_timeline(self):
+        legacy = dict(schema=None, source='limit stored with the occurrence (newest state of its window)', coverage=None)
+        got = self.inputs([obs(d, 2.0 + i / 10, **legacy) for i, d in enumerate(DATES[:3])], declared=60)
+        self.assertEqual(got['withheld'], {'no configuration timeline for the LPAR': 3})
+        self.assertIsNotNone(got['reason'])
+
+    def test_a_legacy_occurrence_is_certified_by_one_ceiling_in_the_timeline(self):
+        legacy = dict(schema=None, source='limit stored with the occurrence (newest state of its window)', coverage=None)
+        timeline = [('2026-01-01', '2026-05-15', 4.0), ('2026-05-16', '2026-12-31', 6.0)]
+        got = self.inputs([obs(DATES[0], 2.0, start='2026-03-25', **legacy), obs(DATES[1], 2.2, start='2026-04-24', **legacy),
+                           obs(DATES[2], 2.4, start='2026-05-10', **legacy), obs(DATES[3], 2.6, start='2026-06-24', **legacy)],
+                          timeline=timeline, declared=60)
+        self.assertEqual(got['limits'], [4.0, 4.0, 6.0])
+        self.assertEqual(got['withheld'], {'ceiling changed inside the occurrence': 1})
+        self.assertEqual((got['interval_s'], got['interval_basis']), (60, 'declared for history before v10'))
+
+    def test_an_old_certified_occurrence_needs_no_timeline(self):
+        got = self.inputs([obs(d, 2.0 + i / 10) for i, d in enumerate(DATES[:3])], timeline=[])
+        self.assertIsNone(got['reason'])
+        self.assertEqual(got['interval_basis'], 'recorded')
+
+    def test_a_partial_window_or_another_source_is_not_certified_by_the_record(self):
+        got = self.inputs([obs(DATES[0], 2.0, coverage='partial'), obs(DATES[1], 2.0, source='other')])
+        self.assertEqual(sum(got['withheld'].values()), 2)
+
+    def test_sampling_interval(self):
+        legacy = dict(schema=None, source='x', coverage=None)
+        timeline = [('2026-01-01', '2026-12-31', 4.0)]
+        rows = [obs(d, 2.0 + i / 10, **legacy) for i, d in enumerate(DATES[:3])]
+        self.assertEqual(self.inputs(rows, timeline=timeline)['withheld'], {'sampling interval unknown': 3}, 'not declared')
+        self.assertIsNone(self.inputs(rows, timeline=timeline, declared=60)['reason'])
+        v2_unknown = [obs(d, 2.0, interval=None) for d in DATES[:3]]
+        self.assertEqual(self.inputs(v2_unknown, declared=60)['withheld'], {'sampling interval unknown': 3},
+                         'a v10 record without its interval is not covered by the declaration')
+        mixed = [obs(DATES[0], 2.0), obs(DATES[1], 2.1, interval=900), obs(DATES[2], 2.2)]
+        self.assertEqual(self.inputs(mixed)['reason'], 'sampling intervals differ across the occurrences')
+
+    def test_two_below_their_own_limits_after_cleaning(self):
+        rows = [obs(DATES[0], 2.0), obs(DATES[1], 3.98, clipped=True), obs(DATES[2], 2.4), obs(DATES[3], 3.99, clipped=True)]
+        got = self.inputs(rows, kept=[DATES[0], DATES[1], DATES[3]])
+        self.assertEqual(got['cleaned'], 1)
+        self.assertEqual(got['reason'], '1 occurrence(s) below their own limit (at least 2 needed)')
+
+    def test_estimates_and_profile_values_never_enter(self):
+        rows = [obs(DATES[0], None, reason='profile percentile in the raw field'),
+                obs(DATES[1], None, reason='no occurrence record (profile value only)')]
+        self.assertEqual(self.inputs(rows)['withheld'],
+                         {'profile percentile in the raw field': 1, 'no occurrence record (profile value only)': 1})
+
+    def test_the_timeline(self):
+        rows = [('2026-02-01', '2026-03-10', 4.0), ('2026-03-12', '2026-12-31', 4.0)]
+        ceiling = NS['timeline_ceiling']
+        self.assertEqual(ceiling(rows, '2026-03-11', '2026-03-11'), (None, 'occurrence not covered by the configuration timeline'))
+        self.assertEqual(ceiling(rows, '2026-01-20', '2026-01-31'), (None, 'occurrence older than the configuration timeline'))
+        self.assertEqual(ceiling(rows, '2026-04-01', '2026-04-07'), (4.0, None))
+        self.assertEqual(NS['state_ceiling']({'capped': 1, 'entitlement': 1.5, 'virtual_cpus': 4}), 1.5)
+        self.assertEqual(NS['state_ceiling']({'capped': 0, 'virtual_cpus': 8, 'pool_cpu': 6}), 6.0)
+        self.assertEqual(NS['state_ceiling']({'capped': 0, 'virtual_cpus': 8}), 8.0, 'unknown pool: the VPs')
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, '.nfit.cache.states')
+            with open(path, 'w') as fh:
+                json.dump({'a': [{'start_epoch': 1772323200, 'end_epoch': 1772928000,
+                                  'metadata': {'capped': 1, 'entitlement': 2}}]}, fh)
+            self.assertEqual(NS['load_states_timeline'](path), {'a': [('2026-03-01', '2026-03-08', 2.0)]})
+            self.assertEqual(NS['load_states_timeline'](os.path.join(folder, 'missing')), {})
+
+
+class Engine:
+    def __init__(self, observations, declared=None):
+        self.censored_observations = {('a', 'P'): observations}
+        self.declared_legacy_interval_s = declared
+        self._states_timeline = {}
+        self.log_messages = []
+
+    def _censored_timeline_rows(self, vm_name):
+        return NS['_censored_timeline_rows'](self, vm_name)
+
+    def _censored_fit_withheld(self, *args):
+        return NS['_censored_fit_withheld'](self, *args)
+
+
+@unittest.skipUnless(NS and sm is not None, 'scipy or statsmodels unavailable')
+class CensoredModel(unittest.TestCase):
+
+    def test_tobit_with_one_limit_per_observation(self):
+        y = np.array([2.0, 2.3, 2.6, 3.98, 2.9, 3.97])
+        X = sm.add_constant(np.arange(len(y)))
+        scalar = NS['TobitModel'](right_censoring_point=4.0).fit(y, X)
+        vector = NS['TobitModel'](right_censoring_point=[4.0] * len(y)).fit(y, X)
+        self.assertTrue(np.allclose(scalar.params, vector.params) and np.isclose(scalar.sigma, vector.sigma),
+                        'equal limits give the scalar fit')
+        given = NS['TobitModel'](right_censoring_point=[4.0] * len(y)).fit(y, X, censored_right=[False, False, False, False, False, False])
+        self.assertFalse(np.isclose(given.sigma, scalar.sigma), 'the caller classification overrides closeness to the limit')
+        changed = NS['TobitModel'](right_censoring_point=[4, 4, 4, 4, 6, 6]).fit(y, X, censored_right=[0, 0, 0, 1, 0, 0])
+        self.assertEqual(changed.right_censoring_point, 6.0, 'the display cap takes the newest limit')
+        result = changed.predict_with_intervals(sm.add_constant([len(y)]), n_obs=len(y))
+        self.assertIn('upper_bound_fitted', result)
+
+    def series(self, dates):
+        return pd.Series([1.0] * len(dates), index=pd.to_datetime(dates), name=('a', 'P'))
+
+    def test_withheld_names_the_reason_and_the_estimate(self):
+        engine = Engine([obs(DATES[0], 3.98, clipped=True), obs(DATES[1], 3.99, clipped=True), obs(DATES[2], 2.0)])
+        result = NS['_censored_projection_model'](engine, self.series(DATES[:3]), {}, {'unclippedPeakEstimate': 4.7})
+        self.assertIsNone(result['forecast'])
+        withheld = result['censoredWithheld']
+        self.assertEqual(withheld['reason'], '1 occurrence(s) below their own limit (at least 2 needed)')
+        self.assertEqual(withheld['heuristicEstimate'], 4.7)
+        self.assertIn('not a fitted result', withheld['heuristicSource'])
+
+    def test_a_fit_and_no_breakout(self):
+        rows = [obs(DATES[0], 2.0), obs(DATES[1], 2.4), obs(DATES[2], 3.98, clipped=True), obs(DATES[3], 2.9),
+                obs(DATES[4], 3.99, clipped=True)]
+        days = pd.date_range('2026-03-01', '2026-07-31', freq='D')
+        daily = pd.Series(np.where(np.arange(len(days)) % 3 == 0, 3.99, 2.0), index=days)
+        without = NS['_censored_projection_model'](Engine(rows), self.series(DATES), {}, {}, daily_peak_series=None)
+        engine = Engine(rows)
+        withdaily = NS['_censored_projection_model'](engine, self.series(DATES), {}, {}, daily_peak_series=daily)
+        self.assertIsNotNone(without['forecast'])
+        self.assertEqual((without['forecast'], without['pi_lower'], without['pi_upper']),
+                         (withdaily['forecast'], withdaily['pi_lower'], withdaily['pi_upper']),
+                         'the daily series changes neither the forecast nor its interval (FCT-4)')
+        meta = withdaily['meta']
+        self.assertEqual(meta['censoredInputs']['censored'], 2)
+        self.assertEqual(meta['censoredInputs']['belowLimit'], 3)
+        self.assertEqual(meta['saturationEvidence']['days'], int((days >= '2026-03-31').sum()), 'evidence with its denominator')
+        self.assertIn('own clipping flag', meta['censoringMechanism'])
+        self.assertFalse(any('BREAKOUT' in line for line in engine.log_messages))
+
+    def test_the_caller_falls_back_to_the_ordinary_forecast(self):
+        with open(FORECAST, encoding='utf-8') as fh:
+            source = fh.read()
+        self.assertIn("if not final_forecast or final_forecast.get('forecast') is None:", source)
+        self.assertIn("final_forecast['censoredWithheld'] = censored_withheld", source)
+
+
+if __name__ == '__main__':
+    unittest.main()
