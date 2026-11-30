@@ -23,6 +23,11 @@
 #            Each is compared with the work area's current history (after its first and repeat passes).
 #            --cache-diff compares, entry by entry, the work area's engine results cache with the one written afresh by
 #            the frame's latest variant E replay (its first pass), for the requests both hold.
+#            --trace reads, without running anything, the work area's first pass (frame-<n>-first.log, the files it
+#            lists) and the frame's latest variant F replay (its first pass, replay.log): for the largest changed
+#            value, the LPAR's published row of that bucket side by side, its forecast and sized figures, and the
+#            lines of that profile's sizing rationale that differ; then, over every bucket with a changed value,
+#            how many published planning pairs (Cycle EC, Cycle VP) moved.
 # OUTPUT   : counts only: by event, model and field (forecast or sized), and by month; numerically unequal values after
 #            normalising numbers written as text; the largest absolute difference; one trace of that cell's record (window,
 #            inputs left out, multiplier basis, the components of that LPAR and profile, which fingerprints differ).
@@ -30,6 +35,7 @@
 #            dev/nfit-redact all the same.
 # USAGE    : dev/seasonal-replay --work <retained work directory> [--frame 1] [--variants A,B,C,D,E,F] | dev/nfit-redact
 #            dev/seasonal-replay --work <retained work directory> [--frame 1] --cache-diff | dev/nfit-redact
+#            dev/seasonal-replay --work <retained work directory> [--frame 1] --trace [--full] | dev/nfit-redact
 # ==============================================================================
 import argparse
 import collections
@@ -254,12 +260,192 @@ def cache_diff(work, frame, n):
             print('    %s: %s -> %s (%d)' % (label, va[:60], vb[:60], count))
 
 
+ROW_FIELDS = ('Planning Profile', 'Tier', 'Hint', 'Pattern', 'Pressure', 'Pressure Detail', 'Current EC', 'Current VP',
+              'Cycle EC', 'Cycle VP', 'Target EC', 'Target VP', 'Action', 'Flags', 'P99 PhysC')
+LEGACY_TITLES = {'NFIT - ENT': 'Cycle EC', 'NFIT - VCPU': 'Cycle VP', 'Current - ENT': 'Current EC', 'Current - VCPU': 'Current VP',
+                 'TIER': 'Tier', 'PressureDetail': 'Pressure Detail', 'NFIT - Action': 'Action', 'VM_Comments': 'Flags'}
+
+
+def run_outputs(log):
+    """The CSV files and the rationale log a run lists at its end (paths stay private: never printed)."""
+    csvs, rationale, section = [], None, None
+    for line in log.read_text(errors='replace').splitlines():
+        s = line.strip()
+        if s.endswith('CSV reports'):
+            section = 'csv'
+        elif s.endswith('Rationale'):
+            section = 'log'
+        elif s.startswith('\u21b3') and section:
+            path = s.lstrip('\u21b3').strip()
+            if section == 'csv' and path.endswith('.csv'):
+                csvs.append(Path(path))
+            elif section == 'log' and path.endswith('.log'):
+                rationale = Path(path)
+        elif s and not s.startswith('\u21b3'):
+            section = None
+    return csvs, rationale
+
+
+def csv_rows(paths, events):
+    """{(event, bucket): {vm: row}} of the seasonal CSVs, with columns under their published titles."""
+    import csv
+    pattern = re.compile(r'\.(%s)\.(\d{4}-\d{2})\.\d{8}(?:-\d+)?\.csv$' % '|'.join(re.escape(e) for e in sorted(events, key=len, reverse=True)))
+    out = {}
+    for path in paths:
+        m = pattern.search(path.name)
+        if not m or not path.is_file():
+            continue
+        with path.open(newline='', errors='replace') as fh:
+            rows = list(csv.reader(fh))
+        if not rows:
+            continue
+        header = [LEGACY_TITLES.get(h, h) for h in rows[0]]
+        if 'VM' not in header:
+            continue
+        table = {}
+        for row in rows[1:]:
+            rec = dict(zip(header, row))
+            if rec.get('VM'):
+                table[rec['VM']] = rec
+        out[(m.group(1), m.group(2))] = table
+    return out
+
+
+def rationale_block(path, event, window_end, vm, profile):
+    """The lines of one profile's block for one LPAR in the rationale section of an event whose analysis window ends
+    on window_end; (lines, sections found)."""
+    if path is None or not path.is_file():
+        return None, 0
+    lines = path.read_text(errors='replace').splitlines()
+    starts = [i for i, l in enumerate(lines) if l.startswith('# Seasonal Event Configuration:')] + [len(lines)]
+    chosen, found = None, 0
+    for a, b in zip(starts, starts[1:]):
+        if lines[a].split(':', 1)[1].strip() != event:
+            continue
+        window = next((l for l in lines[a:min(b, a + 60)] if 'Analysis Window' in l), '')
+        if re.search(r'to %s\b' % re.escape(window_end), window):
+            found += 1
+            chosen = (a, b)
+    if not chosen:
+        return None, found
+    section = lines[chosen[0]:chosen[1]]
+    vm_at = [i for i, l in enumerate(section) if l.startswith('# Rationale for VM:')] + [len(section)]
+    block = None
+    for a, b in zip(vm_at, vm_at[1:]):
+        if section[a].split(':', 1)[1].strip() == vm:
+            block = section[a:b]
+            break
+    if block is None:
+        return None, found
+    heads = [i for i, l in enumerate(block) if 'Profile Processed' in l]
+    for n, i in enumerate(heads):
+        if re.search(r'(^|[^A-Za-z0-9-])%s($|[^A-Za-z0-9-])' % re.escape(profile), block[i].split(':', 1)[-1]):
+            start = i - 1 if i > 0 and block[i - 1].startswith('====') else i
+            end = (heads[n + 1] - 1) if n + 1 < len(heads) else len(block)
+            if n + 1 < len(heads) and not block[end].startswith('===='):
+                end += 1
+            return block[start:end], found
+    return None, found
+
+
+def trace(work, frame, n, full):
+    """The largest changed value of the latest variant F replay, reconciled from the retained outputs; and the
+    published planning pairs that moved."""
+    import difflib
+    replays = sorted(work.glob('replay-F-frame%d-*' % n))
+    if not replays:
+        fail('No variant F replay of this frame to trace.')
+    replay = replays[-1]
+    reference, ref_records = figures(work / 'history' / frame)
+    replayed, rep_records = figures(replay / 'history' / frame)
+    changed = []
+    for k in reference.keys() & replayed.keys():
+        a, b = number(reference[k]), number(replayed[k])
+        if isinstance(a, float) and isinstance(b, float) and abs(a - b) > 1e-9:
+            changed.append((abs(a - b), k))
+    if not changed:
+        print('No changed value between the work area and the variant F replay.')
+        return
+    changed.sort(reverse=True)
+    month, event, model, vm, profile, field = changed[0][1]
+    name = lambda text: re.sub(r'(?<![A-Za-z0-9_.-])%s(?![A-Za-z0-9_.-])' % re.escape(vm), 'vm#1', text)
+    old_log, new_log = work / ('frame-%d-first.log' % n), replay / 'replay.log'
+    old_csvs, old_rationale = run_outputs(old_log)
+    new_csvs, new_rationale = run_outputs(new_log)
+    events = {k[1] for _, k in changed} | {k[1] for k in reference}
+    old_rows, new_rows = csv_rows(old_csvs, events), csv_rows(new_csvs, events)
+    print('Largest changed value: %s %s %s vm#1 %s %s: %s -> %s'
+          % (month, event, model, profile, field, reference[changed[0][1]], replayed[changed[0][1]]))
+    print('  outputs found: first pass %d seasonal CSVs, rationale %s; variant F pass 1 %d seasonal CSVs, rationale %s'
+          % (len(old_rows), 'yes' if old_rationale and old_rationale.is_file() else 'no',
+             len(new_rows), 'yes' if new_rationale and new_rationale.is_file() else 'no'))
+    old_row = old_rows.get((event, month), {}).get(vm, {})
+    new_row = new_rows.get((event, month), {}).get(vm, {})
+    print('\n  %-28s %-24s %s' % ('Published row (CSV)', 'first pass (old)', 'variant F (corrected)'))
+    for col in ROW_FIELDS + ('%s EC' % profile, '%s VP' % profile):
+        a, b = old_row.get(col, '-'), new_row.get(col, '-')
+        print('  %-28s %-24s %s%s' % (col, name(a)[:24], name(b), '' if a == b else '   <- changed'))
+    print('\n  %-28s %-24s %s' % ('Stored record (history)', 'first pass (old)', 'variant F (corrected)'))
+    planning = new_row.get('Planning Profile') or old_row.get('Planning Profile')
+    for prof in [profile] + ([planning] if planning and planning != profile else []):
+        for fld in ('forecast', 'sized'):
+            key = (month, event, model, vm, prof, fld)
+            print('  %-28s %-24s %s' % ('%s %s' % (prof, fld), reference.get(key, '-'), replayed.get(key, '-')))
+    meta = (ref_records.get((month, event, model)) or {}).get('_meta') or {}
+    context = meta.get('AnalysisContext') or {}
+    window_end = str(context.get('analysis_end') or context.get('end') or month)[:10]
+    old_block, old_found = rationale_block(old_rationale, event, window_end, vm, profile)
+    new_block, new_found = rationale_block(new_rationale, event, window_end, vm, profile)
+    print('\n  Sizing rationale of %s (section ending %s: first pass %d found, variant F %d found)'
+          % (profile, window_end, old_found, new_found))
+    if old_block is None or new_block is None:
+        print('    the block was not found in %s' % ' and '.join(x for x, b in (('the first pass', old_block), ('variant F', new_block)) if b is None))
+    else:
+        diff = [l for l in difflib.unified_diff(old_block, new_block, 'first pass (old)', 'variant F (corrected)', n=0, lineterm='')]
+        print('    lines that differ (%d of %d):' % (sum(1 for l in diff if l[:1] in '+-' and l[:3] not in ('---', '+++')), len(new_block)))
+        for l in diff:
+            if not l.startswith('@@'):
+                print('    ' + name(l))
+        if full:
+            for title, block in (('first pass (old)', old_block), ('variant F (corrected)', new_block)):
+                print('\n    --- full block, %s ---' % title)
+                for l in block:
+                    print('    ' + name(l))
+    # Every bucket with a changed value: the published planning pairs that moved.
+    buckets = sorted({(k[1], k[0]) for _, k in changed})
+    total = moved = action = rows_missing = 0
+    planning_cells = 0
+    print('\n  Published planning pairs (Cycle EC, Cycle VP) in the buckets with a changed value:')
+    for ev, mo in buckets:
+        a, b = old_rows.get((ev, mo)), new_rows.get((ev, mo))
+        if a is None or b is None:
+            rows_missing += 1
+            print('    %-28s %s  CSV missing (%s)' % (ev, mo, 'first pass' if a is None else 'variant F'))
+            continue
+        common = a.keys() & b.keys()
+        m = sum(1 for v in common if (a[v].get('Cycle EC'), a[v].get('Cycle VP')) != (b[v].get('Cycle EC'), b[v].get('Cycle VP')))
+        act = sum(1 for v in common if a[v].get('Action') != b[v].get('Action'))
+        cells = [k for _, k in changed if (k[1], k[0]) == (ev, mo)]
+        plan = sum(1 for k in cells if b.get(k[3], {}).get('Planning Profile') == k[4])
+        total += len(common)
+        moved += m
+        action += act
+        planning_cells += plan
+        print('    %-28s %s  LPARs %4d; pairs moved %3d; actions changed %3d; changed values %3d, of which on the planning profile %3d'
+              % (ev, mo, len(common), m, act, len(cells), plan))
+    print('  in all: %d changed values; %d of them on the LPAR\'s planning profile; %d published planning pairs moved of %d; '
+          '%d actions changed%s' % (len(changed), planning_cells, moved, total, action,
+                                   ('; %d buckets without both CSVs' % rows_missing) if rows_missing else ''))
+
+
 def main():
     parser = argparse.ArgumentParser(description='Replay one frame\'s seasonal pass of a retained staged-cycle work area.')
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--frame', type=int, default=1)
     parser.add_argument('--variants', default='A,B,C')
     parser.add_argument('--cache-diff', action='store_true')
+    parser.add_argument('--trace', action='store_true')
+    parser.add_argument('--full', action='store_true')
     args = parser.parse_args()
     work = args.work.expanduser().resolve()
     if not (work / 'frames.json').is_file() or not (work / 'first.json').is_file():
@@ -270,6 +456,9 @@ def main():
     frame = frames[args.frame - 1]
     if args.cache_diff:
         cache_diff(work, frame, args.frame)
+        return
+    if args.trace:
+        trace(work, frame, args.frame, args.full)
         return
     variants = [v.strip().upper() for v in args.variants.split(',') if v.strip()]
     if not variants or set(variants) - {'A', 'B', 'C', 'D', 'E', 'F'}:
