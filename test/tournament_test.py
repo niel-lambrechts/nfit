@@ -720,12 +720,16 @@ class EndToEndTests(unittest.TestCase):
         part = scoring['participation']
         self.assertEqual(part['holt_event']['status'], 'participates')
         self.assertEqual({m: part[m]['status'] for m in ('predictive_peak', 'multiplicative_seasonal', 'event_multiplier', 'holt')},
-                         {'predictive_peak': 'participates', 'multiplicative_seasonal': 'participates',
+                         {'predictive_peak': 'participates', 'multiplicative_seasonal': 'withheld',
                           'event_multiplier': 'participates', 'holt': 'withheld'})
+        # September holds two occurrences: the multiplicative record is their median, each forecast from its own
+        # origin, and is kept as a report (D-034).
+        self.assertEqual(part['multiplicative_seasonal']['reason'],
+                         'aggregate of 2 occurrences forecast from different origins: a report, not a candidate (D-034)')
         # The ledger: the target is the October value on the profile basis, 1.3 B, for the admitted models only.
         first = self.ledger_content()
         models = first['scores']['vmS'][P.PROFILE]['ad']['models']
-        self.assertEqual(sorted(m for m in models if not m.endswith('_event')), ['event_multiplier', 'multiplicative_seasonal', 'predictive_peak'])
+        self.assertEqual(sorted(m for m in models if not m.endswith('_event')), ['event_multiplier', 'predictive_peak'])
         self.assertIn('holt_event', models)
         entry = models['predictive_peak']['monthly_scores']['2026-09']
         self.assertAlmostEqual(entry['target'], 1.3 * case.values['vmS'][P.PROFILE], places=3)
@@ -759,8 +763,8 @@ class EndToEndTests(unittest.TestCase):
         self.run_forecast('--seasonal-event', 'ad', '--tournament', '--force-rescore')
         after = self.ledger_content()
         models = after['scores']['vmS'][P.PROFILE]['ad']['models']
-        self.assertEqual(sorted(m for m in models if not m.endswith('_event')), ['event_multiplier', 'multiplicative_seasonal'])
-        self.assertEqual(models['multiplicative_seasonal'], first['scores']['vmS'][P.PROFILE]['ad']['models']['multiplicative_seasonal'])
+        self.assertEqual(sorted(m for m in models if not m.endswith('_event')), ['event_multiplier'])
+        self.assertEqual(models['event_multiplier'], first['scores']['vmS'][P.PROFILE]['ad']['models']['event_multiplier'])
 
 
 if __name__ == '__main__':

@@ -12,7 +12,12 @@
 #              live selection is for the occurrence the run resolved, not a majority of stored candidates;
 #            - CA-4: a candidate is scored only against an occurrence measured on its own definitions: those the
 #              occurrence states (v10), else those the model records stored with it agree on; otherwise withheld;
-#            - CA-5: a negative demand and an unsupported semantics version are withheld, with their reasons.
+#            - CA-5: a negative demand and an unsupported semantics version are withheld, with their reasons;
+#            - D-034: a record aggregating several occurrences, each forecast from its own origin, is a report, not a
+#              candidate;
+#            - D-023: a combination scenario (outcome A) competes for the primary occurrence under the model's own name,
+#              its ledger contribution states the scenario; B and C compete as the primary's own forecast; the
+#              selection carries the chosen candidate's combination and the pair's assessment.
 #            Uses the fixtures and loader of test/tournament_test.py.
 # USAGE    : python3 test/candidate_admission_test.py   (NFIT_FORECAST=<path> to test another copy)
 # ==============================================================================
@@ -85,6 +90,69 @@ class Definitions(unittest.TestCase):
         target['definitions'] = {'profile_definitions': 'flags-1:p1', 'exclusion_definitions': 'x9'}
         t = T['tournament_candidates'](raw, '2026-09', 'ad', 'ev')
         self.assertEqual(sorted(t['admitted']), ['other'], 'the candidate made on the exclusions in force then is scored')
+
+
+def combined(record, vm, outcome, **extra):
+    """Adds a D-023 combination assessment to a record's LPAR (as nfit-profile stores it under components)."""
+    combination = {'outcome': outcome, 'participants': [{'event': 'ev'}, {'event': 'fy'}], **extra}
+    record[vm].setdefault('components', {})[P1] = {'seasonal_multiplier': 1.2, 'combination': combination}
+    return record
+
+
+@unittest.skipUnless(T, 'nfit-forecast source with the tournament block not found')
+class AggregatesAndCombinations(unittest.TestCase):
+
+    def raw(self, **records):
+        values = {'vmA': {P1: 2.0}, 'vmB': {P1: 1.0}}
+        own = {'eventName': 'ev', 'periodEndDate': '2026-09-12', 'generatedOn': '2026-09-13T00:00:00',
+               'results': {'HistoricPeak': values}, 'ModelForecasts': dict(records)}
+        return history(m2026_09={'ev': own}, m2026_10={'ev': occurrence('2026-10-01', '2026-10-02', values)})
+
+    def test_a_bucket_aggregate_is_a_report(self):
+        # nfit-profile's aggregating path states the record's scope; the bucket's count describes the month.
+        bucket = perl('2026-09-12', names='2026-10-02', basis=AHEAD, vmA={P1: 2.0})
+        bucket['_meta']['semantics'].update({'pair': 'not-corresponding', 'forecastScope': 'median of 4 occurrences'})
+        bucket['_meta']['AnalysisContext']['bucket_occurrence_count'] = 4
+        single = perl('2026-09-12', names='2026-10-02', basis=AHEAD, vmA={P1: 2.0})
+        single['_meta']['AnalysisContext']['bucket_occurrence_count'] = 4          # in the same bucket, not an aggregate
+        t = T['tournament_candidates'](self.raw(multiplicative_seasonal=bucket, single=single), '2026-09', 'ad', 'ev')
+        self.assertEqual(t['models']['multiplicative_seasonal']['reason'],
+                         'aggregate of 4 occurrences forecast from different origins: a report, not a candidate (D-034)')
+        self.assertEqual(sorted(t['admitted']), ['single'])
+
+    def test_a_scenario_competes_and_says_so_in_the_ledger(self):
+        record = combined(perl('2026-09-12', names='2026-10-02', basis=AHEAD, vmA={P1: 2.4}, vmB={P1: 1.2}), 'vmA', 'A',
+                          ratios={'ev': 1.2, 'fy': 1.1}, dampening=0.9, label='Combination scenario')
+        combined(record, 'vmB', 'C', reason='not every participant has its minimum')
+        raw = self.raw(multiplicative_seasonal=record, pp=perl('2026-09-12', names='2026-10-02', basis=AHEAD, vmA={P1: 2.0}))
+        t = T['tournament_candidates'](raw, '2026-09', 'ad', 'ev')
+        self.assertEqual(t['admitted']['multiplicative_seasonal'], {'vmA': {P1: 2.4}, 'vmB': {P1: 1.2}},
+                         'the scenario and the primary-only forecast both compete for the primary occurrence')
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = T['ScoreLedger'](folder)
+            for vm in ('vmA', 'vmB'):
+                combination = t['combinationsAdmitted']['multiplicative_seasonal'].get((vm, P1))
+                ledger.record_observation(vm, P1, 'ad', 'multiplicative_seasonal', 2.0, 2.0, 0.95, '2026-09',
+                                          target_detail=t['targets'][(vm, P1)], scenario=T['combination_scenario'](combination))
+            scores = ledger.load()['scores']
+            entry = lambda vm: scores[vm][P1]['ad']['models']['multiplicative_seasonal']['monthly_scores']['2026-09']
+            self.assertEqual(entry('vmA')['scenario'], {'outcome': 'A', 'participants': ['ev', 'fy'], 'ratios': {'ev': 1.2, 'fy': 1.1}, 'dampening': 0.9})
+            self.assertNotIn('scenario', entry('vmB'), 'C: the primary event alone')
+
+    def test_the_selection_carries_the_combination(self):
+        record = combined(perl('2026-09-12', names='2026-10-02', basis=AHEAD, vmA={P1: 2.4}), 'vmA', 'A', label='Combination scenario')
+        raw = self.raw(multiplicative_seasonal=record, pp=perl('2026-09-12', names='2026-10-02', basis=AHEAD, vmA={P1: 2.0}))
+        del raw['2026-10']
+        pool = T['tournament_live_pool'](raw, 'ad', 'ev')
+        self.assertEqual(pool['combinations']['vmA'][P1]['multiplicative_seasonal']['outcome'], 'A')
+        pick = lambda name: (lambda vm, p, names, penalty: {'selection_mode': 'tournament', 'chosen_model': name})
+        got = T['resolve_pool_selections'](pool, pick('multiplicative_seasonal'))['vmA'][P1]['resolved']
+        self.assertEqual((got['forecast'], got['combination']['chosen']['outcome']), (2.4, 'A'), 'the scenario chosen: applied')
+        got = T['resolve_pool_selections'](pool, pick('pp'))['vmA'][P1]['resolved']
+        self.assertIsNone(got['combination']['chosen'], 'another forecast chosen: the scenario is not applied')
+        self.assertEqual(got['combination']['assessed']['outcome'], 'A', 'the pair\'s assessment still travels')
+        median = T['resolve_pool_selections'](pool, lambda vm, p, names, penalty: {'selection_mode': 'bootstrap', 'chosen_model': 'ensemble_median'})
+        self.assertIsNone(median['vmA'][P1]['resolved']['combination']['chosen'], 'a median is no scenario')
 
 
 @unittest.skipUnless(T, 'nfit-forecast source with the tournament block not found')
