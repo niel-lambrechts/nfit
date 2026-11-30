@@ -24,7 +24,7 @@ close $fh;
 my $code = "package UUT;\nuse JSON ();\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(sum sum0 min max);\nuse Time::Piece; use Time::Seconds;\nuse JSON::PP;\n"
          . "our (\$FLOAT_EPSILON, \$DEFAULT_PERCENTILE, \$MANDATORY_PEAK_PROFILE_FOR_HINT) = (1e-9, 95, 'P-99W1');\n";
 for my $name (qw(_assemble_seasonal_snapshot clean_perc_label _safe_dig _occurrence_sampling_interval _annotate_occurrence_cadence
-                 _occurrence_window_partial _expand_date_range))
+                 _occurrence_window_partial _expand_date_range _profile_definitions_fingerprint _exclusion_definitions_fingerprint))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -59,6 +59,11 @@ my %occurrence = map { ($_->{vm} => $_) } @{ $snapshot->{results}{OccurrencePeak
 
 # --- The window, the states and the ceiling (D-041, D-042) -------------------------------------------
 is(($snapshot->{results}{PeakValue} // $snapshot->{results}{HistoricPeak})->{split}{P}, 2.0, 'the stored value is the newest state\'s (as before)');
+# --- The definitions the observed values were measured on (CA-4) ------------------------------------
+is_deeply($snapshot->{definitions}, { profile_definitions => UUT::_profile_definitions_fingerprint([ { name => 'P', flags => '-p 50 -w 15' } ]),
+                                      exclusion_definitions => 'NONE' },
+          'the snapshot states the profile and exclusion definitions, as the model records do');
+like($snapshot->{definitions}{profile_definitions}, qr/^flags-1:[0-9a-f]{32}$/, 'in the current fingerprint scheme');
 is_deeply([ @{ $occurrence{split} }{qw(window_coverage measured_start measured_end states_in_window)} ], [ 'partial', '2026-09-27', '2026-09-30', 2 ],
           'a window across a configuration change: partial, with the segment measured and the states in it');
 is_deeply($occurrence{split}{ceilings_in_window}, [ 4 ], 'equal ceilings do not make it complete');

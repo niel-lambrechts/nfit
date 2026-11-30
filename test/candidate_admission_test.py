@@ -10,6 +10,8 @@
 #            - CA-3: a target is identified by its start and end; scoring uses the occurrence the candidates name,
 #              and a candidate with a later origin or another target does not move it (others are reported pending);
 #              live selection is for the occurrence the run resolved, not a majority of stored candidates;
+#            - CA-4: a candidate is scored only against an occurrence measured on its own definitions: those the
+#              occurrence states (v10), else those the model records stored with it agree on; otherwise withheld;
 #            - CA-5: a negative demand and an unsupported semantics version are withheld, with their reasons.
 #            Uses the fixtures and loader of test/tournament_test.py.
 # USAGE    : python3 test/candidate_admission_test.py   (NFIT_FORECAST=<path> to test another copy)
@@ -30,8 +32,10 @@ perl, occurrence, history = TT.perl, TT.occurrence, TT.history
 
 
 def zone3(**pairs):
-    """An AdaptiveForecast block: one candidate model with the given pairs (LPAR -> candidate)."""
-    return {'AdaptiveForecast': {'candidates': {'arima': {vm: {P1: cand} for vm, cand in pairs.items()}}}}
+    """An AdaptiveForecast block: one candidate model with the given pairs (LPAR -> candidate), stamped with the
+    definitions it was made on, as nfit-forecast's backfill stamps them."""
+    return {'AdaptiveForecast': {'_meta': {'profile_definitions': 'flags-1:p1', 'exclusion_definitions': 'NONE'},
+                                 'candidates': {'arima': {vm: {P1: cand} for vm, cand in pairs.items()}}}}
 
 
 def candidate(value, data_end='2026-09-12', start='2026-10-01', end='2026-10-02'):
@@ -40,6 +44,47 @@ def candidate(value, data_end='2026-09-12', start='2026-10-01', end='2026-10-02'
     if data_end:
         out['data_end'] = data_end
     return out
+
+
+@unittest.skipUnless(T, 'nfit-forecast source with the tournament block not found')
+class Definitions(unittest.TestCase):
+
+    def raw(self):
+        values = {'vmA': {P1: 2.0}}
+        own = {'eventName': 'ev', 'periodEndDate': '2026-09-12', 'generatedOn': '2026-09-13T00:00:00',
+               'results': {'HistoricPeak': values},
+               'ModelForecasts': {'pp': perl('2026-09-12', names='2026-10-02', basis=AHEAD, vmA={P1: 1.9}),
+                                  'other': perl('2026-09-12', names='2026-10-02', basis=AHEAD, exclusions='x9', vmA={P1: 1.9})}}
+        return history(m2026_09={'ev': own}, m2026_10={'ev': occurrence('2026-10-01', '2026-10-02', values)})
+
+    def test_scored_only_against_its_own_definitions(self):
+        raw = self.raw()
+        t = T['tournament_candidates'](raw, '2026-09', 'ad', 'ev')
+        self.assertEqual(t['target']['definitionsBasis'], 'stated by the occurrence')
+        self.assertEqual(sorted(t['admitted']), ['pp'])
+        self.assertEqual(t['models']['other']['reason'], 'exclusions differ from those the observed occurrence was measured on')
+        self.assertIn('Definitions of the observed occurrence: stated by the occurrence', T['format_tournament_participation']([t]))
+
+    def test_older_occurrences_and_unstated_definitions(self):
+        raw = self.raw()
+        target = raw['2026-10']['SeasonalEventSnapshots']['ev']
+        target.pop('definitions')
+        t = T['tournament_candidates'](raw, '2026-09', 'ad', 'ev')
+        self.assertEqual(t['models']['pp']['reason'], 'the definitions the observed occurrence was measured on are not stated')
+        self.assertEqual(t['admitted'], {})
+        # Before v10: the model records stored with the occurrence, written by the run that measured it.
+        target['ModelForecasts'] = {'m': perl('2026-10-02', vmA={P1: 1.0}), 'n': perl('2026-10-02', vmA={P1: 1.0})}
+        t = T['tournament_candidates'](raw, '2026-09', 'ad', 'ev')
+        self.assertEqual(t['target']['definitionsBasis'], 'stated by the model records stored with the occurrence')
+        self.assertEqual(sorted(t['admitted']), ['pp'])
+        target['ModelForecasts']['n'] = perl('2026-10-02', profiles='flags-1:p2', vmA={P1: 1.0})
+        t = T['tournament_candidates'](raw, '2026-09', 'ad', 'ev')
+        self.assertEqual(t['models']['pp']['reason'], 'the model records stored with the observed occurrence state different definitions')
+        # A historical definition is compared as it was, not against today's configuration: no current setting enters.
+        target['ModelForecasts'] = {}
+        target['definitions'] = {'profile_definitions': 'flags-1:p1', 'exclusion_definitions': 'x9'}
+        t = T['tournament_candidates'](raw, '2026-09', 'ad', 'ev')
+        self.assertEqual(sorted(t['admitted']), ['other'], 'the candidate made on the exclusions in force then is scored')
 
 
 @unittest.skipUnless(T, 'nfit-forecast source with the tournament block not found')

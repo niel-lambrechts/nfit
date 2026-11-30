@@ -70,6 +70,27 @@ def record_of(folder, model):
     return found
 
 
+def definitions_stamp(root):
+    """The definitions stamp the current nfit-profile writes on an event snapshot (CA-4), for the case's own profile file
+    and an event without exclusions (the fixture's seasonality sets none). The profile fingerprint comes from
+    nfit-forecast's copy of nfit-profile's (parity checked in selected_demand_test); None where it is not to hand."""
+    import ast
+    path = os.environ.get('NFIT_FORECAST') or os.path.join(M.REPO, '..', 'nfit-forecast', 'nfit-forecast')
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding='utf-8') as fh:
+        tree = ast.parse(fh.read())
+    wanted = ('PROFILE_DEFINITIONS_SCHEME', 'PROFILE_MEASUREMENT_NAME', 'PROFILE_MISSION_CRITICAL_NAME', 'PROFILE_MEASUREMENT_DEFAULT_FLAGS')
+    nodes = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name == 'profile_definitions_fingerprint')
+             or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in wanted for t in n.targets))]
+    ns = {}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), path, 'exec'), ns)
+    if 'profile_definitions_fingerprint' not in ns:
+        return None
+    return {'profile_definitions': ns['profile_definitions_fingerprint'](os.path.join(root, 'etc', 'nfit.profiles.cfg')),
+            'exclusion_definitions': 'NONE'}
+
+
 class Case:
     """One history: the fixture's months plus the same synthetic earlier occurrence in July and August, sized by the models asked for."""
     template = None
@@ -148,6 +169,10 @@ class Case:
                                   'SeasonalEventSnapshots': {'ev': {'eventName': 'ev', 'periodEndDate': '2026-10-01',
                                                                     'baselinePeriod': {'startDate': '2026-09-23', 'endDate': '2026-09-30'},
                                                                     'generatedOn': '2026-10-02T00:00:00', 'results': later}}}}
+            # Written as the current nfit-profile writes it: with the definitions it was measured on (CA-4).
+            stamp = definitions_stamp(self.root)
+            if stamp:
+                stored['2026-10']['SeasonalEventSnapshots']['ev']['definitions'] = stamp
             with open(os.path.join(self.folder, 'nfit.hist.2026-10.json'), 'w') as fh:
                 json.dump(stored, fh)
         if target_event:

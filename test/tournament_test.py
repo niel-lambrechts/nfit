@@ -108,7 +108,9 @@ def occurrence(start, end, values, clipped=None, stamped=True, form='occurrence'
     if clipped:
         results['ClippingInfo'] = {vm: {p: {'isClipped': 1, 'clippingConfidence': 0.9, 'unmetDemandEstimate': u} for p, u in pu.items()}
                                    for vm, pu in clipped.items()}
-    snapshot = {'eventName': 'ev', 'periodEndDate': end, 'results': results}
+    snapshot = {'eventName': 'ev', 'periodEndDate': end, 'results': results,
+                # The definitions it was measured on, as nfit-profile stamps them (CA-4); the fixture records' defaults.
+                'definitions': {'profile_definitions': 'flags-1:p1', 'exclusion_definitions': 'NONE'}}
     if stamped:
         snapshot['generatedOn'] = end + 'T06:00:00'
     return snapshot
@@ -160,6 +162,7 @@ class ParticipationTests(unittest.TestCase):
     def setUp(self):
         values = {'vmA': {P1: 2.0, P2: 3.0}, 'vmB': {P1: 1.0}}
         zone3 = {'periodEndDate': '2026-09-12', 'AdaptiveForecast': {
+            '_meta': {'profile_definitions': 'flags-1:p1', 'exclusion_definitions': 'NONE'},
             'analysis_windows': {'vmA': {P1: {'start': '2026-06-01', 'end': '2026-09-12'}}},
             'candidates': {
                 # Trained on dense weekly data, output stated as the profile requirement: takes part.
@@ -302,6 +305,7 @@ class ParticipationTests(unittest.TestCase):
     def test_the_selection_pool_admits_only_candidates_made_on_the_runs_definitions(self):
         live_pool = T['tournament_live_pool']
         run = {'profileDefinitions': 'flags-1:p1', 'exclusions': 'NONE'}
+        self.raw['2026-09']['SeasonalEventSnapshots']['ad']['AdaptiveForecast'].pop('_meta')
         pool = live_pool(self.raw, 'ad', 'ev', definitions=run)
         self.assertEqual(pool['definitions'], run)
         # The month's nfit-forecast candidates state no definitions: none of them takes part.
