@@ -34,7 +34,7 @@ def load():
     with open(FORECAST, encoding='utf-8') as fh:
         tree = ast.parse(fh.read())
     names = {'_zone2_number', 'zone1_observations_usable', 'zone1_observed_results', '_iso_day', 'occurrence_window',
-             'occurrence_complete_by', 'event_profile_target'}
+             'occurrence_complete_by', 'event_profile_target', 'occurrence_record', 'occurrence_window_partial'}
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
