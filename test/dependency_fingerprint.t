@@ -9,7 +9,8 @@
 #              do not change it: storing a forecast or a selection never invalidates the bucket;
 #            - 'NONE' only where no history is found; history without these occurrences is 'verified-empty';
 #            - the gate makes a result again when the value changed (whatever its window), once when the stored result
-#              does not record it, and not when it matches; 'NONE' this run establishes nothing either way.
+#              does not record it, and not when it matches; 'NONE' this run establishes nothing either way;
+#            - a result made under earlier seasonal rules is made again; a richer one is kept and says so (v10 D-047).
 # USAGE    : NFIT_PROFILE=./nfit-profile prove test/dependency_fingerprint.t   (from nmon-fit)
 # ==============================================================================
 use strict;
@@ -152,5 +153,19 @@ is($unrecorded->{reprocess}, 1, 'a result stored before the value was kept: made
 like($unrecorded->{reason}, qr/observed history consumed not recorded with the stored result/, 'with the reason');
 my $none_stored = UUT::_compute_bucket_fingerprint($config->{fy}, $exec, 'multiplicative_seasonal', 'NONE', 'NONE', 'NONE');
 unlike(($gate->($none_stored, 'NONE')->{reason} // ''), qr/observed history consumed/, 'no history this run: no dependency verdict either way');
+
+# The seasonal rules version (v10 D-047): a stored result made under earlier rules is made again, though every other
+# fingerprint matches. One with a longer window than this run can give is kept, and says which rules made it.
+my %old_rules = (%$stored_fp, engine_version => '1.0.0');
+my $rules = $gate->(\%old_rules, $current);
+is($rules->{reprocess}, 1, 'made under earlier seasonal rules: made again');
+like($rules->{reason}, qr/engine version changed \(1\.0\.0 -> test\)/, 'with the reason');
+is($rules->{reason_category}, 'rules_changed', 'as a rules change');
+my $richer = $gate->(\%old_rules, $current, 9999);
+is($richer->{reprocess}, 0, 'a richer stored result made under earlier rules: kept (it cannot be made again as rich)');
+like($richer->{reason}, qr/made under seasonal rules 1\.0\.0 \(its peak RunQ basis is uncertain\)/, 'and says which rules made it');
+unlike($gate->($stored_fp, $current, 9999)->{reason}, qr/seasonal rules/, 'a richer result under the current rules: no such note');
+my ($declared) = $src =~ /^my \$SEASONAL_ENGINE_VERSION = '([^']+)';/m;
+isnt($declared // '1.0.0', '1.0.0', 'nfit-profile declares seasonal rules later than those before the peak RunQ fix');
 
 done_testing();
