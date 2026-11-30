@@ -134,6 +134,10 @@ class ForecastHistoryCensusTests(unittest.TestCase):
         self.assertEqual(f['lost (withheld)'], 1)
         self.assertEqual(f['neither'], 1)
 
+    def test_uncovered_observations_have_a_reason(self):
+        # The legacy LPAR's observations are all covered; nothing uncovered in this fixture.
+        self.assertEqual(self.counts.get('stateCoverage', {}), {})
+
     def test_backfill_exposure(self):
         b = self.counts['backfill']
         self.assertEqual(b['occurrences crossing a month end (FCT-1 exposure)'], 1)
