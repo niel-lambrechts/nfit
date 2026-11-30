@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/forecast-history-census
+# PURPOSE  : Research (no change to any file but its own output). Aggregate counts
+#            of the stored history that nfit-forecast reads, for the forecast
+#            contract (ChatGPT, 30 November 2026: FCT-1 to FCT-7, the record-class
+#            matrix and the ceiling-change counts). For every managed system with a
+#            stage and a history:
+#              1. the record classes held, and whether the month states its
+#                 cadence and smoothing basis (Metadata.Derivation);
+#              2. the event snapshots: the observation gate nfit-forecast applies
+#                 (zone1-observation-gate-1), stored start dates, occurrence peaks
+#                 and clipping blocks;
+#              3. the response each observation gives the live censored path, as
+#                 _load_historical_snapshots_from_memory chooses it: a latent
+#                 estimate, a raw daily maximum, a raw field that holds the
+#                 profile value (no daily peak series), a profile value, or a
+#                 profile value raised to its unclipped estimate; and the series
+#                 that mix them;
+#              4. configuration ceilings from .nfit.cache.states (the stagers'
+#                 max_capacity: entitlement when capped, else the lesser of VPs
+#                 and pool size): changes by mechanism and direction;
+#              5. per series: the ceiling of each observation's window (unique,
+#                 spanning a change, unknown), series whose ceiling varies, and
+#                 series where the one stored limit the live path reads (the
+#                 newest) differs from the ceiling of an earlier observation;
+#              6. the series that reach the live censored path (newest
+#                 clippingConfidence at least 0.85) and how many observations
+#                 are below the censoring threshold at the newest limit (today's
+#                 rule) and at each observation's own ceiling on raw maxima only
+#                 (the proposed rule): fits kept, lost and recovered. Today's rule
+#                 is applied to the whole series, before nfit-forecast's outlier
+#                 and regime filters, which can only remove observations: an
+#                 upper bound on its fits;
+#              7. backfill exposure: occurrences whose window crosses a month end
+#                 (FCT-1), and dates where several events' snapshots pool into one
+#                 monthly value (FCT-7), and LPAR-profiles without a daily series.
+#            Counts only: no LPAR, managed system or path is printed. Event and
+#            profile names come from the tracked configuration.
+# INPUT    : <root>/stage/<system>/.nfit.cache.states and
+#            <root>/history/<system>/nfit.hist.YYYY-MM.json (read only)
+# USAGE    : dev/forecast-history-census [--root DIR] [--out FILE] 2>&1 | dev/nfit-redact
+# OUTPUT   : a table on stdout; the same counts as JSON (--out, default
+#            tmp/forecast-history-census.json)
+# ==============================================================================
+import argparse
+import glob
+import json
+import os
+import sys
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta, timezone
+
+CENSORING_CONFIDENCE_THRESHOLD = 0.85     # nfit-forecast: the live censored path
+CENSOR_FRACTION = 0.99                    # Tobit: y >= limit x (1 - 0.01) is censored
+ZONE2_MIN_SEMANTICS_VERSION = 2
+CEILING_TOLERANCE = 0.005
+
+
+def day(text):
+    try:
+        return datetime.strptime(text, '%Y-%m-%d').date()
+    except (TypeError, ValueError):
+        return None
+
+
+def number(value):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result == result else None
+
+
+def observations_usable(snapshot):
+    """zone1-observation-gate-1, as nfit-forecast applies it."""
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get('results'), dict):
+        return False, 'no results'
+    if not snapshot.get('generatedOn'):
+        return False, 'not written by the history generator'
+    if snapshot.get('observationsUnverified'):
+        return False, 'marked unverified'
+    records = snapshot.get('ModelForecasts')
+    for model in ('multiplicative_seasonal', 'recency_decay'):
+        record = records.get(model) if isinstance(records, dict) else None
+        if not isinstance(record, dict):
+            continue
+        semantics = (record.get('_meta') or {}).get('semantics') if isinstance(record.get('_meta'), dict) else None
+        version = number(semantics.get('version')) if isinstance(semantics, dict) else None
+        if version is None or version < ZONE2_MIN_SEMANTICS_VERSION:
+            return False, 'holds a %s record from before the correction' % model
+    return True, ''
+
+
+def ceiling_of(metadata):
+    """The stagers' max_capacity (nfit-stage-nmon and nfit-stage-influxdb _calculate_max_capacity)."""
+    stored = number(metadata.get('max_capacity'))
+    if stored is not None and stored > 0:
+        return stored
+    capped = int(number(metadata.get('capped')) or 0)
+    entitlement = number(metadata.get('entitlement')) or 0.0
+    vps = int(number(metadata.get('virtual_cpus')) or 0)
+    pool = int(number(metadata.get('pool_cpu')) or 0)
+    if capped:
+        return entitlement
+    return float(min(vps, pool)) if pool > 0 and vps > 0 else float(vps)
+
+
+def state_day(epoch):
+    return datetime.fromtimestamp(int(epoch), tz=timezone.utc).date()
+
+
+def load_states(path):
+    """{vm: [(first day, last day, metadata), ...]} in time order."""
+    try:
+        with open(path) as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    timeline = {}
+    for vm, states in (raw or {}).items():
+        rows = []
+        for state in states or []:
+            meta = state.get('metadata') or {}
+            if state.get('start_epoch') is None or state.get('end_epoch') is None:
+                continue
+            rows.append((state_day(state['start_epoch']), state_day(state['end_epoch']), meta))
+        timeline[vm] = sorted(rows, key=lambda r: r[0])
+    return timeline
+
+
+def mechanism(before, after):
+    """What changed between two consecutive configuration states, in the terms of the ceiling."""
+    changes = []
+    capped_before, capped_after = int(number(before.get('capped')) or 0), int(number(after.get('capped')) or 0)
+    if capped_before != capped_after:
+        changes.append('capped/uncapped switch')
+    vp_before, vp_after = number(before.get('virtual_cpus')), number(after.get('virtual_cpus'))
+    if vp_before != vp_after:
+        changes.append('VPs ' + ('up' if (vp_after or 0) > (vp_before or 0) else 'down'))
+    ent_before, ent_after = number(before.get('entitlement')), number(after.get('entitlement'))
+    if ent_before is not None and ent_after is not None and abs(ent_before - ent_after) > CEILING_TOLERANCE:
+        changes.append(('capped' if capped_after else 'uncapped') + ' entitlement ' + ('up' if ent_after > ent_before else 'down'))
+    if before.get('pool_id') != after.get('pool_id'):
+        changes.append('pool membership')
+    if number(before.get('pool_cpu')) != number(after.get('pool_cpu')):
+        changes.append('pool size')
+    if number(before.get('smt')) != number(after.get('smt')):
+        changes.append('SMT')
+    return changes
+
+
+def ceilings_over(timeline, first, last):
+    """The distinct ceilings of the configuration states that cover any day of [first, last]."""
+    if first is None or last is None:
+        return None
+    found = {round(ceiling_of(meta), 2) for start, end, meta in timeline if start <= last and end >= first}
+    return found or None
+
+
+def month_ends_crossed(first, last):
+    """Whether a window starts in one month and ends in a later one (an origin at a month end falls inside it)."""
+    return first is not None and last is not None and (first.year, first.month) != (last.year, last.month)
+
+
+def census(root):
+    out = {
+        'systems': 0,
+        'partitions': Counter(),
+        'snapshots': Counter(),
+        'gate': Counter(),
+        'responses': Counter(),
+        'seriesQuantity': Counter(),
+        'ceilingChanges': Counter(),
+        'ceilingDirection': Counter(),
+        'lpars': Counter(),
+        'observationCeiling': Counter(),
+        'seriesCeiling': Counter(),
+        'censoredPath': Counter(),
+        'censoredFit': Counter(),
+        'backfill': Counter(),
+        'byEvent': defaultdict(Counter),
+    }
+    for history_dir in sorted(glob.glob(os.path.join(root, 'history', '*', ''))):
+        system = os.path.basename(os.path.dirname(history_dir))
+        states_path = os.path.join(root, 'stage', system, '.nfit.cache.states')
+        files = sorted(glob.glob(os.path.join(history_dir, 'nfit.hist.*.json')))
+        if not files:
+            continue
+        out['systems'] += 1
+        timeline = load_states(states_path)
+        if not timeline:
+            out['partitions']['systems without a states timeline'] += 1
+
+        # 4. Ceiling changes, from the configuration timeline.
+        for vm, rows in timeline.items():
+            out['lpars']['with a states timeline'] += 1
+            changed = False
+            for (_, _, before), (_, _, after) in zip(rows, rows[1:]):
+                old, new = ceiling_of(before), ceiling_of(after)
+                for what in mechanism(before, after):
+                    out['ceilingChanges'][what] += 1
+                if abs(old - new) > CEILING_TOLERANCE:
+                    changed = True
+                    out['ceilingDirection']['ceiling up' if new > old else 'ceiling down'] += 1
+                elif mechanism(before, after):
+                    out['ceilingDirection']['configuration change, ceiling unchanged'] += 1
+            if changed:
+                out['lpars']['with at least one ceiling change'] += 1
+
+        history = {}
+        for path in files:
+            try:
+                with open(path) as fh:
+                    history.update(json.load(fh))
+            except (OSError, ValueError):
+                out['partitions']['unreadable partitions'] += 1
+
+        # 1. Record classes and the processing basis of each month.
+        daily_series = set()
+        pooled_dates = defaultdict(set)
+        for month, data in history.items():
+            out['partitions']['months'] += 1
+            derivation = ((data.get('Metadata') or {}).get('Derivation') or {})
+            workload_basis = derivation.get('MonthlyWorkloadAnalysis') or {}
+            out['partitions']['months stating cadence (samplingIntervalsS)' if workload_basis.get('samplingIntervalsS')
+                              else 'months without stated cadence'] += 1
+            out['partitions']['months stating the smoothing basis' if workload_basis.get('smoothingTimeBasis')
+                              else 'months without stated smoothing basis'] += 1
+            for vm, block in (data.get('MonthlyWorkloadAnalysis') or {}).items():
+                out['partitions']['LPAR-months of workload analysis'] += 1
+                if block.get('DailyProfileSeries'):
+                    out['partitions']['LPAR-months with DailyProfileSeries'] += 1
+                    for profile in block['DailyProfileSeries']:
+                        daily_series.add((vm, profile))
+                if block.get('DailyPeakSeries'):
+                    out['partitions']['LPAR-months with DailyPeakSeries'] += 1
+            for event, snap in (data.get('SeasonalEventSnapshots') or {}).items():
+                # Only what nfit-forecast reads as observations pools into its monthly table.
+                if isinstance(snap, dict) and snap.get('periodEndDate') and observations_usable(snap)[0]:
+                    pooled_dates[snap['periodEndDate']].add(event)
+
+        # 2/3/5. Event snapshots, live responses and ceilings, by series (event, LPAR, profile).
+        series = defaultdict(list)
+        occurrences = set()
+        for month, data in sorted(history.items()):
+            for event, snap in (data.get('SeasonalEventSnapshots') or {}).items():
+                if not isinstance(snap, dict):
+                    continue
+                out['snapshots']['event snapshots'] += 1
+                if snap.get('ModelForecasts'):
+                    out['snapshots']['with model forecast records'] += 1
+                if 'results' not in snap:
+                    out['snapshots']['forecast-only (no results)'] += 1
+                    continue
+                usable, why = observations_usable(snap)
+                out['gate']['read as observations' if usable else 'not read: ' + why] += 1
+                if not usable:
+                    continue
+                results = snap['results']
+                end = day(snap.get('periodEndDate'))
+                start = day(snap.get('periodStartDate'))
+                out['snapshots']['with periodStartDate' if start else 'without periodStartDate'] += 1
+                peaks = results.get('PeakValue') or results.get('HistoricPeak') or {}
+                out['snapshots']['key PeakValue' if results.get('PeakValue') else 'key HistoricPeak' if results.get('HistoricPeak') else 'no peak values'] += 1
+                clipping = results.get('ClippingInfo') or {}
+                out['snapshots']['with ClippingInfo' if clipping else 'without ClippingInfo'] += 1
+                occurrence_peaks = results.get('OccurrencePeaks') or []
+                out['snapshots']['with OccurrencePeaks' if occurrence_peaks else 'without OccurrencePeaks'] += 1
+                seen = set()
+                for occ in occurrence_peaks if isinstance(occurrence_peaks, list) else []:
+                    vm, profile = occ.get('vm'), occ.get('profile')
+                    if not vm or not profile or occ.get('occurrence_end') is None or occ.get('raw_peak_value') is None:
+                        continue
+                    first, last = day(occ.get('occurrence_start')), day(occ.get('occurrence_end'))
+                    occurrences.add((event, first, last))
+                    if occ.get('latent_peak_value') is not None:
+                        kind = 'latent estimate (raw + unmet demand)'
+                    elif not occ.get('sample_days_in_window'):
+                        kind = 'raw field holding the profile value (no daily peak series)'
+                    else:
+                        kind = 'raw daily maximum'
+                    raw_ok = bool(occ.get('sample_days_in_window'))
+                    clip = (clipping.get(vm) or {}).get(profile) or {}
+                    series[(event, vm, profile)].append({
+                        'end': last, 'first': first, 'kind': kind, 'raw': number(occ.get('raw_peak_value')) if raw_ok else None,
+                        'response': number(occ.get('latent_peak_value')) if occ.get('latent_peak_value') is not None else number(occ.get('raw_peak_value')),
+                        'limit': number(clip.get('capacityLimit')), 'confidence': number(clip.get('clippingConfidence')), 'snapshotEnd': end})
+                    seen.add((vm, profile))
+                for vm, profiles in peaks.items():
+                    for profile, value in (profiles or {}).items():
+                        if (vm, profile) in seen or number(value) is None:
+                            continue
+                        clip = (clipping.get(vm) or {}).get(profile) or {}
+                        estimate = number(clip.get('unclippedPeakEstimate'))
+                        raised = clip.get('isClipped') == 1 and estimate is not None and estimate > number(value)
+                        series[(event, vm, profile)].append({
+                            'end': end, 'first': start, 'kind': 'profile value raised to its unclipped estimate' if raised else 'profile value',
+                            'raw': None, 'response': estimate if raised else number(value),
+                            'limit': number(clip.get('capacityLimit')), 'confidence': number(clip.get('clippingConfidence')), 'snapshotEnd': end})
+
+        for (event, first, last) in occurrences:
+            out['backfill']['occurrences (event, window)'] += 1
+            if month_ends_crossed(first, last):
+                out['backfill']['occurrences crossing a month end (FCT-1 exposure)'] += 1
+                out['byEvent'][event]['occurrences crossing a month end'] += 1
+            out['byEvent'][event]['occurrences'] += 1
+        for when, events in pooled_dates.items():
+            if len(events) > 1:
+                out['backfill']['dates where several events pool into one monthly value (FCT-7)'] += 1
+        for key in {(vm, profile) for (_, vm, profile) in series}:
+            out['backfill']['LPAR-profiles with event observations' if key in daily_series else
+                            'LPAR-profiles with event observations and no DailyProfileSeries (monthly fallback)'] += 1
+
+        for (event, vm, profile), obs in series.items():
+            obs.sort(key=lambda o: (o['end'] or date.min))
+            out['byEvent'][event]['series'] += 1
+            kinds = {o['kind'] for o in obs}
+            for o in obs:
+                out['responses'][o['kind']] += 1
+            estimated = {k for k in kinds if 'estimate' in k}
+            profile_based = {k for k in kinds if k.startswith('profile') or k.startswith('raw field')}
+            if len(kinds) == 1:
+                quantity = 'one quantity: ' + next(iter(kinds))
+            elif estimated and kinds - estimated:
+                quantity = 'mixed: estimates with observed values'
+            else:
+                quantity = 'mixed: profile values with raw maxima' if profile_based and kinds - profile_based else 'mixed: other'
+            out['seriesQuantity'][quantity] += 1
+
+            # The ceiling of each observation's window, from the configuration timeline.
+            rows = timeline.get(vm, [])
+            per_obs = []
+            for o in obs:
+                first = o['first'] or o['end']
+                found = ceilings_over(rows, first, o['end'])
+                window = 'window known' if o['first'] else 'window unknown (end day only)'
+                if found is None:
+                    out['observationCeiling']['no configuration state covers it'] += 1
+                    per_obs.append(None)
+                elif len(found) > 1:
+                    out['observationCeiling']['window spans a ceiling change (no unique ceiling); ' + window] += 1
+                    per_obs.append('mixed')
+                else:
+                    out['observationCeiling']['unique ceiling; ' + window] += 1
+                    per_obs.append(next(iter(found)))
+            unique = [c for c in per_obs if isinstance(c, float)]
+            if None in per_obs:
+                ceiling_class = 'some observation has no known ceiling'
+            elif 'mixed' in per_obs:
+                ceiling_class = 'some observation spans a ceiling change'
+            elif len(set(unique)) > 1:
+                ceiling_class = 'ceiling varies between observations'
+            else:
+                ceiling_class = 'one ceiling throughout'
+            out['seriesCeiling'][ceiling_class] += 1
+            newest_limit = obs[-1]['limit']
+            if newest_limit and any(isinstance(c, float) and abs(c - newest_limit) > CEILING_TOLERANCE for c in per_obs[:-1]):
+                out['seriesCeiling']['newest stored limit differs from an earlier observation\'s ceiling (FCT-3 exposure)'] += 1
+            if newest_limit is None or newest_limit <= 0:
+                out['seriesCeiling']['newest snapshot stores no capacityLimit'] += 1
+
+            # 6. The live censored path: today's scalar rule against per-observation ceilings on raw maxima.
+            confidence = obs[-1]['confidence']
+            if confidence is None or confidence < CENSORING_CONFIDENCE_THRESHOLD:
+                continue
+            out['censoredPath']['series reaching the censored path'] += 1
+            out['censoredPath']['  of which ' + quantity] += 1
+            out['censoredPath']['  of which ' + ceiling_class] += 1
+            today = sum(1 for o in obs if newest_limit and o['response'] is not None and o['response'] < newest_limit * CENSOR_FRACTION) if newest_limit else 0
+            usable_raw = [(o['raw'], c) for o, c in zip(obs, per_obs) if o['raw'] is not None and isinstance(c, float) and c > 0]
+            proposed = sum(1 for raw, c in usable_raw if raw < c * CENSOR_FRACTION)
+            fits_today, fits_proposed = today >= 2, proposed >= 2
+            out['censoredFit']['today: fit attempted (2+ below the newest limit)' if fits_today else 'today: heuristic fallback (fewer than 2 below)'] += 1
+            out['censoredFit']['proposed: raw maxima with a unique ceiling, 2+ below their own ceiling' if fits_proposed
+                               else 'proposed: withheld (fewer than 2 qualifying observations)'] += 1
+            out['censoredFit']['kept' if fits_today and fits_proposed else 'lost (withheld)' if fits_today
+                               else 'recovered (fit becomes possible)' if fits_proposed else 'neither'] += 1
+    return out
+
+
+def report(out):
+    lines = ['nFit forecast-history census: %d managed system(s) with history (counts only)' % out['systems'],
+             "Section 6, today: the newest-limit rule on whole series (before outlier and regime filters): an upper bound."]
+    sections = (
+        ('1. Partitions and processing basis', 'partitions'),
+        ('2. Event snapshots', 'snapshots'),
+        ('   Observation gate (zone1-observation-gate-1)', 'gate'),
+        ('3. Live responses, by observation', 'responses'),
+        ('   Live series, by quantity', 'seriesQuantity'),
+        ('4. Configuration changes (from .nfit.cache.states), by mechanism', 'ceilingChanges'),
+        ('   Ceiling (max_capacity) direction', 'ceilingDirection'),
+        ('   LPARs', 'lpars'),
+        ('5. Observations, by the ceiling of their window', 'observationCeiling'),
+        ('   Series, by ceiling', 'seriesCeiling'),
+        ('6. Live censored path (newest clippingConfidence >= 0.85)', 'censoredPath'),
+        ('   Fit or fallback, today and under the proposed rule', 'censoredFit'),
+        ('7. Backfill exposure', 'backfill'),
+    )
+    for title, key in sections:
+        lines.append('')
+        lines.append(title)
+        if not out[key]:
+            lines.append('    (none)')
+        for name, count in sorted(out[key].items(), key=lambda kv: (kv[0].startswith('  '), kv[0])):
+            lines.append('    %-100s %8d' % (name, count))
+    lines.append('')
+    lines.append('8. By event')
+    for event in sorted(out['byEvent']):
+        counts = out['byEvent'][event]
+        lines.append('    %-40s series %6d  occurrences %5d  crossing a month end %5d' % (
+            event, counts['series'], counts['occurrences'], counts['occurrences crossing a month end']))
+    return '\n'.join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Aggregate counts of the history nfit-forecast reads (no names printed).')
+    parser.add_argument('--root', default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    parser.add_argument('--out', default=None)
+    args = parser.parse_args()
+    out = census(args.root)
+    print(report(out))
+    target = args.out or os.path.join(args.root, 'tmp', 'forecast-history-census.json')
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, 'w') as fh:
+        json.dump({k: (dict(v) if isinstance(v, Counter) else {e: dict(c) for e, c in v.items()} if isinstance(v, defaultdict) else v)
+                   for k, v in out.items()}, fh, indent=1, sort_keys=True)
+    print('\nCounts written to ' + os.path.relpath(target, args.root), file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()
