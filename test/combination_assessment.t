@@ -75,6 +75,17 @@ my $row = sub { my ($result, $event) = @_; my ($r) = grep { $_->{event} eq $even
        'an end the definition does not give');
     is(UUT::_occurrence_window({ periodEndDate => '2026-10-31' }, { %$monthly, period => 'weekly', day_of_week => 'mon' }, 'now')->{established}, 0,
        'a weekly event: a monthly aggregate, no single window');
+    # The observation's own occurrence peaks give its window, before today's calendar (ChatGPT's review: an explicit
+    # range whose start was edited later keeps the end; today's dates cannot recover the original start).
+    my $recorded = sub { return { periodEndDate => '2024-03-31', results => { OccurrencePeaks => [ map { { occurrence_start => $_, occurrence_end => '2024-03-31' } } @_ ] } }; };
+    my $edited = { model => 'multiplicative_seasonal', dates => '2024-03-27:2024-03-31' };
+    is_deeply(UUT::_occurrence_window($recorded->('2024-03-25', '2024-03-25'), $edited, 'now'),
+              { start => '2024-03-25', end => '2024-03-31', established => 1, basis => 'stored with the occurrence peaks' },
+              'the start the occurrence peaks recorded, not the edited range');
+    is(UUT::_occurrence_window($recorded->('2024-03-25', '2024-03-26'), $edited, 'now')->{start}, '2024-03-27',
+       'occurrence peaks that disagree prove nothing: today\'s listed range is used');
+    is_deeply([ @{ UUT::_occurrence_window({ periodEndDate => '2026-10-31', results => { OccurrencePeaks => [ { occurrence_start => '2026-10-24', occurrence_end => '2026-10-31' } ] } },
+                                           $monthly, 'then') }{qw(start established)} ], [ '2026-10-24', 1 ], 'and establish a recurrence that may have changed since');
 }
 
 # --- Exclusions and minimums -------------------------------------------------------------
@@ -126,10 +137,10 @@ my $row = sub { my ($result, $event) = @_; my ($r) = grep { $_->{event} eq $even
     my $month_ends = [ map { { start => "$_-25", end => "$_-31", established => 1 } } qw(2025-01 2025-03 2025-05) ];
     my $pair = sub
     {
-        my ($target) = @_;
+        my ($target, @extra) = @_;
         return UUT::_combination_assessment({
             primary => 'black-friday', participants => [ 'black-friday', 'month-end' ], configs => \%pair, excluded => {},
-            occurrences => { 'black-friday' => [ map { UUT::_occurrence_window({ periodEndDate => $_ }, $pair{'black-friday'}, 'fp') } qw(2023-11-24 2024-11-29 2025-11-28) ],
+            occurrences => { 'black-friday' => [ @extra, map { UUT::_occurrence_window({ periodEndDate => $_ }, $pair{'black-friday'}, 'fp') } qw(2023-11-24 2024-11-29 2025-11-28) ],
                              'month-end' => $month_ends },
             target => $target });
     };
@@ -137,6 +148,8 @@ my $row = sub { my ($result, $event) = @_; my ($r) = grep { $_->{event} eq $even
     is($within->{outcome}, 'B', 'every occurrence overlapped month-end: the primary\'s own ratio, once');
     is($within->{label}, 'Primary history includes overlapping events (month-end: overlap days 1, 6, 5); no additional factor applied', 'stated so');
     is($within->{assessment}, 'The target overlap lies within the overlap of the history', 'a target overlap of 4 days lies within 1 to 6');
+    my $uncertain = $pair->({ start => '2026-11-20', end => '2026-11-27' }, { end => '2022-11-25', established => 0 });
+    is($uncertain->{outcome}, 'C', 'an unclassified window in the primary ratio prevents a joint-history conclusion');
     my $outside = $pair->({ start => '2026-11-24', end => '2026-11-30' });
     is($outside->{assessment}, 'Combined requirement unresolved: the target overlaps month-end on 7 days, outside the overlap of the history',
        'a target overlap of 7 days: unresolved (decision 1)');

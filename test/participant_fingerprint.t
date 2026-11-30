@@ -77,6 +77,13 @@ is($fp->($back), $first, 'moved back: the first fingerprint again');
 
 my $excluded = $calendar->('easter-shopping' => { %{ $base->{'easter-shopping'} }, exclude_dates => 'lpar1:2023-04-05' });
 isnt($fp->($excluded), $first, 'an Easter exclusion for one LPAR changes it');
+for my $change ([baseline_canonical_days => 60], [baseline_coverage_threshold => 0.95])
+{
+    my ($key, $value) = @$change;
+    my $edited = $calendar->('easter-shopping' => { %{ $base->{'easter-shopping'} }, $key => $value });
+    isnt($fp->($edited), $first, "a change to the secondary denominator setting $key invalidates the combination");
+}
+
 my $dampened = $calendar->('easter-shopping' => { %{ $base->{'easter-shopping'} }, interaction_dampening_factor => 0.8 });
 isnt($fp->($dampened), $first, 'and so does a participant\'s dampening factor');
 is($fp->($calendar->('school-holiday' => { %{ $base->{'school-holiday'} }, dates => '2027-07-01:2027-07-12' })), $first,

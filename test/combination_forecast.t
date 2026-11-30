@@ -52,7 +52,7 @@ my $easter_dates = sub { my ($y2027) = @_; return join(', ', (map { $easter_week
 my $config = sub
 {
     my (%option) = @_;
-    my $year_end = { model => 'multiplicative_seasonal', dates => join(', ', map { "$_-03-25:$_-03-31" } 2022 .. 2027),
+    my $year_end = { model => 'multiplicative_seasonal', dates => join(', ', map { "$_-03-25:$_-03-31" } @{ $option{year_end_years} // [ 2022 .. 2027 ] }),
                      interaction_policy => ($option{policy} // 'combined'), interaction_dampening_factor => 0.9, min_historical_years => 3,
                      (defined $option{year_end_exclusion} ? (exclude_dates => $option{year_end_exclusion}) : ()) };
     my $easter = { model => 'multiplicative_seasonal', dates => $easter_dates->($option{easter_2027}), interaction_policy => 'combined',
@@ -133,6 +133,19 @@ my $close = sub { my ($got, $want, $label) = @_; ok(defined $got && abs($got - $
          'with the reason');
     $close->($forecast->{lpar1}{P}, $own_figure, 'lpar1: the year-end\'s own forecast, undampened');
     $close->($forecast->{lpar2}{P}, 16.8, 'lpar2: unchanged at outcome A');
+
+    # An exclusion before the end of a window that cannot be established (its year no longer in the dates, no start
+    # stored): lpar1 has an exclusion, so the occurrence is withheld for it and counted; lpar2 has none and keeps it.
+    my @without_2023 = (2022, 2024 .. 2027);
+    my ($reference) = $run->($config->(policy => 'exclusive', year_end_years => \@without_2023));
+    my ($unknown) = $run->($config->(policy => 'exclusive', year_end_years => \@without_2023, year_end_exclusion => 'lpar1:2023-03-28'));
+    ok(abs($unknown->{lpar1}{P} - $reference->{lpar1}{P}) > 1e-6, 'an exclusion before the end of an unknown window: the occurrence is withheld for lpar1');
+    $close->($unknown->{lpar2}{P}, $reference->{lpar2}{P}, 'lpar2, without exclusions, keeps it');
+    (undef, $debug) = $run->($config->(year_end_years => \@without_2023, year_end_exclusion => 'lpar1:2023-03-28'));
+    is_deeply([ map { $_->{exclusionUnverified} } grep { $_->{event} eq 'fy-year-end' } @{ $debug->{lpar1}{P}{combination}{participants} } ], [ 1 ],
+              'and counted for lpar1: window unknown for the exclusion check');
+    is_deeply([ map { $_->{exclusionUnverified} } grep { $_->{event} eq 'fy-year-end' } @{ $debug->{lpar2}{P}{combination}{participants} } ], [ 0 ],
+              'not for lpar2');
 
     # Decision 5: the year-end's own past occurrence excluded now leaves it out of its own ratio.
     my ($excluded_own) = $run->($config->(policy => 'exclusive', year_end_exclusion => 'lpar1:2024-03-28'));
