@@ -273,8 +273,8 @@ is_deeply([ map { [ $_->{metadata}{entitlement}, $_->{start_epoch}, $_->{end_epo
           [ [ 2, $T0, $T0 + 10 * $DAY ], [ 3, $T0 + 10 * $DAY, $T0 + 20 * $DAY ] ],
           'member states: moved - the frame it left counts to its last sample there; no overlap with the frame that holds it');
 is($old->[0]{end_epoch}, $T0 + 20 * $DAY, 'member states: the staged state is not altered');
-my ($latest) = sort { $b->{start_epoch} <=> $a->{start_epoch} } @$ms;
-is($latest->{metadata}{entitlement}, 3, 'member states: the latest state is that of the frame that holds it');
+my ($latest_state) = sort { $b->{start_epoch} <=> $a->{start_epoch} } @$ms;
+is($latest_state->{metadata}{entitlement}, 3, 'member states: the latest state is that of the frame that holds it');
 $ms = UUT::_ha_member_states({ FRAME_A => $old, FRAME_B => $new }, { FRAME_B => $T0 + 20 * $DAY - 60 });
 is_deeply([ map { $_->{metadata}{entitlement} } @$ms ], [3], 'member states: a frame that did not sample it in the period contributes nothing');
 $ms = UUT::_ha_member_states({ FRAME_A => $old, FRAME_B => $new }, {});

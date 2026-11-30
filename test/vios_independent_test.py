@@ -139,8 +139,8 @@ class ViosIndependentTest(unittest.TestCase):
         self.assertAlmostEqual(review['combinedEstimate'], a + b, places=2)
         self.assertEqual((review['takeoverReview']['capped'], review['takeoverReview']['borrowing']), (0, 1))
         self.assertEqual(self.members['independent']['viosB']['viosPolicy']['takeoverReview']['capped'], 1)
-        self.assertRegex(self.rows['independent']['viosA']['Action'], r'A takeover of viosB would rely on borrowing \d\.\d\d above its entitlement \(combined estimate \d\.\d\d, not measured\); not verified\.')
-        self.assertRegex(self.rows['independent']['viosB']['Action'], r'It is capped and cannot borrow: a takeover of viosA \(combined estimate \d\.\d\d\) is not covered\.')
+        self.assertRegex(self.rows['independent']['viosA']['Action'], r'A takeover of viosB would rely on borrowing \d\.\d\d above its Target entitlement \(combined estimate \d\.\d\d, not measured\); not verified\.')
+        self.assertRegex(self.rows['independent']['viosB']['Action'], r'It is capped and cannot borrow: a takeover of viosA \(combined estimate \d\.\d\d, not measured\) is \d\.\d\d above its Target entitlement and is not covered\.')
         log = self.log['independent']
         self.assertIn('independent (vios_sizing = independent for both): each sized on its own workload; no pair figure is applied.', log)
         self.assertIn('independent sizing (vios_sizing = independent): sized on its own workload, not for the work of viosB (see VIOS Pairs)', log)

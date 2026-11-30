@@ -20,7 +20,7 @@ close $fh;
 my $code = '';
 for my $name (qw(_resolve_vm_tier_pattern_policy _vios_groups _align_vios_group _vios_pair_sentence
                  _vios_group_policy _vios_group_profile _combine_vios_group _vios_takeover_review
-                 _resolve_current_cycle_pair _ceil_ratio))
+                 _resolve_current_cycle_pair _ceil_ratio _apply_vios_alignment))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -31,9 +31,18 @@ my $harness = qq{
 package UUT;
 use Scalar::Util qw(looks_like_number);
 our \$FLOAT_EPSILON = 1e-9;
+our \$STRUCTURAL_ENT_TOLERANCE = 0.005;
 our \$MIN_ENT_PER_VP = $min_ent_per_vp;
 our \$VCPU_RATIO_MAX = $ratio_max;
 our \$MISSION_CRITICAL_PROFILE_NAME = 'P-99W1';
+use JSON;
+our (\@VIOS_UNGROUPED, \@VIOS_INDEPENDENT, \$CURRENT_MGSYS, \%TEST_SETTINGS);
+# Stand-ins for what the application of a pair reads besides the sizing (the application-path cases below).
+sub _vios_groups_for_system { my (\$names) = \@_; return { map { my \$n = \$_; (\$n => { Partners => [ grep { \$_ ne \$n } \@\$names ], Source => 'system' }) } \@\$names }; }
+sub _vms_config_settings { return \$TEST_SETTINGS{ \$_[0] } // {}; }
+sub _vms_config_defaults { return {}; }
+sub _policy_setting { return (undef, 'lpar'); }
+sub _current_cycle_action_text { return 'ACTION.'; }
 } . $code . "\n1;\n";
 eval $harness or die "harness eval failed: $@\n";
 
@@ -189,13 +198,66 @@ my $rv = UUT::_vios_takeover_review([ { vm => 'va', ownEnt => 6.77, ownVP => 7, 
 is($rv->{estimate}, 8.87, 'the combined estimate is the sum of the two own targets');
 is_deeply($rv->{illustrative}, { combined => 19.51, match_larger => 13.54, independent => 8.87 }, 'the pair under each policy, for comparison (combined with its margin)');
 is_deeply([ @{ $rv->{members}{va} }{qw(partner ownEntitlement beyond borrowing capped vpsShort)} ], [ 'vb', 6.77, 2.1, 1, 0, 9 ], 'the uncapped VIOS: borrowing 2.10, and 9 VPs needed against 7');
-like($rv->{members}{va}{text}, qr/^carrying the work of vb as well is estimated at 8\.87 \(the sum of the two own targets; not a measured peak\), 2\.10 above its own 6\.77\. Uncapped, it would have to borrow that, which needs capacity free in its pool and on the frame at the time; neither its weight nor its VPs assures that\. Its 7 VPs cannot reach the estimate: at least 9 would be needed\.$/,
+like($rv->{members}{va}{text}, qr/^carrying the work of vb as well is estimated at 8\.87 \(the sum of the two own targets; not a measured peak\)\. Against its Target allocation of 6\.77 on 7 VPs: 2\.10 above it\. Uncapped, it would have to borrow that, which needs capacity free in its pool and on the frame at the time; neither its weight nor its VPs assures that\. Its 7 VPs cannot reach the estimate: at least 9 would be needed\. Performance at a takeover is not verified\.$/,
      'uncapped: borrowing needs pool and frame capacity; weight and VPs assure nothing');
-is_deeply([ @{ $rv->{members}{vb} }{qw(borrowing capped)} ], [ 0, 1 ], 'the capped VIOS cannot borrow');
-like($rv->{members}{vb}{text}, qr/It is capped: it cannot borrow, so it cannot exceed its entitlement in a takeover\.$/, 'capped: said so, with no borrowing wording');
-like($rv->{members}{vb}{action}, qr/^It is capped and cannot borrow: a takeover of va \(combined estimate 8\.87\) is not covered\.$/, 'and on its row');
-like($rv->{members}{va}{action}, qr/^A takeover of vb would rely on borrowing 2\.10 above its entitlement \(combined estimate 8\.87, not measured\); not verified\. Its VPs cannot reach that estimate \(9 needed\)\.$/, 'the row of the uncapped VIOS');
+is_deeply([ @{ $rv->{members}{vb} }{qw(borrowing capped covered)} ], [ 0, 1, 0 ], 'the capped VIOS cannot borrow');
+like($rv->{members}{vb}{text}, qr/Against its Target allocation of 2\.10 on 3 VPs: 6\.77 above it\. It is capped: it cannot borrow, so it cannot exceed its entitlement in a takeover\. Its 3 VPs cannot reach/, 'capped: said so, with no borrowing wording');
+like($rv->{members}{vb}{action}, qr/^It is capped and cannot borrow: a takeover of va \(combined estimate 8\.87, not measured\) is 6\.77 above its Target entitlement and is not covered\. Its VPs cannot reach that estimate \(9 needed\)\.$/, 'and on its row');
+like($rv->{members}{va}{action}, qr/^A takeover of vb would rely on borrowing 2\.10 above its Target entitlement \(combined estimate 8\.87, not measured\); not verified\. Its VPs cannot reach that estimate \(9 needed\)\.$/, 'the row of the uncapped VIOS');
+# v10 A4-2: the estimate is set against the allocation the policy resolves, not against the own target.
+{
+    my $pair = sub { my (%alloc) = @_; return UUT::_vios_takeover_review([ { vm => 'va', ownEnt => 2.00, ownVP => 2, capped => 0, %{ $alloc{va} } },
+                                                                          { vm => 'vb', ownEnt => 1.00, ownVP => 1, capped => 1, %{ $alloc{vb} } } ], 0); };
+    my $combined = $pair->(va => { targetEnt => 3.00, targetVP => 3, cycleEnt => 3.00, cycleVP => 3 }, vb => { targetEnt => 3.00, targetVP => 3, cycleEnt => 3.00, cycleVP => 3 });
+    is_deeply([ map { @{ $combined->{members}{$_} }{qw(beyond borrowing covered vpsShort)} } qw(va vb) ], [ 0, 0, 1, undef, 0, 0, 1, undef ],
+              'combined: each VIOS sized at the estimate covers it, capped or not, with no borrowing and enough VPs');
+    like($combined->{members}{vb}{text}, qr/Against its Target allocation of 3\.00 on 3 VPs: the entitlement covers the estimate\. Performance at a takeover is not verified\.$/, 'and says so, without claiming the takeover is verified');
+    like($combined->{members}{vb}{action}, qr/^A takeover of va \(combined estimate 3\.00, not measured\) is within its Target entitlement of 3\.00; performance at takeover not verified\.$/, 'on its row too');
+    my $aligned = $pair->(va => { targetEnt => 2.00, targetVP => 2 }, vb => { targetEnt => 2.00, targetVP => 2 });
+    is_deeply([ map { $aligned->{members}{$_}{beyond} } qw(va vb) ], [ 1, 1 ], 'match_larger: the smaller VIOS is short by 1.00 of its aligned 2.00, not by 2.00 of its own 1.00');
+    my $staged = $pair->(va => { targetEnt => 3.00, targetVP => 3, cycleEnt => 2.40, cycleVP => 3 }, vb => { targetEnt => 3.00, targetVP => 3, cycleEnt => 3.00, cycleVP => 3 });
+    is_deeply([ @{ $staged->{members}{va} }{qw(beyond beyondCycle cycleEntitlement)} ], [ 0, 0.6, 2.4 ], 'a cycle allocation below the target: stated apart');
+    like($staged->{members}{va}{text}, qr/the entitlement covers the estimate\. This cycle it has 2\.40 on 3 VPs: 0\.60 below the estimate\. Performance/, 'in the text');
+    ok(!exists $staged->{members}{vb}{beyondCycle}, 'and not for a VIOS already at its target');
+    my $own = $pair->(va => {}, vb => {});
+    is_deeply([ map { $own->{members}{$_}{beyond} } qw(va vb) ], [ 1, 2 ], 'independent (no pair allocation): against the own targets, as before');
+}
 unlike(join(' ', map { $_->{text}, $_->{action} } values %{ $rv->{members} }), qr/guarantee|verified takeover|sufficient/i, 'no wording of a guaranteed or verified takeover');
 is(UUT::_vios_takeover_review([ { vm => 'va', ownEnt => 6.77 }, { vm => 'vb' } ], 0), undef, 'without two own targets there is no review');
+
+# --- The application of a pair (v10 A4-4, A4-2): combined sizing that cannot be made is stated, not replaced ---
+{
+    no warnings 'once';
+    my %column = ('P-99W1' => 0, 'P-99W1_rVCPU' => 1, 'P-99W1_rVCPU_Tactical' => 2, 'Current - ENT' => 3, 'Current - VCPU' => 4);
+    my $apply = sub
+    {
+        my ($mode, $vb_target) = @_;
+        %UUT::TEST_SETTINGS = (va => { vios_sizing => $mode }, vb => { vios_sizing => $mode });
+        my %cells = map { ($_ => { 'Planning Profile' => 'P-99W1', 'NFIT - ENT' => ($_ eq 'va' ? '2.00' : '1.00'), 'NFIT - VCPU' => ($_ eq 'va' ? 2 : 1), 'NFIT - Action' => 'OWN.' }) } qw(va vb);
+        my @pending = ([ 'va', [ 2.00, 2, 2, 2.50, 3 ], $cells{va} ], [ 'vb', [ $vb_target, ($vb_target eq '' ? '' : 1), ($vb_target eq '' ? '' : 1), 1.50, 2 ], $cells{vb} ]);
+        my %map = map { ($_ => { Configuration => { pool_id => 0, is_capped => 0 }, Hinting => { ResolvedTierLabel => 'P' }, CoreResults => {} }) } qw(va vb);
+        my %proposals = (va => {}, vb => {});
+        my $n = UUT::_apply_vios_alignment(\%map, \@pending, \%column, 0, \%proposals);
+        return ($n, \%cells, \%map, \%proposals);
+    };
+    # A member without a target of its own on the group profile.
+    my ($n, $cells, $map, $plan) = $apply->('combined', '');
+    is($n, 0, 'combined, a member without an own target: no pair figure is applied');
+    is_deeply([ map { @{ $cells->{$_} }{ 'NFIT - ENT', 'NFIT - VCPU' } } qw(va vb) ], [ '2.00', 2, '1.00', 1 ], 'each VIOS keeps the pair of its own row: alignment is not put in its place');
+    like($cells->{va}{'NFIT - Action'}, qr/^OWN\. Combined VIOS sizing \(vios_sizing = combined\) not resolved: vb has no target of its own on the group profile P-99W1\. Sized on its own workload; the combined requirement is not assessed\.$/,
+         'the action states it, with the member and the profile');
+    ok(!exists $map->{va}{CoreResults}{RoleResult} && !exists $plan->{va}{role}, 'no VIOS pair result is recorded');
+    is_deeply([ @{ $plan->{vb}{viosPolicy} }{qw(mode requested reason)}, ($plan->{vb}{viosPolicy}{resolved} ? 1 : 0) ],
+              [ 'own-workload', 'combined', 'vb has no target of its own on the group profile P-99W1', 0 ], 'the saved plan says what was asked for and that it is not resolved');
+    is(scalar(grep { defined $_->{unresolved} } @UUT::VIOS_INDEPENDENT), 1, 'and the pair is listed for the VIOS section as unresolved');
+    # Combined sizing that can be made: the review is on the combined allocation (A4-2).
+    ($n, $cells, $map, $plan) = $apply->('combined', 1.00);
+    is($n, 2, 'combined with both own targets: both sized');
+    is_deeply([ map { $map->{$_}{CoreResults}{RoleResult}{Review}{members}{$_}{covered} } qw(va vb) ], [ 1, 1 ], 'the takeover review sees the combined allocation: the estimate is covered');
+    is($map->{vb}{CoreResults}{RoleResult}{Review}{members}{vb}{targetEntitlement}, 3, 'at the combined target of 3.00');
+    # match_larger: the smaller VIOS is reviewed at its aligned allocation.
+    ($n, $cells, $map, $plan) = $apply->('match_larger', 1.00);
+    is_deeply([ @{ $map->{vb}{CoreResults}{RoleResult}{Review}{members}{vb} }{qw(ownEntitlement targetEntitlement beyond)} ], [ 1, 2, 1 ], 'match_larger: reviewed at the aligned 2.00, short by 1.00');
+}
 
 done_testing();
