@@ -35,7 +35,7 @@ my $code = "package UUT; use Scalar::Util qw(looks_like_number); use List::Util 
 foreach my $name (qw(_safe_dig _rationale_wrap add_months days_in_month _get_recurring_monthly_period determine_event_period
                      _detect_concurrent_events_strict _event_windows_between _events_linked_as_alternatives _parse_day_of_week _capacity_plan_pair _capacity_plan_pools _capacity_plan_event_days
                      _capacity_plan_calendar _capacity_plan_time_basis _capacity_plan_member_figures _capacity_plan_step_limit
-                     _capacity_plan_build _capacity_plan_lines))
+                     _capacity_plan_build _capacity_plan_lines _selection_combination))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n";
@@ -247,5 +247,40 @@ $plan = UUT::_capacity_plan_build(\%members, \%ctx);
 %row = map { ($_->{vm} => $_) } @{ $plan->{Rows} };
 ok($row{DB01}{overlaps}[0]{reference}{combinedThisEvent}, 'the reference states that its plan combined this event');
 is(UUT::_capacity_plan_member_figures($normal->{Record}, 'APP02')->{CycleEnt}, 1.2, 'a stored plan\'s current-cycle entitlement');
+
+# An adaptive run (v10 D-023 with the candidate admission contract): the selection states the chosen forecast's combination
+# and the pair's assessment. A scenario is applied only where the chosen forecast is that scenario.
+my $scenario = { outcome => 'A', label => 'Combination scenario', participants => [ { event => 'month-end-adaptive' }, { event => 'black-friday' } ] };
+my $selection = sub { { source => 'selection', model => $_[0], combination => { chosen => $_[1], assessed => $_[2] } } };
+my ($c, $events) = UUT::_selection_combination($selection->('multiplicative_seasonal', $scenario, $scenario));
+is_deeply([ $c->{outcome}, $c->{notSelected}, $events ], [ 'A', undef, [ 'month-end-adaptive', 'black-friday' ] ],
+          'the scenario chosen: applied, its participants combined in the forecast');
+($c, $events) = UUT::_selection_combination($selection->('arima_event', undef, $scenario));
+is_deeply([ $c->{outcome}, $c->{notSelected}, $events ], [ 'A', 1, undef ], 'another forecast chosen: the scenario is not selected');
+my $assessed_c = { outcome => 'C', reason => 'not every participant has its minimum', participants => [ { event => 'black-friday' } ] };
+($c) = UUT::_selection_combination($selection->('arima_event', undef, $assessed_c));
+is($c->{outcome}, 'C', 'C stands whichever forecast is chosen');
+ok(!defined((UUT::_selection_combination({ source => 'source model' }))[0]), 'no selection: nothing from it');
+
+$ctx{combination} = { DB01 => { %$scenario, notSelected => 1 } };
+$plan = UUT::_capacity_plan_build(\%members, \%ctx);
+%row = map { ($_->{vm} => $_) } @{ $plan->{Rows} };
+my $o = $row{DB01}{overlaps}[0];
+is_deeply([ $o->{outcome}, !!$o->{resolved}, !!$o->{combined}, !!$o->{scenarioSelected}, $o->{assessment} ],
+          [ 'A', '', '', '', 'Combination scenario not selected: the selected forecast is for the primary event alone; combined requirement not assessed' ],
+          'a scenario not selected leaves the overlap open, and says why');
+ok((grep { $_ eq 'overlapping event' } @{ $row{DB01}{unresolved} }), 'and listed as unresolved');
+$ctx{combination} = { DB01 => $scenario };
+$ctx{combined} = { DB01 => [ 'month-end-adaptive', 'black-friday' ] };
+$plan = UUT::_capacity_plan_build(\%members, \%ctx);
+%row = map { ($_->{vm} => $_) } @{ $plan->{Rows} };
+$o = $row{DB01}{overlaps}[0];
+is_deeply([ $o->{outcome}, !!$o->{resolved}, !!$o->{combined}, $o->{assessment} ], [ 'A', 1, 1, 'Combination scenario' ],
+          'the scenario selected: combined in this forecast');
+$ctx{combination} = { DB01 => $assessed_c };
+$ctx{combined} = {};
+$plan = UUT::_capacity_plan_build(\%members, \%ctx);
+%row = map { ($_->{vm} => $_) } @{ $plan->{Rows} };
+is($row{DB01}{overlaps}[0]{assessment}, 'Combined requirement not assessed: not every participant has its minimum', 'C: the reason, open');
 
 done_testing();
