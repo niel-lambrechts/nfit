@@ -9,6 +9,9 @@
 #              value below its limit is withheld; near the limit without a flag the value is observed;
 #            - the sampling interval is recorded, or declared for history before v10; unknown or mixed withholds;
 #            - at least two occurrences below their own limits after cleaning;
+#            - the daily support (FCT-5): only the days of the occurrence windows kept, each with its own ceiling
+#              and flag, cut off at origin; shared dates that disagree withheld; empty support is unavailable;
+#              the daily diagnostics run with per-day limits;
 #            - TobitModel takes a limit per observation and the caller's censoring classification, and behaves as
 #              before with one limit;
 #            - where no fit is made the result says why and keeps the engine's estimate as a named diagnostic; no
@@ -45,7 +48,7 @@ def load():
         return None
     with open(FORECAST, encoding='utf-8') as fh:
         tree = ast.parse(fh.read())
-    names = {'state_ceiling', 'load_states_timeline', 'timeline_ceiling', 'censored_fit_inputs'}
+    names = {'state_ceiling', 'load_states_timeline', 'timeline_ceiling', 'censored_fit_inputs', 'event_daily_support'}
     consts = {'CENSORED_NEAR_LIMIT_EPS', 'CENSORING_MECHANISM'}
     classes = {'TobitModel', 'CLADModel', 'CensoredModelDiagnostics'} if sm is not None else set()
     methods = {'_censored_timeline_rows', '_censored_fit_withheld', '_censored_projection_model'}
@@ -59,7 +62,8 @@ def load():
             nodes.append(node)
         elif isinstance(node, ast.ClassDef):
             nodes += [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name in methods]
-    ns = {'pd': pd, 'np': np, 'defaultdict': defaultdict, 'datetime': datetime, 'os': os, 'json': json}
+    ns = {'pd': pd, 'np': np, 'defaultdict': defaultdict, 'datetime': datetime, 'os': os, 'json': json,
+          'logging': __import__('logging')}
     if sm is not None:
         ns.update({'sm': sm, 'optimize': optimize, 'stats': stats, 'norm': norm})
     exec(compile(ast.Module(body=nodes, type_ignores=[]), FORECAST, 'exec'), ns)
@@ -171,6 +175,42 @@ class ObservationRules(unittest.TestCase):
             self.assertEqual(NS['load_states_timeline'](os.path.join(folder, 'missing')), {})
 
 
+@unittest.skipUnless(NS, 'nfit-forecast, pandas or numpy unavailable')
+class DailySupport(unittest.TestCase):
+
+    DAYS = pd.date_range('2026-01-01', '2026-06-30', freq='D')
+    DAILY = pd.Series(2.0, index=DAYS)
+
+    def test_only_the_windows_kept(self):
+        support = NS['event_daily_support'](self.DAILY, ['2026-01-25', '2026-03-25'], ['2026-01-31', '2026-03-31'],
+                                            [4.0, 6.0], [False, True])
+        self.assertEqual(len(support['dates']), 14)
+        self.assertFalse(any(d.startswith('2026-02') for d in support['dates']),
+                         'neither the removed middle occurrence nor the ordinary days between enter')
+        self.assertEqual(sorted(set(support['limits'])), [4.0, 6.0], 'each day with its own ceiling')
+
+    def test_empty_support_is_unavailable(self):
+        self.assertIsNone(NS['event_daily_support'](self.DAILY, [], [], [], []), 'never the full daily archive')
+        self.assertIsNone(NS['event_daily_support'](self.DAILY, ['2027-01-01'], ['2027-01-07'], [4.0], [False]))
+
+    def test_excluded_days_origin_and_shared_dates(self):
+        daily = self.DAILY.copy()
+        daily.loc['2026-01-27'] = np.nan
+        support = NS['event_daily_support'](daily, ['2026-01-25', '2026-01-30'], ['2026-01-31', '2026-02-03'],
+                                            [4.0, 6.0], [False, False], origin='2026-02-02')
+        self.assertNotIn('2026-01-27', support['dates'], 'a masked (excluded) day does not enter')
+        self.assertNotIn('2026-02-03', support['dates'], 'cut off at origin')
+        self.assertEqual(support['sharedDatesWithheld'], 2, 'shared dates whose ceilings disagree')
+        self.assertNotIn('2026-01-30', support['dates'])
+
+    def test_a_day_is_censored_only_where_its_occurrence_was_flagged(self):
+        daily = pd.Series(3.99, index=pd.date_range('2026-01-25', '2026-02-07', freq='D'))
+        support = NS['event_daily_support'](daily, ['2026-01-25', '2026-02-01'], ['2026-01-31', '2026-02-07'],
+                                            [4.0, 4.0], [False, True])
+        self.assertEqual(int(support['censored'].sum()), 7)
+        self.assertEqual(list(support['censored'][:7]), [False] * 7)
+
+
 class Engine:
     def __init__(self, observations, declared=None):
         self.censored_observations = {('a', 'P'): observations}
@@ -215,8 +255,10 @@ class CensoredModel(unittest.TestCase):
         self.assertIn('not a fitted result', withheld['heuristicSource'])
 
     def test_a_fit_and_no_breakout(self):
-        rows = [obs(DATES[0], 2.0), obs(DATES[1], 2.4), obs(DATES[2], 3.98, clipped=True), obs(DATES[3], 2.9),
-                obs(DATES[4], 3.99, clipped=True)]
+        week = lambda end: (pd.Timestamp(end) - pd.Timedelta(days=6)).strftime('%Y-%m-%d')
+        rows = [obs(DATES[0], 2.0, start=week(DATES[0])), obs(DATES[1], 2.4, start=week(DATES[1])),
+                obs(DATES[2], 3.98, clipped=True, start=week(DATES[2])), obs(DATES[3], 2.9, start=week(DATES[3])),
+                obs(DATES[4], 3.99, clipped=True, start=week(DATES[4]))]
         days = pd.date_range('2026-03-01', '2026-07-31', freq='D')
         daily = pd.Series(np.where(np.arange(len(days)) % 3 == 0, 3.99, 2.0), index=days)
         without = NS['_censored_projection_model'](Engine(rows), self.series(DATES), {}, {}, daily_peak_series=None)
@@ -229,9 +271,24 @@ class CensoredModel(unittest.TestCase):
         meta = withdaily['meta']
         self.assertEqual(meta['censoredInputs']['censored'], 2)
         self.assertEqual(meta['censoredInputs']['belowLimit'], 3)
-        self.assertEqual(meta['saturationEvidence']['days'], int((days >= '2026-03-31').sum()), 'evidence with its denominator')
+        self.assertEqual(meta['saturationEvidence']['days'], 35, 'evidence over the five week-long windows only, with its denominator')
         self.assertIn('own clipping flag', meta['censoringMechanism'])
         self.assertFalse(any('BREAKOUT' in line for line in engine.log_messages))
+
+    def test_the_daily_diagnostics_take_per_day_limits(self):
+        week = lambda end: (pd.Timestamp(end) - pd.Timedelta(days=6)).strftime('%Y-%m-%d')
+        rows = [obs(DATES[0], 2.0, start=week(DATES[0])), obs(DATES[1], 2.4, start=week(DATES[1])),
+                obs(DATES[2], 3.98, clipped=True, start=week(DATES[2])), obs(DATES[3], 2.9, ceiling=6.0, start=week(DATES[3])),
+                obs(DATES[4], 5.97, clipped=True, ceiling=6.0, start=week(DATES[4]))]
+        days = pd.date_range('2026-03-01', '2026-07-31', freq='D')
+        rng = np.random.default_rng(7)
+        daily = pd.Series(2.0 + rng.random(len(days)), index=days)
+        engine = Engine(rows)
+        result = NS['_censored_projection_model'](engine, self.series(DATES), {}, {}, daily_peak_series=daily)
+        diag = result['meta']['censored_model_diagnostics']
+        self.assertEqual(diag['support_days'], 35)
+        self.assertIsNone(diag['capacity_limit'], 'the limit changed: no single limit is reported')
+        self.assertTrue(diag['diagnostic_ran'], 'per-day limits: the diagnostics run where the limit changed')
 
     def test_the_caller_falls_back_to_the_ordinary_forecast(self):
         with open(FORECAST, encoding='utf-8') as fh:
