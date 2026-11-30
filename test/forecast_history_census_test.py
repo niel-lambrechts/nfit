@@ -65,14 +65,17 @@ class ForecastHistoryCensusTests(unittest.TestCase):
         clip = lambda limit, confidence, clipped=0, estimate=None: dict(capacityLimit=limit, clippingConfidence=confidence, isClipped=clipped,
                                                                          **({'unclippedPeakEstimate': estimate} if estimate is not None else {}))
         legacy = lambda: ({'secretlpar2': {'P': 0.99}}, {'secretlpar2': {'P': clip(1.0, 0.95, 1, 1.2)}})
-        daily = {'secretlpar1': {'DailyProfileSeries': {'P': {'2026-01-31': 1.0}}}, 'secretlpar2': {}}
+        days = {'2026-01-31': 1.0, **{'2026-02-%02d' % d: 1.5 for d in range(12, 19)}}
+        daily = {'secretlpar1': {'DailyProfileSeries': {'P': days}}, 'secretlpar2': {}}
         months = {
             '2026-01': {'MonthlyWorkloadAnalysis': daily, 'SeasonalEventSnapshots': {
                 'ev': snapshot('2026-01-31', [occurrence('secretlpar1', '2026-01-25', '2026-01-31', 1.98)],
                                legacy()[0], {**legacy()[1], 'secretlpar1': {'P': clip(2.0, 0.9)}}),
-                'other': snapshot('2026-01-31', [occurrence('secretlpar1', '2026-01-25', '2026-01-31', 1.5)]),
+                'other': snapshot('2026-01-31', [occurrence('secretlpar1', '2026-01-25', '2026-01-31', 1.5)], {'secretlpar1': {'P': 1.2}}),
                 'old': snapshot('2026-01-20', peaks={'secretlpar1': {'P': 1.0}}, stamped=False)}},
             '2026-02': {'MonthlyWorkloadAnalysis': daily, 'SeasonalEventSnapshots': {
+                # A window across the first LPAR's configuration change (15 February): event value 3.0, daily values 1.5.
+                'split': snapshot('2026-02-18', [occurrence('secretlpar1', '2026-02-12', '2026-02-18', 2.0)], {'secretlpar1': {'P': 3.0}}),
                 'ev': snapshot('2026-02-28', [occurrence('secretlpar1', '2026-02-22', '2026-02-28', 3.0, latent=3.5)],
                                legacy()[0], {**legacy()[1], 'secretlpar1': {'P': clip(4.0, 0.9, 1)}})}},
             '2026-03': {'Metadata': {'Derivation': {'MonthlyWorkloadAnalysis': {'samplingIntervalsS': [60], 'smoothingTimeBasis': 'elapsed-time'}}},
@@ -106,11 +109,11 @@ class ForecastHistoryCensusTests(unittest.TestCase):
         p = self.counts['partitions']
         self.assertEqual((p['months'], p['months stating cadence (samplingIntervalsS)'], p['months without stated cadence']), (4, 1, 3))
         self.assertEqual(self.counts['gate']['not read: not written by the history generator'], 1)
-        self.assertEqual(self.counts['snapshots']['without periodStartDate'], 5)
+        self.assertEqual(self.counts['snapshots']['without periodStartDate'], 6)
 
     def test_live_responses_and_quantities(self):
         r = self.counts['responses']
-        self.assertEqual(r['raw daily maximum'], 4)                              # 1.98, 3.96, the other event, q
+        self.assertEqual(r['raw daily maximum'], 5)                              # 1.98, 3.96, the other event, q, split
         self.assertEqual(r['latent estimate (raw + unmet demand)'], 1)
         self.assertEqual(r['profile value raised to its unclipped estimate'], 3)
         q = self.counts['seriesQuantity']
@@ -133,10 +136,20 @@ class ForecastHistoryCensusTests(unittest.TestCase):
         # Proposed: raw maxima at their own ceilings leave one (3.0): withheld. Second LPAR: estimates only.
         self.assertEqual(f['lost (withheld)'], 1)
         self.assertEqual(f['neither'], 1)
+        # With the stored limits (2 then 4, 4): 1.98 is at its own limit, 3.0 below, 3.96 at it: one qualifies.
+        g = self.counts['censoredFitStored']
+        self.assertEqual(g['withheld (fewer than 2 qualifying observations)'], 2)
+        self.assertEqual(g['lost (withheld)'], 1)
 
     def test_uncovered_observations_have_a_reason(self):
         # The legacy LPAR's observations are all covered; nothing uncovered in this fixture.
         self.assertEqual(self.counts.get('stateCoverage', {}), {})
+
+    def test_event_value_against_daily_values_by_states(self):
+        ratios = self.counts['eventValueRatios']['P']
+        self.assertEqual(ratios['one state'], {'n': 1, 'median': 1.2})                 # the other event: 1.2 / 1.0
+        self.assertEqual(ratios['across a state boundary'], {'n': 1, 'median': 2.0})   # split: 3.0 / 1.5
+        self.assertIn('9. Event value / median daily value of its window', self.stdout)
 
     def test_backfill_exposure(self):
         b = self.counts['backfill']

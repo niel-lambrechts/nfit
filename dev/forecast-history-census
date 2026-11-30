@@ -28,10 +28,15 @@
 #                 clippingConfidence at least 0.85) and how many observations
 #                 are below the censoring threshold at the newest limit (today's
 #                 rule) and at each observation's own ceiling on raw maxima only
-#                 (the proposed rule): fits kept, lost and recovered. Today's rule
+#                 (the proposed rule), and with the limit stored with each
+#                 occurrence instead: fits kept, lost and recovered. Today's rule
 #                 is applied to the whole series, before nfit-forecast's outlier
 #                 and regime filters, which can only remove observations: an
 #                 upper bound on its fits;
+#              9. D1: per profile, the event value against the median daily value of
+#                 its window, for windows inside one configuration state and windows
+#                 across a state boundary (the snapshot keeps the newest state's
+#                 value only, F1);
 #              7. backfill exposure: occurrences whose window crosses a month end
 #                 (FCT-1), and dates where several events' snapshots pool into one
 #                 monthly value (FCT-7), and LPAR-profiles without a daily series.
@@ -169,6 +174,19 @@ def uncovered_reason(timeline, first, last):
     return 'the window falls in a gap between states'
 
 
+def states_over(timeline, first, last):
+    """How many configuration states cover any day of [first, last] (any change of configuration, not only the ceiling)."""
+    if first is None or last is None:
+        return 0
+    return sum(1 for start, end, _ in timeline if start <= last and end >= first)
+
+
+def median(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    return None if n == 0 else (ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2.0)
+
+
 def month_ends_crossed(first, last):
     """Whether a window starts in one month and ends in a later one (an origin at a month end falls inside it)."""
     return first is not None and last is not None and (first.year, first.month) != (last.year, last.month)
@@ -190,8 +208,10 @@ def census(root):
         'seriesCeiling': Counter(),
         'censoredPath': Counter(),
         'censoredFit': Counter(),
+        'censoredFitStored': Counter(),
         'backfill': Counter(),
         'byEvent': defaultdict(Counter),
+        'eventValueRatios': defaultdict(lambda: {'one state': [], 'across a state boundary': []}),
     }
     for history_dir in sorted(glob.glob(os.path.join(root, 'history', '*', ''))):
         system = os.path.basename(os.path.dirname(history_dir))
@@ -230,6 +250,7 @@ def census(root):
 
         # 1. Record classes and the processing basis of each month.
         daily_series = set()
+        daily_values = defaultdict(dict)
         pooled_dates = defaultdict(set)
         for month, data in history.items():
             out['partitions']['months'] += 1
@@ -243,8 +264,11 @@ def census(root):
                 out['partitions']['LPAR-months of workload analysis'] += 1
                 if block.get('DailyProfileSeries'):
                     out['partitions']['LPAR-months with DailyProfileSeries'] += 1
-                    for profile in block['DailyProfileSeries']:
+                    for profile, by_day in block['DailyProfileSeries'].items():
                         daily_series.add((vm, profile))
+                        for when, value in (by_day or {}).items():
+                            if number(value) is not None:
+                                daily_values[(vm, profile)][when] = number(value)
                 if block.get('DailyPeakSeries'):
                     out['partitions']['LPAR-months with DailyPeakSeries'] += 1
             for event, snap in (data.get('SeasonalEventSnapshots') or {}).items():
@@ -293,6 +317,16 @@ def census(root):
                     else:
                         kind = 'raw daily maximum'
                     raw_ok = bool(occ.get('sample_days_in_window'))
+                    # D1: the event value (the profile's value over the window) against the median of the window's daily
+                    # values, for windows inside one configuration state and windows across a state boundary.
+                    event_value = number((peaks.get(vm) or {}).get(profile))
+                    covering = states_over(timeline.get(vm, []), first, last)
+                    if event_value is not None and first and last and covering:
+                        days = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
+                        in_window = [daily_values[(vm, profile)][d] for d in days if d in daily_values[(vm, profile)]]
+                        typical = median(in_window)
+                        if typical and typical > 0:
+                            out['eventValueRatios'][profile]['one state' if covering == 1 else 'across a state boundary'].append(event_value / typical)
                     clip = (clipping.get(vm) or {}).get(profile) or {}
                     series[(event, vm, profile)].append({
                         'end': last, 'first': first, 'kind': kind, 'raw': number(occ.get('raw_peak_value')) if raw_ok else None,
@@ -389,6 +423,14 @@ def census(root):
                                else 'proposed: withheld (fewer than 2 qualifying observations)'] += 1
             out['censoredFit']['kept' if fits_today and fits_proposed else 'lost (withheld)' if fits_today
                                else 'recovered (fit becomes possible)' if fits_proposed else 'neither'] += 1
+            # The same rule with the limit each snapshot stored for its own occurrence (the newest state of that
+            # window, F1), which old history has where the configuration timeline no longer reaches.
+            stored = sum(1 for o in obs if o['raw'] is not None and o['limit'] and o['limit'] > 0 and o['raw'] < o['limit'] * CENSOR_FRACTION)
+            fits_stored = stored >= 2
+            out['censoredFitStored']['raw maxima, 2+ below the limit stored with each occurrence' if fits_stored
+                                     else 'withheld (fewer than 2 qualifying observations)'] += 1
+            out['censoredFitStored']['kept' if fits_today and fits_stored else 'lost (withheld)' if fits_today
+                                     else 'recovered (fit becomes possible)' if fits_stored else 'neither'] += 1
     return out
 
 
@@ -409,6 +451,7 @@ def report(out):
         ('   Series, by ceiling', 'seriesCeiling'),
         ('6. Live censored path (newest clippingConfidence >= 0.85)', 'censoredPath'),
         ('   Fit or fallback, today and under the proposed rule', 'censoredFit'),
+        ('   The proposed rule with the limit stored with each occurrence', 'censoredFitStored'),
         ('7. Backfill exposure', 'backfill'),
     )
     for title, key in sections:
@@ -424,6 +467,15 @@ def report(out):
         counts = out['byEvent'][event]
         lines.append('    %-40s series %6d  occurrences %5d  crossing a month end %5d' % (
             event, counts['series'], counts['occurrences'], counts['occurrences crossing a month end']))
+    lines.append('')
+    lines.append('9. Event value / median daily value of its window, by profile (D1): one state against across a boundary')
+    for profile in sorted(out['eventValueRatios']):
+        groups = out['eventValueRatios'][profile]
+        cells = []
+        for name in ('one state', 'across a state boundary'):
+            values = groups[name]
+            cells.append('%-24s n %5d  median %5s' % (name, len(values), ('%.2f' % median(values)) if values else '-'))
+        lines.append('    %-16s %s   %s' % (profile, cells[0], cells[1]))
     return '\n'.join(lines)
 
 
@@ -437,8 +489,11 @@ def main():
     target = args.out or os.path.join(args.root, 'tmp', 'forecast-history-census.json')
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, 'w') as fh:
+        summary = {k: v for k, v in out.items() if k != 'eventValueRatios'}
+        summary['eventValueRatios'] = {p: {g: {'n': len(vals), 'median': median(vals)} for g, vals in groups.items()}
+                                       for p, groups in out['eventValueRatios'].items()}
         json.dump({k: (dict(v) if isinstance(v, Counter) else {e: dict(c) for e, c in v.items()} if isinstance(v, defaultdict) else v)
-                   for k, v in out.items()}, fh, indent=1, sort_keys=True)
+                   for k, v in summary.items()}, fh, indent=1, sort_keys=True)
     print('\nCounts written to ' + os.path.relpath(target, args.root), file=sys.stderr)
 
 
