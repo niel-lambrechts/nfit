@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/seasonal-replay
+# PURPOSE  : Replays the seasonal pass of one frame of a retained staged-cycle work area (scripts/run-staged-cycle-v10)
+#            on copies, and counts how the stored seasonal figures differ. Each variant runs on its own copy (copy-on-write
+#            clone on macOS) of the frame's stage (with its cached engine results), history, saved outputs and cycle;
+#            the retained work area is not written to.
+#              A  the work area's nfit-profile, forced: is the calculation deterministic on the same history?
+#              B  the work area's seed-profile, forced: does the code change alone move any figure?
+#              C  the work area's nfit-profile, forced, after removing every stored record's fingerprints: the seed pass's
+#                 starting point ("no prior fingerprint"), where an occurrence window can no longer be established from
+#                 a stored record's event definition
+#              D  the work area's nfit-profile, forced, after removing the seasonal model records (ModelForecasts) of the
+#                 capture months: the history the seed pass started from, where the capture months held no model record.
+#                 It then runs a second pass on its own result: does one pass settle the figures?
+#              E  as D, after also removing the frame's engine results cache (.nfit.cache.results) from the copy: the first
+#                 pass computes every engine result afresh, as the seed pass did, and the second reads them back from the
+#                 cache, as every later pass did. Do fresh and cached engine results give the same figures?
+#              F  as E, with the repository's nfit and nfit-profile (a fix under test) in place of the work area's, and a
+#                 third pass that computes every engine result afresh again. Passes 2 (from the cache) and 3 (fresh)
+#                 are compared with pass 1, and must agree with it; pass 1 is compared with the current history once
+#                 (the old-to-new differences).
+#            Each is compared with the work area's current history (after its first and repeat passes).
+#            --cache-diff compares, entry by entry, the work area's engine results cache with the one written afresh by
+#            the frame's latest variant E replay (its first pass), for the requests both hold.
+# OUTPUT   : counts only: by event, model and field (forecast or sized), and by month; numerically unequal values after
+#            normalising numbers written as text; the largest absolute difference; one trace of that cell's record (window,
+#            inputs left out, multiplier basis, the components of that LPAR and profile, which fingerprints differ).
+#            LPARs are printed as vm#<n> and the frame by its position: no identifier is printed. Pipe through
+#            dev/nfit-redact all the same.
+# USAGE    : dev/seasonal-replay --work <retained work directory> [--frame 1] [--variants A,B,C,D,E,F] | dev/nfit-redact
+#            dev/seasonal-replay --work <retained work directory> [--frame 1] --cache-diff | dev/nfit-redact
+# ==============================================================================
+import argparse
+import collections
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SCALAR = (int, float, str)
+REPO = Path(__file__).resolve().parent.parent
+
+
+def fail(message):
+    raise SystemExit(message)
+
+
+def clone(source, target):
+    """A copy-on-write clone where the platform has one (macOS), else a plain copy."""
+    if sys.platform == 'darwin':
+        subprocess.run(['/bin/cp', '-cR', str(source), str(target)], check=True)
+    else:
+        shutil.copytree(source, target, symlinks=False)
+
+
+def number(value):
+    if isinstance(value, bool):
+        return value
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def figures(history):
+    """{(month, event, model, vm, profile, field): value} of every stored record, and {(month, event, model): record}."""
+    cells, records = {}, {}
+    for path in sorted(history.glob('nfit.hist.*.json')):
+        for month, block in json.loads(path.read_bytes()).items():
+            for event, snap in (block.get('SeasonalEventSnapshots') or {}).items():
+                for model, record in (snap.get('ModelForecasts') or {}).items():
+                    if not isinstance(record, dict):
+                        continue
+                    records[(month, event, model)] = record
+                    for vm, data in record.items():
+                        if vm.startswith('_') or not isinstance(data, dict):
+                            continue
+                        for field in ('forecast', 'sized'):
+                            for profile, value in (data.get(field) or {}).items():
+                                cells[(month, event, model, vm, profile, field)] = value
+    return cells, records
+
+
+def strip_fingerprints(history):
+    """Removes _meta.fingerprints from every stored record (the seed pass's starting point)."""
+    stripped = 0
+    for path in sorted(history.glob('nfit.hist.*.json')):
+        data = json.loads(path.read_bytes())
+        for block in data.values():
+            for snap in (block.get('SeasonalEventSnapshots') or {}).values():
+                for record in (snap.get('ModelForecasts') or {}).values():
+                    if isinstance(record, dict) and isinstance(record.get('_meta'), dict) and 'fingerprints' in record['_meta']:
+                        del record['_meta']['fingerprints']
+                        stripped += 1
+        path.write_text(json.dumps(data, separators=(',', ':')))
+    return stripped
+
+
+def strip_capture_records(history, months):
+    """Removes the model records of the capture months, and any snapshot left with nothing but its dates (the seed pass's
+    starting point: the runner seeded only where no capture month held a model record). Returns (records, snapshots)."""
+    records = snapshots = 0
+    for name in months:
+        path = history / name
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_bytes())
+        for block in data.values():
+            snaps = block.get('SeasonalEventSnapshots') or {}
+            for event in list(snaps):
+                snap = snaps[event]
+                if not isinstance(snap, dict) or 'ModelForecasts' not in snap:
+                    continue
+                records += len(snap['ModelForecasts'] or {})
+                del snap['ModelForecasts']
+                if not set(snap) - {'periodStartDate', 'periodEndDate'}:
+                    del snaps[event]
+                    snapshots += 1
+        path.write_text(json.dumps(data, separators=(',', ':')))
+    return records, snapshots
+
+
+def summary(meta):
+    """What a record's _meta says of its inputs, in counts."""
+    meta = meta if isinstance(meta, dict) else {}
+    context = meta.get('AnalysisContext') or {}
+    def count(key):
+        block = meta.get(key)
+        return sum(v for v in block.values() if isinstance(v, (int, float))) if isinstance(block, dict) else None
+    return {'window': '%s to %s' % (context.get('analysis_start_date') or context.get('start') or '?', context.get('analysis_end') or context.get('end') or '?'),
+            'occurrences not used (unverified)': len(meta.get('observationsNotUsed') or {}),
+            'partial windows not used': count('partialWindowsNotUsed'),
+            'multiplier basis': {k: v for k, v in (meta.get('multiplierBasis') or {}).items() if isinstance(v, (int, float))},
+            'target': '%s to %s' % (meta.get('forecast_target_start') or '?', meta.get('forecast_target_date') or '?')}
+
+
+def compare(reference, replay, ref_records, rep_records, vm_index):
+    """Prints the differences between the reference and a replay."""
+    common = reference.keys() & replay.keys()
+    raw = [k for k in common if reference[k] != replay[k]]
+    numeric = []
+    largest, where = 0.0, None
+    for k in raw:
+        a, b = number(reference[k]), number(replay[k])
+        if isinstance(a, float) and isinstance(b, float):
+            if abs(a - b) > 1e-9:
+                numeric.append(k)
+                if abs(a - b) > largest:
+                    largest, where = abs(a - b), k
+        elif a != b:
+            numeric.append(k)
+    print('  compared %d; differing as stored %d; numerically unequal %d; added %d; removed %d'
+          % (len(common), len(raw), len(numeric), len(replay.keys() - reference.keys()), len(reference.keys() - replay.keys())))
+    if not numeric:
+        return
+    by_group = collections.Counter((k[1], k[2], k[5]) for k in numeric)
+    totals = collections.Counter((k[1], k[2], k[5]) for k in common)
+    print('  by event, model and field (unequal / compared):')
+    for (event, model, field), n in sorted(by_group.items()):
+        print('    %-28s %-26s %-8s %6d / %d' % (event, model, field, n, totals[(event, model, field)]))
+    by_month = collections.Counter(k[0] for k in numeric)
+    print('  by month: ' + ', '.join('%s %d' % kv for kv in sorted(by_month.items())))
+    if where is not None:
+        month, event, model, vm, profile, field = where
+        print('  largest absolute difference %.6f: %s %s %s %s %s %s' % (largest, month, event, model, vm_index(vm), profile, field))
+        print('    reference %s, replay %s' % (reference[where], replay[where]))
+        before, after = ref_records.get((month, event, model), {}), rep_records.get((month, event, model), {})
+        print('    record inputs, reference: %s' % json.dumps(summary(before.get('_meta')), sort_keys=True))
+        print('    record inputs, replay:    %s' % json.dumps(summary(after.get('_meta')), sort_keys=True))
+        def components(record):
+            block = ((record.get(vm) or {}).get('components') or {}).get(profile) if isinstance(record.get(vm), dict) else None
+            return {k: v for k, v in (block or {}).items() if isinstance(v, SCALAR)}
+        print('    components, reference: %s' % json.dumps(components(before), sort_keys=True))
+        print('    components, replay:    %s' % json.dumps(components(after), sort_keys=True))
+        fa = (before.get('_meta') or {}).get('fingerprints') or {}
+        fb = (after.get('_meta') or {}).get('fingerprints') or {}
+        print('    fingerprints that differ: %s' % (', '.join(sorted(k for k in set(fa) | set(fb) if fa.get(k) != fb.get(k))) or 'none'))
+
+
+PROVENANCE = re.compile(r'(?i)(version|rules|revision|interval|source)')
+
+
+def leaves(value, path, vm_names, out):
+    """Flattens a result object into {path: value}; list positions and LPAR names become placeholders."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            segment = '<lpar>' if key in vm_names else ('#' if key.isdigit() else key)
+            leaves(item, path + (segment,), vm_names, out)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            leaves(item, path + ('[%d]' % index,), vm_names, out)
+    else:
+        out.setdefault(path, []).append(value)
+    return out
+
+
+def cache_diff(work, frame, n):
+    """Compares the work area's engine results cache with the fresh one of the latest variant E replay of the frame."""
+    replays = sorted(work.glob('replay-E-frame%d-*' % n))
+    if not replays:
+        fail('No variant E replay of this frame to compare with.')
+    old = json.loads((work / 'stage' / frame / '.nfit.cache.results').read_text(encoding='utf-8'))
+    new = json.loads((replays[-1] / 'stage' / frame / '.nfit.cache.results').read_text(encoding='utf-8'))
+    common = sorted(old.keys() & new.keys())
+    print('Engine results cache: work area %d requests; fresh (variant E pass 1) %d; both %d; fresh only %d'
+          % (len(old), len(new), len(common), len(new.keys() - old.keys())))
+    differing = [k for k in common if old[k] != new[k]]
+    print('  requests whose stored result differs: %d of %d' % (len(differing), len(common)))
+    if not differing:
+        return
+    paths, largest, kinds, provenance, shape = collections.Counter(), {}, collections.Counter(), collections.Counter(), 0
+    relative = collections.Counter()
+    for key in differing:
+        a, b = old[key], new[key]
+        if not (isinstance(a, list) and isinstance(b, list) and len(a) == len(b)):
+            shape += 1
+            continue
+        for x, y in zip(a, b):
+            if x == y:
+                continue
+            kinds[(x.get('analysisType'), x.get('profileLabel'))] += 1
+            names = {x.get('vmName'), y.get('vmName')} - {None}
+            fx, fy = leaves(x, (), names, {}), leaves(y, (), names, {})
+            for path in set(fx) | set(fy):
+                va, vb = fx.get(path), fy.get(path)
+                if va == vb:
+                    continue
+                label = '.'.join(seg if not seg.startswith('[') else '[]' for seg in path)
+                paths[label] += 1
+                if PROVENANCE.search(path[-1]) and all(isinstance(v, SCALAR) for v in (va or []) + (vb or [])):
+                    provenance[(label, json.dumps(va), json.dumps(vb))] += 1
+                if va and vb and len(va) == len(vb):
+                    for p, q in zip(va, vb):
+                        p, q = number(p), number(q)
+                        if isinstance(p, float) and isinstance(q, float) and p != q:
+                            d = abs(p - q)
+                            largest[label] = max(largest.get(label, 0.0), d)
+                            scale = max(abs(p), abs(q))
+                            relative['below 1e-9 of the value' if d <= 1e-9 * scale else 'larger'] += 1
+    if shape:
+        print('  results of another length (objects added or removed): %d' % shape)
+    print('  differing objects by analysis type and profile: ' + ', '.join('%s/%s %d' % (k[0], k[1], v) for k, v in sorted(kinds.items(), key=str)))
+    print('  numeric differences: ' + ', '.join('%s %d' % kv for kv in sorted(relative.items())))
+    print('  fields that differ (objects; largest absolute difference):')
+    for label, count in paths.most_common(40):
+        print('    %-70s %6d  %s' % (label[:70], count, ('%.6g' % largest[label]) if label in largest else '-'))
+    if provenance:
+        print('  provenance fields that differ (cached -> fresh):')
+        for (label, va, vb), count in sorted(provenance.items()):
+            print('    %s: %s -> %s (%d)' % (label, va[:60], vb[:60], count))
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Replay one frame\'s seasonal pass of a retained staged-cycle work area.')
+    parser.add_argument('--work', type=Path, required=True)
+    parser.add_argument('--frame', type=int, default=1)
+    parser.add_argument('--variants', default='A,B,C')
+    parser.add_argument('--cache-diff', action='store_true')
+    args = parser.parse_args()
+    work = args.work.expanduser().resolve()
+    if not (work / 'frames.json').is_file() or not (work / 'first.json').is_file():
+        fail('Not a retained work area with a completed first pass.')
+    frames = json.loads((work / 'frames.json').read_text())
+    if not 1 <= args.frame <= len(frames):
+        fail('No such frame in the work area.')
+    frame = frames[args.frame - 1]
+    if args.cache_diff:
+        cache_diff(work, frame, args.frame)
+        return
+    variants = [v.strip().upper() for v in args.variants.split(',') if v.strip()]
+    if not variants or set(variants) - {'A', 'B', 'C', 'D', 'E', 'F'}:
+        fail('Variants are A, B, C, D, E and F.')
+    reference, ref_records = figures(work / 'history' / frame)
+    vms = {}
+    def vm_index(name):
+        return vms.setdefault(name, 'vm#%d' % (len(vms) + 1))
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    for variant in variants:
+        exe = 'seed-profile' if variant == 'B' else 'nfit-profile'
+        replay = work / ('replay-%s-frame%d-%s' % (variant, args.frame, stamp))
+        replay.mkdir()
+        for name in ('nfit', exe):
+            shutil.copy2((REPO if variant == 'F' else work) / name, replay / name)
+        shutil.copytree(work / 'etc', replay / 'etc')
+        shutil.copy2(work / 'site.csv', replay / 'site.csv')
+        for sub in ('stage', 'history'):
+            (replay / sub).mkdir()
+            clone(work / sub / frame, replay / sub / frame)
+        for sub in ('output', 'cycle'):
+            if (work / sub).is_dir():
+                clone(work / sub, replay / sub)
+        note = ''
+        if variant == 'C':
+            note = '; fingerprints removed from %d records first' % strip_fingerprints(replay / 'history' / frame)
+        if variant in ('D', 'E', 'F'):
+            months = json.loads((work / ('frame-%d-capture-months.json' % args.frame)).read_text())
+            note = '; %d model records and %d emptied snapshots of %d capture months removed first' % (
+                strip_capture_records(replay / 'history' / frame, months) + (len(months),))
+        results_cache = replay / 'stage' / frame / '.nfit.cache.results'
+        if variant in ('E', 'F'):
+            if results_cache.is_file():
+                results_cache.unlink()
+                note += '; engine results cache removed'
+            else:
+                note += '; no engine results cache to remove'
+        argv = ['perl', str(replay / exe), '--nmondir', str(replay / 'stage' / frame), '--enddate-clamp', 'last-complete-month-end',
+                '--config', str(replay / 'site.csv'), '--runq-perc-behavior=match', '--seasonal', '--seasonal-scope', 'all', '--force', '--debug']
+        passes = {'D': (1, 2), 'E': (1, 2), 'F': (1, 2, 3)}.get(variant, (1,))
+        first = None
+        for run in passes:
+            if run == 3:
+                results_cache.unlink(missing_ok=True)
+            started = time.time()
+            with (replay / ('replay.log' if run == 1 else 'replay-pass%d.log' % run)).open('wb') as log:
+                rc = subprocess.run(argv, cwd=replay, stdout=log, stderr=subprocess.STDOUT).returncode
+            how = {1: note, 2: '; on its own first pass', 3: '; engine results cache removed again'}[run]
+            print('Variant %s%s (%s%s%s): exit %d, %.1f min' % (variant, (' pass %d' % run) if len(passes) > 1 else '', exe,
+                                                               ' from the repository' if variant == 'F' else '', how,
+                                                               rc, (time.time() - started) / 60), flush=True)
+            if rc:
+                print('  failed: see the replay log in the work area (private)')
+                break
+            replayed, rep_records = figures(replay / 'history' / frame)
+            if variant == 'F' and run > 1:
+                print('  against pass 1:')
+                compare(first[0], replayed, first[1], rep_records, vm_index)
+            else:
+                compare(reference, replayed, ref_records, rep_records, vm_index)
+            if run == 1:
+                first = (replayed, rep_records)
+    print('Replays kept in the work area (replay-*); remove them when done.')
+
+
+if __name__ == '__main__':
+    main()
