@@ -255,6 +255,26 @@ class EventWindowTests(unittest.TestCase):
         self.assertLessEqual(float(self.with_history['rows']['vmS']['G3-95W15 EC']), float(self.switched_off['rows']['vmS']['G3-95W15 EC']))
         self.assertNotIn('Cut limited', self.with_history['rows']['vmS']['Action'])
 
+    def test_a_fresh_snapshot_states_its_window_and_definitions(self):
+        # The history generator's own snapshot of the occurrence, written by --update-history (v10 D-023 group 2, CA-4).
+        # An occurrence on 10 September with its three-day baseline inside twelve days of data: the generator measures
+        # it. (The month's first listed occurrence is the one history measures; on the first day of data it has no
+        # baseline, which is why the other cases here hold no generator snapshot.)
+        M.DAYS = 12
+        try:
+            root = self.fixture.make_root()
+        finally:
+            M.DAYS = 2
+        with open(os.path.join(root, 'etc', 'nfit.seasonality.cfg'), 'w') as fh:
+            fh.write(EVENT % ('predictive_peak', '2026-09-10:2026-09-10', 3, 1, 1))
+        self.fixture.run_profile(root, '--update-history', '--min-history-days', '1', '--force')
+        with open(os.path.join(root, 'history', M.SERIAL, 'nfit.hist.2026-09.json')) as fh:
+            snap = json.load(fh)['2026-09']['SeasonalEventSnapshots']['ev']
+        self.assertTrue(snap.get('results') and snap.get('generatedOn'), 'the generator\'s snapshot, with results')
+        self.assertEqual((snap['periodStartDate'], snap['periodEndDate']), ('2026-09-10', '2026-09-10'))
+        self.assertRegex(snap['definitions']['profile_definitions'], r'^flags-1:[0-9a-f]{32}$')
+        self.assertEqual(snap['definitions']['exclusion_definitions'], 'NONE')
+
     def test_only_past_windows_that_history_can_hold_are_read(self):
         with open(os.path.join(REPO, 'nfit-profile'), encoding='utf-8') as fh:
             source = fh.read()
