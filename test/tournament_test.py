@@ -39,7 +39,7 @@ import sys
 import tempfile
 import csv
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..'))
@@ -79,7 +79,7 @@ AHEAD = 'next occurrence after the last occurrence trained on'
 NAMED = {'data_end': '2026-09-12', 'target_start': '2026-10-01', 'target_date': '2026-10-02', 'target_basis': 'next occurrence after the data ends'}
 
 
-def perl(origin, semantics=V2, names=None, basis=None, profiles='flags-1:p1', exclusions='NONE', **lpars):
+def perl(origin, semantics=V2, names=None, basis=None, profiles='flags-1:p1', exclusions='NONE', start=None, **lpars):
     """A stored nfit-profile record: where its data ends, the occurrence it names, how that target was
     established, and the definitions it was made on."""
     meta = {'AnalysisContext': {'analysis_end': origin + 'T00:00:00'}}
@@ -89,6 +89,9 @@ def perl(origin, semantics=V2, names=None, basis=None, profiles='flags-1:p1', ex
         meta['exclusion_definitions'] = exclusions
     if names:
         meta['forecast_target_date'] = names
+        # nfit-profile states the start with every established target (the day before the end in these fixtures).
+        if start is not False:
+            meta['forecast_target_start'] = start or (datetime.strptime(names, '%Y-%m-%d') - timedelta(days=1)).strftime('%Y-%m-%d')
     if basis:
         meta['forecast_target_basis'] = basis
     if semantics:
@@ -396,7 +399,7 @@ class ParticipationTests(unittest.TestCase):
         del self.raw['2026-10']
         t = self.table()
         self.assertIsNone(t['target'])
-        self.assertEqual(t['models']['predictive_peak']['reason'], 'no later occurrence of the event with results in history')
+        self.assertEqual(t['models']['predictive_peak']['reason'], 'no stored occurrence of the event with results for the occurrence(s) the candidates name')
         self.assertEqual(t['admitted'], {})
 
     def test_a_series_states_what_its_next_value_is(self):

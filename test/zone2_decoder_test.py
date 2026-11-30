@@ -5,7 +5,7 @@
 #            one reading of the records nfit-profile stores under
 #            SeasonalEventSnapshots.<event>.ModelForecasts.<model>.
 #            1. A record is a candidate only when it states the profile
-#               requirement (semantics version 2 or later). Records without a
+#               requirement (a supported semantics version: 2). Records without a
 #               marker and version 1 records are not read, and say why.
 #            2. The forecast is read from <LPAR>.forecast.<profile> only: the
 #               sized result, the baseline, the components, the observed value
@@ -97,7 +97,8 @@ class Zone2DecoderTests(unittest.TestCase):
     def test_only_a_record_that_states_the_profile_requirement_is_a_candidate(self):
         ok = D['zone2_record_eligibility']
         self.assertEqual(ok(record(vmA=LPAR)), (True, 'profile-demand, semantics version 2'))
-        self.assertEqual(ok(record(dict(V2, version=3), vmA=LPAR))[0], True)                     # a later version of the same quantity
+        # CA-5: a later version needs declared compatibility; a larger number is not assumed to mean the same.
+        self.assertEqual(ok(record(dict(V2, version=3), vmA=LPAR)), (False, 'semantics version 3 is not one this reader supports (2)'))
         cases = {
             'no semantics marker': record(None, vmA={'G3-95W15': 2.0}),                          # flat, before the separation
             'no semantics marker ': record(None, vmA={'forecast': {'G3-95W15': 2.0}}),           # nested, before the marker
