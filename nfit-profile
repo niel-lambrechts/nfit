@@ -722,6 +722,7 @@ my %RUNQ_TRACE;
 # Stored event snapshots a seasonal model left out because their results cannot be read as
 # observations: "event month" => reason. Reported with the stored forecast.
 my %SEASONAL_UNVERIFIED_SNAPSHOTS;
+my %SEASONAL_PARTIAL_WINDOWS;          # occurrence (event, month) -> LPAR-profiles left out: window measured in part (D-041)
 # What the multiplicative model divided each past occurrence by, for the stored record:
 # (denominator => text, occurrencePairs => LPAR-profile occurrences looked at, occurrencePairsWithoutIt => those left out).
 my %SEASONAL_MULTIPLIER_BASIS;
@@ -12458,6 +12459,12 @@ sub calculate_multiplicative_forecast {
                                 $vm_excluded{$p_name}{$active_event_name}++;
                                 next;
                             }
+                        }
+                        # A window measured only in part (a configuration change inside it) is not the event's value.
+                        if (_occurrence_window_partial($hist_results, $vm_name, $p_name))
+                        {
+                            $SEASONAL_PARTIAL_WINDOWS{"$active_event_name $hist_month"}++;
+                            next;
                         }
                         my ($multiplier_entry, $capacity_entry);
                         my $hist_base     = _safe_dig($hist_results, 'HistoricBaseline', $vm_name, $p_name);
@@ -25534,6 +25541,12 @@ sub _get_historical_peak_data {
         # Phase 1 rule: predictive_peak prefers latent truth.
         for my $vm (sort keys %vm_profile_union) {
             for my $profile (sort keys %{$vm_profile_union{$vm}}) {
+                # A window measured only in part (a configuration change inside it) is not the event's value (D-041).
+                if (_occurrence_window_partial($hist_results, $vm, $profile))
+                {
+                    $SEASONAL_PARTIAL_WINDOWS{"$event_name " . ($event->{_month_key} // '?')}++;
+                    next;
+                }
                 # The peak-capacity series: latent or raw occurrence peaks. Kept apart from the demand.
                 my $capacity_peak = _resolve_layer_a_peak_from_snapshot(
                     $hist_results, $vm, $profile, 1, $event_name, $event->{_month_key}, 'peak');
@@ -26373,6 +26386,25 @@ sub _assemble_seasonal_snapshot {
                     ? $clip_info->{rawP9975}
                     : undef;
 
+                # What the stored values cover (v10 D-041, D-042). The engine measures each configuration state apart and
+                # the values above come from the newest state holding the profile, so a window across a state change is
+                # measured only in part: recorded as partial (even where the ceilings were equal), never averaged.
+                my @holding = grep { defined _safe_dig($_, 'metrics', 'physc', $profile_name, $p_key) } @$states_aref;
+                my ($measured_start, $measured_end) = ($peak_start->ymd, $peak_end->ymd);
+                if (defined $source_state && ref($source_state->{state}) eq 'HASH')
+                {
+                    my $state_first = substr($source_state->{state}{startTimeISO} // '', 0, 10);
+                    my $state_last  = substr($source_state->{state}{endTimeISO} // '', 0, 10);
+                    $measured_start = $state_first if ($state_first =~ /^\d{4}-\d{2}-\d{2}$/ && $state_first gt $measured_start);
+                    $measured_end   = $state_last  if ($state_last  =~ /^\d{4}-\d{2}-\d{2}$/ && $state_last  lt $measured_end);
+                }
+                my $whole_window = (@holding == 1 && $measured_start eq $peak_start->ymd && $measured_end eq $peak_end->ymd) ? 1 : 0;
+                my %ceilings_seen = map { (sprintf('%.2f', $_) => 1) }
+                                    grep { looks_like_number($_ // '') && $_ > 0 }
+                                    map { _safe_dig($_, 'metadata', 'max_capacity') // _safe_dig($_, 'metadata', 'max_cpu') } @holding;
+                $clipping_info_results{$vm_name}{$profile_name}{windowCoverage} = $whole_window ? 'complete' : 'partial'
+                    if (ref($clipping_info_results{$vm_name}{$profile_name}) eq 'HASH');
+
                 my %occ_record = (
                     occurrence_id        => $occ_id,
                     occurrence_start     => $peak_start->ymd,
@@ -26384,8 +26416,20 @@ sub _assemble_seasonal_snapshot {
                     raw_peak_value       => 0 + $occurrence_raw_peak,
                     peak_source          => $is_clipped ? 'clipping_adjusted' : 'raw',
                     clipped              => $is_clipped ? JSON::true : JSON::false,
-                    history_schema_version => 'v1',
+                    window_coverage      => $whole_window ? 'complete' : 'partial',
+                    measured_start       => $measured_start,
+                    measured_end         => $measured_end,
+                    states_in_window     => scalar(@holding),
+                    ceilings_in_window   => [ map { 0 + $_ } sort { $a <=> $b } keys %ceilings_seen ],
+                    raw_peak_source      => defined($dps_raw_peak) ? 'daily peak series (maximum of interval averages)'
+                                                                   : 'profile percentile (no daily peak series)',
+                    history_schema_version => 'v2',
                 );
+                if (looks_like_number($max_capacity) && $max_capacity > 0)
+                {
+                    $occ_record{ceiling}        = 0 + $max_capacity;
+                    $occ_record{ceiling_source} = 'configuration state of the measured segment';
+                }
                 $occ_record{peak_timestamp} = $peak_ts if defined $peak_ts;
                 $occ_record{sanitised_peak_value}  = 0 + $sanitised_peak if defined $sanitised_peak;
                 $occ_record{latent_peak_value}    = 0 + $latent_peak if defined $latent_peak;
@@ -26877,6 +26921,9 @@ sub _store_model_forecast_to_history {
                 if ((!looks_like_number($version) || $version < 2) && ref($event_snapshot->{results}) eq 'HASH');
         }
         $model_data{'_meta'}{observationsNotUsed} = { %SEASONAL_UNVERIFIED_SNAPSHOTS } if %SEASONAL_UNVERIFIED_SNAPSHOTS;
+        $model_data{'_meta'}{partialWindowsNotUsed} = { %SEASONAL_PARTIAL_WINDOWS } if %SEASONAL_PARTIAL_WINDOWS;
+        printf STDERR "  [NOTE] %d LPAR-profile occurrence(s) left out of the seasonal forecast: a configuration change inside the event window, so the stored value covers only part of it\n",
+            sum0(values %SEASONAL_PARTIAL_WINDOWS) if %SEASONAL_PARTIAL_WINDOWS;
         $model_data{'_meta'}{multiplierBasis} = { %SEASONAL_MULTIPLIER_BASIS } if ($model_type eq 'multiplicative_seasonal' && %SEASONAL_MULTIPLIER_BASIS);
         printf STDERR "  [NOTE] %d of %d LPAR-profile occurrence(s) left out of the seasonal multiplier: history holds no daily values for a like-for-like baseline as of the occurrence\n",
             $SEASONAL_MULTIPLIER_BASIS{occurrencePairsWithoutIt}, $SEASONAL_MULTIPLIER_BASIS{occurrencePairs} // 0
@@ -26891,6 +26938,7 @@ sub _store_model_forecast_to_history {
         # results.PeakValue (recency decay), where later runs read it as an observation. What a run
         # observed is now kept in its own record (observed), and results belong to the history generator.
         %SEASONAL_UNVERIFIED_SNAPSHOTS = ();
+        %SEASONAL_PARTIAL_WINDOWS = ();
 
         # Update metadata timestamp
         $history_data->{$target_month_key}{Metadata} //= {};
@@ -27537,6 +27585,7 @@ sub _generate_monthly_and_seasonal_history {
                     $calculation_cache{$cache_key} = $snapshot_results;
                 }
                 if ($snapshot_results) {
+                    _annotate_occurrence_cadence($snapshot_results, $history_data_href);
                     $snapshot_results->{eventName} = $event_name;
                     $seasonal_snapshots_for_month{$event_name} = $snapshot_results;
                 }
@@ -27548,6 +27597,76 @@ sub _generate_monthly_and_seasonal_history {
             $history_data_href->{$month_key}{Metadata}{LastUpdated} = localtime()->datetime();
         }
     }
+}
+
+# ==============================================================================
+# SUBROUTINE: _occurrence_sampling_interval
+# PURPOSE:    The sampling interval of one LPAR's data over an occurrence window (v10 D-043), from the per-day groups
+#             the monthly writer stores (Metadata.Derivation.DailyPeakSeries.dayGroups) for the months the window
+#             covers: one interval when every day of the window carries the same one, else undef (unknown or mixed;
+#             never assumed to be one minute). Pure.
+# ARGS:       $history_href (the unified history), $vm, $start, $end (YYYY-MM-DD).
+# RETURNS:    seconds, or undef.
+# ==============================================================================
+sub _occurrence_sampling_interval
+{
+    my ($history_href, $vm, $start, $end) = @_;
+    return undef unless (ref($history_href) eq 'HASH' && defined $vm && ($start // '') =~ /^\d{4}-\d{2}-\d{2}$/ && ($end // '') =~ /^\d{4}-\d{2}-\d{2}$/);
+    my @days = _expand_date_range($start, $end);
+    return undef unless (@days);
+    my %months = map { (substr($_, 0, 7) => 1) } @days;
+    my %interval_of;
+    foreach my $month (keys %months)
+    {
+        my $groups = _safe_dig($history_href, $month, 'Metadata', 'Derivation', 'DailyPeakSeries', 'dayGroups', $vm);
+        foreach my $group (ref($groups) eq 'ARRAY' ? @$groups : ())
+        {
+            next unless (ref($group) eq 'HASH' && looks_like_number($group->{samplingIntervalS} // ''));
+            $interval_of{$_} = $group->{samplingIntervalS} + 0 foreach (_expand_date_range($group->{from}, $group->{to}));
+        }
+    }
+    return undef if (grep { !defined $interval_of{$_} } @days);
+    my %distinct = map { ($interval_of{$_} => 1) } @days;
+    return (scalar(keys %distinct) == 1) ? (keys %distinct)[0] + 0 : undef;
+}
+
+# ==============================================================================
+# SUBROUTINE: _annotate_occurrence_cadence
+# PURPOSE:    Adds the sampling interval of each occurrence's window (sampling_interval_s, where one is known) to the
+#             occurrence peaks of a new event snapshot, and the smoothing basis of its values (v10 D-043).
+# ==============================================================================
+sub _annotate_occurrence_cadence
+{
+    my ($snapshot, $history_href) = @_;
+    return unless (ref($snapshot) eq 'HASH' && ref($snapshot->{results}) eq 'HASH');
+    $snapshot->{Derivation} = { smoothingTimeBasis => 'elapsed-time', rawPeak => 'maximum of interval averages' };
+    foreach my $entry (@{ (ref($snapshot->{results}{OccurrencePeaks}) eq 'ARRAY') ? $snapshot->{results}{OccurrencePeaks} : [] })
+    {
+        next unless (ref($entry) eq 'HASH');
+        my $interval = _occurrence_sampling_interval($history_href, $entry->{vm}, $entry->{occurrence_start}, $entry->{occurrence_end});
+        if (defined $interval)
+        {
+            $entry->{sampling_interval_s} = $interval;
+        }
+        else
+        {
+            delete $entry->{sampling_interval_s};
+        }
+    }
+}
+
+# ==============================================================================
+# SUBROUTINE: _occurrence_window_partial
+# PURPOSE:    Whether the stored occurrence of an LPAR and profile covers only part of its window (v10 D-041): its
+#             occurrence peaks say window_coverage = partial. Records written before v10 say nothing: not partial.
+# ==============================================================================
+sub _occurrence_window_partial
+{
+    my ($results, $vm, $profile) = @_;
+    my $peaks = (ref($results) eq 'HASH') ? $results->{OccurrencePeaks} : undef;
+    return 0 unless (ref($peaks) eq 'ARRAY');
+    return (grep { ref($_) eq 'HASH' && ($_->{vm} // '') eq $vm && ($_->{profile} // '') eq $profile
+                   && ($_->{window_coverage} // '') eq 'partial' } @$peaks) ? 1 : 0;
 }
 
 # ==============================================================================

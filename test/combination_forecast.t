@@ -19,7 +19,7 @@ use warnings;
 use Test::More;
 use Time::Piece; use Time::Seconds; use File::Spec; use Scalar::Util qw(looks_like_number); use List::Util qw(sum0 min max); use JSON::PP;
 our $FLOAT_EPSILON = 1e-9;
-our (@profiles, %seasonal_debug_info, %outlier_warnings, $HISTORY, %SEASONAL_UNVERIFIED_SNAPSHOTS, %SEASONAL_MULTIPLIER_BASIS,
+our (@profiles, %seasonal_debug_info, %outlier_warnings, $HISTORY, %SEASONAL_UNVERIFIED_SNAPSHOTS, %SEASONAL_PARTIAL_WINDOWS, %SEASONAL_MULTIPLIER_BASIS,
      $MANDATORY_PEAK_PROFILE_FOR_HINT, $DEFAULT_PERCENTILE, $verbose, $debug);
 @profiles = ({ name => 'P' });
 ($MANDATORY_PEAK_PROFILE_FOR_HINT, $DEFAULT_PERCENTILE, $verbose, $debug) = ('P-99W1', 95, 0, 0);
@@ -37,7 +37,7 @@ my $code = '';
 for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable
                  _capacity_observation _capacity_series_basis _seasonal_forecast_target _event_windows_between _event_applies_to_vm
                  _events_linked_as_alternatives _compute_event_definition_fingerprint _participant_snapshots _occurrence_window
-                 _exclusion_days_for_vm _expand_date_range _participant_minimum _combination_assessment _combination_record
+                 _exclusion_days_for_vm _expand_date_range _participant_minimum _combination_assessment _combination_record _occurrence_window_partial
                  determine_event_period _get_recurring_monthly_period add_months days_in_month _parse_day_of_week _safe_dig))
 {
     $source =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "missing $name";
@@ -70,12 +70,18 @@ my $snapshot = sub
                           HistoricBaseline => { map { ($_ => { P => 10 }) } qw(lpar1 lpar2) },
                           PeakResidual => { map { ($_ => { P => 0 }) } qw(lpar1 lpar2) } } };
 };
+our %PARTIAL;    # "event year" -> LPAR whose occurrence record says the window was measured in part
 my $history = sub
 {
     my %h;
     foreach my $year (2022 .. 2026)
     {
         $h{"$year-03"}{SeasonalEventSnapshots}{'fy-year-end'} = $snapshot->('fy-year-end', "$year-03-31", $joint{$year} ? 20 : 12);
+        if (my $vm = $PARTIAL{"fy-year-end $year"})
+        {
+            $h{"$year-03"}{SeasonalEventSnapshots}{'fy-year-end'}{results}{OccurrencePeaks} =
+                [ { vm => $vm, profile => 'P', occurrence_start => "$year-03-25", occurrence_end => "$year-03-31", window_coverage => 'partial' } ];
+        }
         my $end = (split /:/, $easter_week{$year})[1];
         $h{ substr($end, 0, 7) }{SeasonalEventSnapshots}{'easter-shopping'} = $snapshot->('easter-shopping', $end, $joint{$year} ? 20 : 15);
     }
@@ -146,6 +152,15 @@ my $close = sub { my ($got, $want, $label) = @_; ok(defined $got && abs($got - $
               'and counted for lpar1: window unknown for the exclusion check');
     is_deeply([ map { $_->{exclusionUnverified} } grep { $_->{event} eq 'fy-year-end' } @{ $debug->{lpar2}{P}{combination}{participants} } ], [ 0 ],
               'not for lpar2');
+
+    # D-041: an occurrence whose record says its window was measured in part (a configuration change inside it) is
+    # not the event's value: left out for that LPAR only.
+    {
+        local %PARTIAL = ('fy-year-end 2024' => 'lpar1');
+        my ($partial) = $run->($config->(policy => 'exclusive'));
+        ok(abs($partial->{lpar1}{P} - $own_figure) > 1e-6, 'a window measured in part is left out of lpar1\'s ratio');
+        $close->($partial->{lpar2}{P}, $own_figure, 'and kept for lpar2');
+    }
 
     # Decision 5: the year-end's own past occurrence excluded now leaves it out of its own ratio.
     my ($excluded_own) = $run->($config->(policy => 'exclusive', year_end_exclusion => 'lpar1:2024-03-28'));

@@ -2,7 +2,7 @@
 use strict; use warnings; use Test::More;
 use Time::Piece; use Time::Seconds; our $FLOAT_EPSILON = 1e-9; use File::Spec; use Scalar::Util qw(looks_like_number); use List::Util qw(sum0); use JSON::PP;
 
-our (@profiles,%SEASONAL_MULTIPLIER_BASIS,%SEASONAL_UNVERIFIED_SNAPSHOTS,%seasonal_debug_info,%outlier_warnings,$verbose,$MANDATORY_PEAK_PROFILE_FOR_HINT,$DEFAULT_PERCENTILE,$HISTORY);
+our (@profiles,%SEASONAL_MULTIPLIER_BASIS,%SEASONAL_UNVERIFIED_SNAPSHOTS, %SEASONAL_PARTIAL_WINDOWS,%seasonal_debug_info,%outlier_warnings,$verbose,$MANDATORY_PEAK_PROFILE_FOR_HINT,$DEFAULT_PERCENTILE,$HISTORY);
 @profiles=({name=>'P'}); $verbose=0; $MANDATORY_PEAK_PROFILE_FOR_HINT='measurement'; $DEFAULT_PERCENTILE=95;
 sub _get_cache_date_range { return (Time::Piece->strptime('2026-09-01','%Y-%m-%d'),Time::Piece->strptime('2026-09-30','%Y-%m-%d')); }
 sub read_unified_history { return $HISTORY; }
@@ -20,7 +20,7 @@ my $code = '';
 for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable _capacity_observation _capacity_series_basis
                  _seasonal_forecast_target _event_windows_between _event_applies_to_vm _events_linked_as_alternatives
                  _compute_event_definition_fingerprint _participant_snapshots _occurrence_window _exclusion_days_for_vm _expand_date_range
-                 _participant_minimum _combination_assessment _combination_record)) {
+                 _participant_minimum _combination_assessment _combination_record _occurrence_window_partial)) {
     $source =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "missing $name";
     $code .= "$1\n";
 }
