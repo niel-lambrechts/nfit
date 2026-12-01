@@ -2,7 +2,8 @@
 # ==============================================================================
 # NAME     : test/tournament_test.py
 # PURPOSE  : The sizing tournament of nfit-forecast scores one quantity, the
-#            profile requirement of an event occurrence (profile-requirement-1).
+#            profile requirement of an event occurrence (profile-requirement-2:
+#            version 1's quantity under the candidate admission contract).
 #            1. Target: the next stored occurrence of the event after the
 #               candidates' data ends, matched by its dates and not by the
 #               calendar month; the event's value on the profile basis, with
@@ -14,10 +15,11 @@
 #               target. Training on denser data does not disqualify; an output
 #               that is another quantity, or not stated, is withheld and never
 #               relabelled. Each model's reason is given.
-#            3. Ledger: its own file per scoring semantics, the earlier ledger
-#               left as it was; a month's contributions are replaced as a
+#            3. Ledger: its own file per scoring semantics, the earlier ledgers
+#               left as they were; a month's contributions are replaced as a
 #               whole, so a withdrawn candidate leaves no loss and a rebuild
-#               repeats exactly.
+#               repeats byte for byte, whatever the order of scoring; a month
+#               scored under another semantics version is scored again.
 #            4. End to end, where nfit-forecast's modules are installed: the
 #               backfill states each candidate's output; event_multiplier
 #               forecasts the profile requirement; the pool for selection and
@@ -31,6 +33,7 @@ import copy
 import glob
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -56,11 +59,11 @@ if os.path.exists(FORECAST):
 
 def load():
     """The decoder/tournament block and the score ledger, run in isolation (None when absent)."""
-    if 'Tournament quantity (profile-requirement-1)' not in SOURCE:
+    if 'Tournament quantity (profile-requirement-' not in SOURCE:
         return None
     start = SOURCE.rindex('# ====', 0, SOURCE.index('# Zone 2 record decoder (zone2-record-decoder-1)'))
     end = SOURCE.index('# --- End of Zone 2 record decoder ---')
-    ns = {'os': os, 'json': json, 'sys': sys, 'datetime': datetime}
+    ns = {'os': os, 'json': json, 'sys': sys, 'datetime': datetime, 'math': math}
     exec(compile(SOURCE[start:end], FORECAST, 'exec'), ns)
     ledger = re.search(r'^SCORING_LOGIC_VERSION = .*?$', SOURCE, re.M).group(0) + '\n' + \
         re.search(r'^MODEL_COMPLEXITY_ORDER = \{.*?^\}', SOURCE, re.S | re.M).group(0) + '\n' + \
@@ -230,6 +233,18 @@ class ParticipationTests(unittest.TestCase):
         self.assertRegex(text, r'holt\s+Zone 3 \(nfit-forecast\)\s+ad\s+withheld\s+0  output is another quantity')
         for name in ('vmA', 'vmB'):
             self.assertNotIn(name, text)                                           # counts only: no LPAR is named
+
+    def test_the_reason_each_pair_was_left_out_can_be_asked_for(self):
+        # For the participation report against an earlier ledger (v10 5e): the reason of each pair, the same answer
+        # as the table's; the table itself is unchanged by asking.
+        reasons = {}
+        t = T['tournament_candidates'](self.raw, '2026-09', 'ad', 'ev', pair_reasons=reasons)
+        self.assertEqual(t, self.table())
+        self.assertEqual(reasons['late_run'], {('vmA', P1): 'not frozen before its target (data ends 2026-10-01, target occurrence starts 2026-10-01)'})
+        self.assertEqual(reasons['another'], {('vmA', P1): 'its target (occurrence ending 2026-11-02; %s) is not the occurrence in question (ends 2026-10-02)' % AHEAD})
+        self.assertEqual(reasons.get('holt', {}), {})                             # withheld before any pair was read: the model's reason applies
+        self.assertEqual(reasons['predictive_peak'], {})                          # every pair admitted
+        self.assertNotIn('pairReasons', t)
 
     def test_records_of_a_second_event_compete_only_on_the_same_definitions(self):
         snaps = self.raw['2026-09']['SeasonalEventSnapshots']
@@ -423,6 +438,10 @@ class LedgerTests(unittest.TestCase):
         self.old = os.path.join(self.folder, 'nfit.scores.json')
         with open(self.old, 'w') as fh:
             fh.write('{"meta": {"schema_version": "2.0"}, "scores": {"vmA": {"earlier": "ledger"}}}')
+        # The ledger of the previous semantics version (profile-requirement-1).
+        self.previous = os.path.join(self.folder, 'nfit.scores.profile-requirement-1.json')
+        with open(self.previous, 'w') as fh:
+            fh.write('{"meta": {"semantics": "profile-requirement-1"}, "scores": {"vmA": {"previous": "semantics"}}}')
 
     def score(self, ledger, month, forecasts, target=2.0):
         """One month scored as the scoring task does it: the month is taken out first, then recorded afresh."""
@@ -483,17 +502,23 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(ledger.select_best_model('vmA', P1, 'ev', ['holt'])['selection_mode'], 'bootstrap')
 
     def test_the_new_ledger_is_its_own_file_and_the_earlier_one_is_left_alone(self):
-        with open(self.old, 'rb') as fh:
-            before = fh.read()
+        before = {}
+        for path in (self.old, self.previous):
+            with open(path, 'rb') as fh:
+                before[path] = fh.read()
         ledger = T['ScoreLedger'](self.folder)
-        self.assertEqual(os.path.basename(ledger.scores_file), 'nfit.scores.profile-requirement-1.json')
+        self.assertEqual(os.path.basename(ledger.scores_file), 'nfit.scores.profile-requirement-2.json')
         self.score(ledger, '2026-08', {'predictive_peak': 1.8})
         ledger.persist()
-        with open(self.old, 'rb') as fh:
-            self.assertEqual(fh.read(), before)
+        for path, content in before.items():
+            with open(path, 'rb') as fh:
+                self.assertEqual(fh.read(), content, os.path.basename(path))
         with open(ledger.scores_file) as fh:
             stored = json.load(fh)
-        self.assertEqual((stored['meta']['semantics'], stored['meta']['quantity']), ('profile-requirement-1', 'profile-demand'))
+        self.assertEqual((stored['meta']['semantics'], stored['meta']['quantity']), ('profile-requirement-2', 'profile-demand'))
+        # No time in the file: the same contributions give the same bytes.
+        self.assertNotIn('created_on', stored['meta'])
+        self.assertNotIn('last_updated', stored['meta'])
         entry = stored['scores']['vmA'][P1]['ev']['models']['predictive_peak']['monthly_scores']['2026-08']
         self.assertEqual((entry['target'], entry['observed'], entry['hidden_increment'], entry['target_class']),
                          (2.0, 1.5, 0.5, 'estimated (hidden demand added)'))
@@ -530,6 +555,42 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(ledger.prune_month_contributions('2026-08', 'ev'), 0)
         self.assertEqual(ledger.prune_month_contributions('2026-08', 'bf'), 1)
 
+    def test_a_rebuild_repeats_byte_for_byte_whatever_the_order_of_scoring(self):
+        # v10 5e: the file depends on the contributions alone. One ledger is scored month by month in order; the
+        # other in reverse, with a month scored twice, a model withdrawn and restored, and another event's month
+        # added and removed: the totals are made again from the months held, and the keys are written in order.
+        months = {'2026-0%d' % m: {'predictive_peak': 1.5 + 0.1 * m, 'event_multiplier': 2.3 - 0.07 * m, 'holt': 1.0 / m}
+                  for m in range(1, 8)}
+        first = T['ScoreLedger'](os.path.join(self.folder))
+        for month in sorted(months):
+            self.score(first, month, months[month])
+        first.persist()
+        other = os.path.join(self.folder, 'other')
+        os.mkdir(other)
+        second = T['ScoreLedger'](other)
+        for month in sorted(months, reverse=True):
+            self.score(second, month, {k: v + 1.0 for k, v in months[month].items()})
+            self.score(second, month, months[month])
+        self.score(second, '2026-03', {'predictive_peak': months['2026-03']['predictive_peak']})
+        second.record_observation('vmA', P1, 'bf', 'holt', 2.0, 1.0, 0.95, '2026-03')
+        self.score(second, '2026-03', months['2026-03'])
+        self.assertEqual(second.prune_month_contributions('2026-03', 'bf'), 1)
+        second.persist()
+        with open(first.scores_file, 'rb') as a, open(second.scores_file, 'rb') as b:
+            self.assertEqual(a.read(), b.read())
+        model = first.load()['scores']['vmA'][P1]['ev']['models']['holt']
+        self.assertEqual((model['observations'], model['first_scored_month'], model['last_scored_month'], model['status']),
+                         (7, '2026-01', '2026-07', 'ok'))
+        self.assertEqual(model['pinball_loss_sum'], math.fsum(e['pinball_loss'] for _, e in sorted(model['monthly_scores'].items())))
+
+    def test_a_ledger_with_nothing_scored_is_still_written(self):
+        # Its absence is read as a rebuild still to do; scoring that admits nobody still writes it.
+        ledger = T['ScoreLedger'](self.folder)
+        self.score(ledger, '2026-08', {})
+        ledger.persist()
+        with open(ledger.scores_file) as fh:
+            self.assertEqual(json.load(fh)['scores'], {})
+
 
 RUNTIME = all(importlib.util.find_spec(m) for m in ('numpy', 'pandas', 'scipy', 'statsmodels', 'sklearn', 'ruptures', 'pytdigest'))
 
@@ -563,7 +624,7 @@ class EndToEndTests(unittest.TestCase):
         cls.old = os.path.join(cls.case.folder, 'nfit.scores.json')
         with open(cls.old, 'w') as fh:
             fh.write('{"meta": {"schema_version": "2.0"}, "scores": {}}')
-        cls.ledger = os.path.join(cls.case.folder, 'nfit.scores.profile-requirement-1.json')
+        cls.ledger = os.path.join(cls.case.folder, 'nfit.scores.profile-requirement-2.json')
 
     @classmethod
     def tearDownClass(cls):
@@ -596,7 +657,7 @@ class EndToEndTests(unittest.TestCase):
         before = self.files()
         query = self.run_forecast('--participation-query', '--seasonal-event', 'ad')
         self.assertEqual(self.files(), before)
-        self.assertIn('candidates stored in 2026-09 (data ends 2026-09-12); quantity scored: profile-demand (profile-requirement-1)', query.stdout)
+        self.assertIn('candidates stored in 2026-09 (data ends 2026-09-12); quantity scored: profile-demand (profile-requirement-2)', query.stdout)
         self.assertIn('Target occurrence: 2026-10-01 to 2026-10-01, stored in 2026-10; observations verified', query.stdout)
         self.assertRegex(query.stdout, r'predictive_peak\s+Zone 2 \(nfit-profile\)\s+ev\s+participates\s+\d+  states profile-demand; frozen 2026-09-12')
         for name in P.LPARS + (M.SERIAL,):
@@ -644,7 +705,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertGreaterEqual(derived['multiplier_n'], 1)
         # The pool for selection is that of the latest month, for the occurrence its candidates name; the weekly outputs stay out.
         # Here that is October, whose candidates are for November's occurrence, which no history holds yet.
-        self.assertIn('ad, candidates for selection: those stored in 2026-10; quantity: profile-demand (profile-requirement-1)', text)
+        self.assertIn('ad, candidates for selection: those stored in 2026-10; quantity: profile-demand (profile-requirement-2)', text)
         self.assertIn('Occurrence ahead: 2026-11-01 to 2026-11-01\n', text)
         self.assertRegex(text, r'event_multiplier\s+Zone 3 \(nfit-forecast\)\s+ad\s+participates')
         self.assertRegex(text, r'holt\s+Zone 3 \(nfit-forecast\)\s+ad\s+withheld')
@@ -716,7 +777,7 @@ class EndToEndTests(unittest.TestCase):
 
         # The stored scoring block says who took part against which occurrence.
         scoring = snaps['2026-09']['ad']['AdaptiveForecast']['scoring']
-        self.assertEqual((scoring['_meta']['scoring_semantics'], scoring['_meta']['scored_against_month']), ('profile-requirement-1', '2026-10'))
+        self.assertEqual((scoring['_meta']['scoring_semantics'], scoring['_meta']['scored_against_month']), ('profile-requirement-2', '2026-10'))
         part = scoring['participation']
         self.assertEqual(part['holt_event']['status'], 'participates')
         self.assertEqual({m: part[m]['status'] for m in ('predictive_peak', 'multiplicative_seasonal', 'event_multiplier', 'holt')},
@@ -735,11 +796,23 @@ class EndToEndTests(unittest.TestCase):
         self.assertAlmostEqual(entry['target'], 1.3 * case.values['vmS'][P.PROFILE], places=3)
         self.assertEqual(entry['target_class'], 'observed')
 
-        # -- a rebuild repeats
+        # -- a rebuild repeats, byte for byte
+        with open(self.ledger, 'rb') as fh:
+            first_bytes = fh.read()
         self.run_forecast('--seasonal-event', 'ad', '--tournament', '--force-rescore')
         self.assertEqual(self.ledger_content(), first)
+        with open(self.ledger, 'rb') as fh:
+            self.assertEqual(fh.read(), first_bytes)
 
-        # -- a month whose candidates were made on other profile definitions is generated again
+        # -- a month scored under the previous semantics version is scored again (another event's run may already
+        #    have written this version's ledger); and a month whose candidates were made on other profile
+        #    definitions is generated again
+        path = os.path.join(case.folder, 'nfit.hist.2026-09.json')
+        with open(path) as fh:
+            september = json.load(fh)
+        september['2026-09']['SeasonalEventSnapshots']['ad']['AdaptiveForecast']['scoring']['_meta']['scoring_semantics'] = 'profile-requirement-1'
+        with open(path, 'w') as fh:
+            json.dump(september, fh)
         path = os.path.join(case.folder, 'nfit.hist.2026-10.json')
         with open(path) as fh:
             october = json.load(fh)
@@ -750,6 +823,7 @@ class EndToEndTests(unittest.TestCase):
             json.dump(october, fh)
         again = self.run_forecast('--seasonal-event', 'ad', '--tournament')
         self.assertIn('Profile Definitions Changed', again.stdout + again.stderr)
+        self.assertIn('Scoring Semantics Changed (profile-requirement-1 -> profile-requirement-2)', again.stdout + again.stderr)
         with open(path) as fh:
             self.assertEqual(json.load(fh)['2026-10']['SeasonalEventSnapshots']['ad']['AdaptiveForecast']['_meta']['profile_definitions'], current)
 
