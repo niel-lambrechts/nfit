@@ -49,9 +49,9 @@ def load():
     with open(FORECAST, encoding='utf-8') as fh:
         tree = ast.parse(fh.read())
     names = {'state_ceiling', 'load_states_timeline', 'timeline_ceiling', 'censored_fit_inputs', 'event_daily_support',
-             '_ceiling_sources_text', 'censored_classification', '_census_text'}
+             '_ceiling_sources_text', 'censored_classification', '_census_text', 'occurrence_pool_state'}
     consts = {'CENSORED_NEAR_LIMIT_EPS', 'CENSORING_MECHANISM', 'INFERRED_CENSORING_SCREEN', 'INFERRED_CENSORING_RUN_MINUTES',
-              'INFERRED_CENSORING_INTERVAL_S', 'CENSORED_CLASSES'}
+              'INFERRED_CENSORING_INTERVAL_S', 'CENSORED_CLASSES', 'POOL_STATES', 'POOL_STATE_TIE_ORDER'}
     classes = {'TobitModel', 'CLADModel', 'CensoredModelDiagnostics'} if sm is not None else set()
     methods = {'_censored_timeline_rows', '_censored_fit_withheld', '_censored_projection_model'}
     nodes = []
@@ -268,6 +268,27 @@ class InferredCensoring(unittest.TestCase):
         self.assertEqual(got['withheld'], {'clipping flag set but no sustained stay at the ceiling': 1})
         self.assertIsNone(got['reason'])
 
+    def test_the_pool_state_at_the_ceiling_is_read_cautiously(self):
+        state = NS['occurrence_pool_state']
+        self.assertEqual(state(None), 'not stated')
+        self.assertEqual(state(evidence()), 'not stated', 'written before the pool minutes')
+        minutes = lambda o, c, a, u: dict(evidence(), pool_minutes={'open': o, 'contested': c, 'alone': a, 'unknown': u})
+        self.assertEqual(state(minutes(0, 0, 0, 0)), 'none')
+        self.assertEqual(state(minutes(30, 8, 4, 0)), 'open')
+        self.assertEqual(state(minutes(8, 8, 8, 0)), 'contested', 'a tie: the more cautious state')
+        self.assertEqual(state(minutes(8, 0, 8, 0)), 'alone')
+        self.assertEqual(state(minutes(5, 5, 0, 10)), 'unknown', 'not observed as often as observed')
+        self.assertEqual(state(minutes(6, 5, 0, 10)), 'open')
+
+    def test_inputs_split_the_classes_by_pool_state(self):
+        spare = dict(evidence(), pool_minutes={'open': 20, 'contested': 2, 'alone': 0, 'unknown': 0})
+        busy = dict(evidence(run=4), pool_minutes={'open': 0, 'contested': 9, 'alone': 0, 'unknown': 1})
+        rows = [obs(DATES[0], 2.0), near(DATES[1], 3.84, ev=spare), obs(DATES[2], 3.92), near(DATES[3], 3.84, ev=busy)]
+        got = NS['censored_fit_inputs'](rows, set(DATES), [], None)
+        self.assertEqual(got['pools'], {'observed / pool not stated': 2, 'censored at the observed maximum (inferred) / pool open': 1,
+                                        'withheld / pool contested': 1})
+        self.assertEqual(got['classes'], {'observed': 2, 'censored at the observed maximum (inferred)': 1}, 'the classification is unchanged')
+
 
 @unittest.skipUnless(NS, 'nfit-forecast, pandas or numpy unavailable')
 class DailySupport(unittest.TestCase):
@@ -348,7 +369,8 @@ class CensoredModel(unittest.TestCase):
         self.assertEqual(withheld['heuristicEstimate'], 4.7)
         self.assertIn('not a fitted result', withheld['heuristicSource'])
         line = next(l for l in engine.log_messages if 'CENSORED FIT WITHHELD' in l)
-        self.assertIn(', ceilings=record:3, classes=censored at the ceiling:2|observed:1, notes=none. Using the ordinary forecast', line)
+        self.assertIn(', ceilings=record:3, classes=censored at the ceiling:2|observed:1, notes=none, pools=censored at the ceiling / pool not stated:2|'
+                      'observed / pool not stated:1. Using the ordinary forecast', line)
 
     def test_a_fit_and_no_breakout(self):
         week = lambda end: (pd.Timestamp(end) - pd.Timedelta(days=6)).strftime('%Y-%m-%d')

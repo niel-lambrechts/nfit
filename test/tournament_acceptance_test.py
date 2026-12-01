@@ -156,15 +156,20 @@ class PartsTests(unittest.TestCase):
             '[vm1][P] EXPERT OVERRIDE: High clipping confidence detected.',
             '[vm1][P] TOBIT DIAGNOSTIC: prediction=3.9000 sigma=0.2000 n=5 censored=2 below_limit=3 limits=constant 4.0000 '
             'interval_s=60 (recorded) ceilings=record:5 classes=censored at the ceiling:1|censored at the observed maximum (inferred):1|'
-            'observed:3 notes=observed although it stayed at the ceiling (unflagged):1 raw_pi=[3.5, 4.4] rails=none',
+            'observed:3 notes=observed although it stayed at the ceiling (unflagged):1 pools=censored at the observed maximum (inferred) / '
+            'pool open:1|observed / pool not stated:3 raw_pi=[3.5, 4.4] rails=none',
             '[vm1][P] MANUAL TOBIT FORECAST: 3.9000 cores (interval: [3.5, 4.4])',
             '[vm2][P] EXPERT OVERRIDE: High clipping confidence detected.',
             "[vm2][P] CENSORED FIT WITHHELD: 2 usable occurrence(s) (at least 3 needed). Occurrences usable=2, "
             "withheld={'clipping flag set but no sustained stay at the ceiling': 1}, removed by cleaning=0, ceilings=record:2, "
-            "classes=observed:2, notes=no clipping flag recorded:1. Using the ordinary forecast."])
+            "classes=observed:2, notes=no clipping flag recorded:1, pools=withheld / pool contested:1. Using the ordinary forecast."])
         got = A.censored_census(log)
         self.assertEqual(got['fit classes'], {'censored at the ceiling': 1, 'censored at the observed maximum (inferred)': 1, 'observed': 3})
         self.assertEqual(got['withheld classes'], {'observed': 2})
+        self.assertEqual(got['fit pools'], {'censored at the observed maximum (inferred) / pool open': 1, 'observed / pool not stated': 3})
+        self.assertEqual(got['withheld pools'], {'withheld / pool contested': 1})
+        self.assertEqual(A.censored_census(log.replace(' pools=censored at the observed maximum (inferred) / pool open:1|observed / pool not stated:3', ''))['notes'],
+                         got['notes'], 'a log written before the pool states: the notes read as before')
         self.assertEqual(got['withheld ceilings'], {'record': 2})
         self.assertEqual(got['notes'], {'observed although it stayed at the ceiling (unflagged)': 1, 'no clipping flag recorded': 1})
         self.assertEqual(got['not usable'], {'clipping flag set but no sustained stay at the ceiling': 1})
@@ -172,6 +177,7 @@ class PartsTests(unittest.TestCase):
         text = '\n'.join(A.census_report([('current', got, 2, {}, {})]))
         self.assertIn('observations of the fits, by clipping classification:', text)
         self.assertRegex(text, r'1 x censored at the observed maximum \(inferred\)')
+        self.assertIn('observations of the fits, by classification and pool state at the ceiling:', text)
         months = {'2026-10': {'SeasonalEventSnapshots': {'ev': {'forecast': {'ensemble_forecast': {
             'vm1': {'P': {'forecast': 3.9}}, 'vm2': {'P': {'forecast': 2.0}}}}}}}}
         values = A.forecast_values(months, 'ev')
