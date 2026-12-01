@@ -49,8 +49,9 @@ def load():
     with open(FORECAST, encoding='utf-8') as fh:
         tree = ast.parse(fh.read())
     names = {'state_ceiling', 'load_states_timeline', 'timeline_ceiling', 'censored_fit_inputs', 'event_daily_support',
-             '_ceiling_sources_text'}
-    consts = {'CENSORED_NEAR_LIMIT_EPS', 'CENSORING_MECHANISM'}
+             '_ceiling_sources_text', 'censored_classification', '_census_text'}
+    consts = {'CENSORED_NEAR_LIMIT_EPS', 'CENSORING_MECHANISM', 'INFERRED_CENSORING_SCREEN', 'INFERRED_CENSORING_RUN_MINUTES',
+              'INFERRED_CENSORING_INTERVAL_S', 'CENSORED_CLASSES'}
     classes = {'TobitModel', 'CLADModel', 'CensoredModelDiagnostics'} if sm is not None else set()
     methods = {'_censored_timeline_rows', '_censored_fit_withheld', '_censored_projection_model'}
     nodes = []
@@ -195,6 +196,79 @@ class ObservationRules(unittest.TestCase):
             self.assertEqual(NS['load_states_timeline'](os.path.join(folder, 'missing')), {})
 
 
+def evidence(run=20, interval=60, status='assessed', reason=None):
+    out = {'version': 1, 'status': status, 'sampling_interval_s': interval, 'minutes_at_90': 400, 'minutes_at_95': 160,
+           'minutes_at_99': 0, 'longest_run_minutes': run}
+    if reason:
+        out = {'version': 1, 'status': status, 'reason': reason}
+    return out
+
+
+def near(date, value, *, kind='virtual processors', ev=None, clipped=True, **kw):
+    """An occurrence near its 4-core ceiling, as v10 stores it: with its ceiling evidence and kind."""
+    row = obs(date, value, clipped=clipped, **kw)
+    row.update({'ceiling_evidence': ev, 'ceiling_kind': kind, 'flag_missing': False})
+    return row
+
+
+@unittest.skipUnless(NS, 'nfit-forecast, pandas or numpy unavailable')
+class InferredCensoring(unittest.TestCase):
+    """D-049: a flagged occurrence held at its VPs is censored at its own raw maximum where its ceiling evidence shows an
+    unbroken stay at the ceiling; the below-limit count and the earlier rule elsewhere are unchanged."""
+
+    def classify(self, row, interval=60):
+        return NS['censored_classification'](row, 4.0, interval)
+
+    def test_a_sustained_stay_at_the_vps_is_censored_at_its_own_maximum(self):
+        self.assertEqual(self.classify(near(DATES[0], 3.84, ev=evidence())), ('censored at the observed maximum (inferred)', 3.84, None))
+        self.assertEqual(self.classify(near(DATES[0], 3.80, ev=evidence(run=10))), ('censored at the observed maximum (inferred)', 3.80, None),
+                         'exactly 95% of the ceiling, a run of exactly 10 minutes')
+
+    def test_without_a_sustained_stay_or_below_95_per_cent_it_is_withheld(self):
+        self.assertEqual(self.classify(near(DATES[0], 3.84, ev=evidence(run=9)))[:2],
+                         (None, 'clipping flag set but no sustained stay at the ceiling'))
+        self.assertEqual(self.classify(near(DATES[0], 3.70, ev=evidence()))[:2], (None, 'clipping flag set but no sustained stay at the ceiling'))
+        self.assertEqual(self.classify(near(DATES[0], 3.99, ev=evidence(run=3)))[:2], (None, 'clipping flag set but no sustained stay at the ceiling'),
+                         'at the ceiling without a sustained stay: the evidence decides, not the band')
+
+    def test_unassessed_evidence_is_withheld_with_its_reason(self):
+        row = near(DATES[0], 3.99, ev=evidence(status='unassessed', reason='the raw maximum is not reproduced'))
+        self.assertEqual(self.classify(row)[:2], (None, 'ceiling evidence not reproduced (the raw maximum is not reproduced)'),
+                         'measured again and not reproduced: never returned to the earlier rule')
+
+    def test_the_earlier_rule_elsewhere(self):
+        note = 'flagged with evidence, outside the inferred rule (another ceiling or interval)'
+        for kind in ('entitlement', 'pool size', None):
+            self.assertEqual(self.classify(near(DATES[0], 3.98, kind=kind, ev=evidence())), ('censored at the ceiling', 4.0, note), kind)
+            self.assertEqual(self.classify(near(DATES[0], 3.84, kind=kind, ev=evidence())),
+                             (None, 'clipping flag set but the value is below its limit', note), kind)
+        self.assertEqual(self.classify(near(DATES[0], 3.84, ev=evidence(interval=300)), interval=300)[:2],
+                         (None, 'clipping flag set but the value is below its limit'), '300-second evidence: the earlier rule')
+        self.assertEqual(self.classify(near(DATES[0], 3.84, ev=evidence()), interval=300)[:2],
+                         (None, 'clipping flag set but the value is below its limit'), 'the record at another interval')
+        self.assertEqual(self.classify(near(DATES[0], 3.98)), ('censored at the ceiling', 4.0, None), 'no evidence (written before it)')
+        self.assertEqual(self.classify(near(DATES[0], 3.84))[:2], (None, 'clipping flag set but the value is below its limit'))
+
+    def test_unflagged_and_missing_flags_are_observed_and_counted_apart(self):
+        self.assertEqual(self.classify(near(DATES[0], 3.92, clipped=False, ev=evidence())),
+                         ('observed', 4.0, 'observed although it stayed at the ceiling (unflagged)'))
+        missing = near(DATES[0], 3.92, clipped=False)
+        missing['flag_missing'] = True
+        self.assertEqual(self.classify(missing), ('observed', 4.0, 'no clipping flag recorded'))
+
+    def test_inputs_keep_ceilings_and_censoring_points_apart(self):
+        rows = [obs(DATES[0], 2.0), near(DATES[1], 3.84, ev=evidence()), obs(DATES[2], 3.92), near(DATES[3], 3.99),
+                near(DATES[4], 3.84, ev=evidence(run=4))]
+        got = NS['censored_fit_inputs'](rows, set(DATES), [], None)
+        self.assertEqual(got['limits'], [4.0, 4.0, 4.0, 4.0], 'the ceilings: reporting, the below-limit count, the daily diagnostics')
+        self.assertEqual(got['points'], [4.0, 3.84, 4.0, 4.0], 'the censoring points the fit uses')
+        self.assertEqual(got['censored'], [False, True, False, True])
+        self.assertEqual(got['below_limit'], 2, 'an unflagged 98% observation is below its limit, as before; an inferred one is not')
+        self.assertEqual(got['classes'], {'observed': 2, 'censored at the observed maximum (inferred)': 1, 'censored at the ceiling': 1})
+        self.assertEqual(got['withheld'], {'clipping flag set but no sustained stay at the ceiling': 1})
+        self.assertIsNone(got['reason'])
+
+
 @unittest.skipUnless(NS, 'nfit-forecast, pandas or numpy unavailable')
 class DailySupport(unittest.TestCase):
 
@@ -274,7 +348,7 @@ class CensoredModel(unittest.TestCase):
         self.assertEqual(withheld['heuristicEstimate'], 4.7)
         self.assertIn('not a fitted result', withheld['heuristicSource'])
         line = next(l for l in engine.log_messages if 'CENSORED FIT WITHHELD' in l)
-        self.assertIn(', ceilings=record:3. Using the ordinary forecast', line)
+        self.assertIn(', ceilings=record:3, classes=censored at the ceiling:2|observed:1, notes=none. Using the ordinary forecast', line)
 
     def test_a_fit_and_no_breakout(self):
         week = lambda end: (pd.Timestamp(end) - pd.Timedelta(days=6)).strftime('%Y-%m-%d')
@@ -298,6 +372,28 @@ class CensoredModel(unittest.TestCase):
         self.assertEqual(meta['saturationEvidence']['days'], 35, 'evidence over the five week-long windows only, with its denominator')
         self.assertIn('own clipping flag', meta['censoringMechanism'])
         self.assertFalse(any('BREAKOUT' in line for line in engine.log_messages))
+
+    def test_the_fit_censors_an_inferred_occurrence_at_its_own_maximum(self):
+        # Two occurrences held at 4 VPs: one reached the ceiling (censored there), one stayed at 96% for 20 minutes
+        # (censored at 3.84, inferred). The forecast is a censored fit, its log and metadata state the classes.
+        week = lambda end: (pd.Timestamp(end) - pd.Timedelta(days=6)).strftime('%Y-%m-%d')
+        rows = [obs(DATES[0], 2.0, start=week(DATES[0])), obs(DATES[1], 2.4, start=week(DATES[1])),
+                near(DATES[2], 3.84, ev=evidence(), start=week(DATES[2])), obs(DATES[3], 2.9, start=week(DATES[3])),
+                near(DATES[4], 3.99, start=week(DATES[4]))]
+        engine = Engine(rows)
+        result = NS['_censored_projection_model'](engine, self.series(DATES), {}, {})
+        self.assertIsNotNone(result['forecast'])
+        inputs = result['meta']['censoredInputs']
+        self.assertEqual(inputs['classes'], {'observed': 3, 'censored at the observed maximum (inferred)': 1, 'censored at the ceiling': 1})
+        self.assertEqual((inputs['censored'], inputs['belowLimit']), (2, 3))
+        self.assertIn('inferred censoring', result['meta']['censoringMechanism'])
+        line = next(l for l in engine.log_messages if 'TOBIT DIAGNOSTIC: ' in l)
+        self.assertIn(' classes=censored at the ceiling:1|censored at the observed maximum (inferred):1|observed:3 notes=none ', line)
+        # Censoring at the observed maximum claims less than censoring at the ceiling: the fit's forecast is lower.
+        at_ceiling = [dict(r) for r in rows]
+        at_ceiling[2]['response'] = 3.98
+        ceiling_fit = NS['_censored_projection_model'](Engine(at_ceiling), self.series(DATES), {}, {})
+        self.assertLess(result['forecast'], ceiling_fit['forecast'])
 
     def test_the_daily_diagnostics_take_per_day_limits(self):
         week = lambda end: (pd.Timestamp(end) - pd.Timedelta(days=6)).strftime('%Y-%m-%d')

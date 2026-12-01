@@ -149,6 +149,40 @@ class PartsTests(unittest.TestCase):
         for name in ('vm1', 'vm2', 'vm3'):
             self.assertNotIn(name, text)
 
+    def test_clipping_classes_and_forecast_movement(self):
+        # D-049: observations by clipping classification, from the fit's and the withheld line; observations counted
+        # apart; the pairs fitted; and how far their forecasts moved against an earlier run.
+        log = '\n'.join([
+            '[vm1][P] EXPERT OVERRIDE: High clipping confidence detected.',
+            '[vm1][P] TOBIT DIAGNOSTIC: prediction=3.9000 sigma=0.2000 n=5 censored=2 below_limit=3 limits=constant 4.0000 '
+            'interval_s=60 (recorded) ceilings=record:5 classes=censored at the ceiling:1|censored at the observed maximum (inferred):1|'
+            'observed:3 notes=observed although it stayed at the ceiling (unflagged):1 raw_pi=[3.5, 4.4] rails=none',
+            '[vm1][P] MANUAL TOBIT FORECAST: 3.9000 cores (interval: [3.5, 4.4])',
+            '[vm2][P] EXPERT OVERRIDE: High clipping confidence detected.',
+            "[vm2][P] CENSORED FIT WITHHELD: 2 usable occurrence(s) (at least 3 needed). Occurrences usable=2, "
+            "withheld={'clipping flag set but no sustained stay at the ceiling': 1}, removed by cleaning=0, ceilings=record:2, "
+            "classes=observed:2, notes=no clipping flag recorded:1. Using the ordinary forecast."])
+        got = A.censored_census(log)
+        self.assertEqual(got['fit classes'], {'censored at the ceiling': 1, 'censored at the observed maximum (inferred)': 1, 'observed': 3})
+        self.assertEqual(got['withheld classes'], {'observed': 2})
+        self.assertEqual(got['withheld ceilings'], {'record': 2})
+        self.assertEqual(got['notes'], {'observed although it stayed at the ceiling (unflagged)': 1, 'no clipping flag recorded': 1})
+        self.assertEqual(got['not usable'], {'clipping flag set but no sustained stay at the ceiling': 1})
+        self.assertEqual(got['fitted pairs'], {('vm1', 'P')})
+        text = '\n'.join(A.census_report([('current', got, 2, {}, {})]))
+        self.assertIn('observations of the fits, by clipping classification:', text)
+        self.assertRegex(text, r'1 x censored at the observed maximum \(inferred\)')
+        months = {'2026-10': {'SeasonalEventSnapshots': {'ev': {'forecast': {'ensemble_forecast': {
+            'vm1': {'P': {'forecast': 3.9}}, 'vm2': {'P': {'forecast': 2.0}}}}}}}}
+        values = A.forecast_values(months, 'ev')
+        self.assertEqual(values, {('vm1', 'P'): 3.9, ('vm2', 'P'): 2.0})
+        moved = A.movement({('vm1', 'P'): 3.0, ('vm2', 'P'): 2.0}, values, got['fitted pairs'])
+        self.assertEqual(moved[0], 1)
+        self.assertAlmostEqual(moved[1], 1.3)
+        self.assertEqual(moved[6], 1.0)
+        self.assertIn('1 pairs; forecast now / then: median 1.300', A.movement_line('x', moved))
+        self.assertIn('no pair to compare', A.movement_line('x', A.movement({}, values, got['fitted pairs'])))
+
     def test_candidate_sources_are_written_into_the_event_of_the_copy_only(self):
         folder = tempfile.mkdtemp(prefix='acc-')
         self.addCleanup(lambda: shutil.rmtree(folder, ignore_errors=True))
@@ -371,8 +405,8 @@ class EndToEndTests(unittest.TestCase):
         (work / 'case' / 'history' / M.SERIAL / 'nfit.scores.profile-requirement-1.json').write_text(json.dumps(previous))
         before = A.fingerprint(work)
 
-        run = subprocess.run([sys.executable, TOOL, '--work', str(work), '--event', 'ad', '--seasonality', str(seasonality), '--no-seasonal-run'],
-                             capture_output=True, text=True, timeout=160)
+        run = subprocess.run([sys.executable, TOOL, '--work', str(work), '--event', 'ad', '--seasonality', str(seasonality), '--no-seasonal-run',
+                              '--screen-sensitivity'], capture_output=True, text=True, timeout=300)
         text = run.stdout
         self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[-2500:])
         self.assertEqual(A.fingerprint(work), before)                               # the kept tree: nothing written, nothing removed
@@ -388,6 +422,10 @@ class EndToEndTests(unittest.TestCase):
         self.assertRegex(text, r'predictive_peak\s+\d+\s+\d+\s+\d+\.\d{4}')
         self.assertIn('none: every selection falls back to the median of the pool (bootstrap)', text)     # one scored occurrence is not five
         self.assertIn('Ledger rebuilt from nothing: identical, byte for byte', text)
+        # The raw-maximum screen of inferred censoring, run again at 99% and 97% at the end (D-049).
+        self.assertIn('Sensitivity of inferred censoring to the raw-maximum screen (the unbroken 10-minute run held fixed)', text)
+        self.assertRegex(text, r'screen\s+fits\s+inferred\s+at the ceiling\s+withheld\n  95% \(this version\)\s+\d+\s+\d+\s+\d+\s+\d+\n'
+                               r'  99%\s+\d+\s+\d+\s+\d+\s+\d+\n  97%\s+\d+\s+\d+\s+\d+\s+\d+\n')
         # October's candidates are for 1 November, after the latest observed occurrence: awaiting it, not missing.
         self.assertRegex(text, r'2026-10 \(data ends [\d-]+\), scored against the occurrence ending 2026-11-01, not yet observed')
         self.assertRegex(text, r'awaiting observed occurrence\s+event_multiplier\s+ad\s+0 pairs')
