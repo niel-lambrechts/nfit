@@ -623,6 +623,11 @@ my $physb_history_flag;      # --[no-]physb-history: PhysBMetrics blocks in mont
 my $PHYSB_HISTORY_SCHEMA_VERSION = 1;
 my $PHYSB_HISTORY_FEATURE        = 'PhysB-v1';
 
+# --backfill-ceiling-evidence: with --update-history, stored event occurrences near their ceiling that carry no
+# ceiling evidence are measured again on the staged data; the evidence is added where the measurement reproduces the
+# stored occurrence (v10 D-049).
+my $backfill_ceiling_evidence_flag = 0;
+
 # --[no-]pool-history: observed pool busy and configuration in monthly history.
 my $pool_history_flag;
 my $POOL_HISTORY_PROJECTION = 'observed-pool-busy-1';   # what a reader may expect in the block
@@ -997,6 +1002,7 @@ my @option_spec = (
     'update-history'             => \$update_history_flag,
     'physb-history!'             => \$physb_history_flag,
     'pool-history!'              => \$pool_history_flag,
+    'backfill-ceiling-evidence'  => \$backfill_ceiling_evidence_flag,
     'candidate-proposals=s' => \$candidate_snapshot,
     'candidate-test' => \$candidate_test,
     'candidate-window=s' => \$candidate_window,
@@ -26127,6 +26133,10 @@ sub _execute_history_pass {
 #   7. $profiles_aref (array ref): Reference to the profiles array
 #   8. $baseline_start (Time::Piece): Baseline analysis period start
 #   9. $baseline_end (Time::Piece): Baseline analysis period end
+#  10. $peak_start (Time::Piece): Peak period start
+#  11. $manifest_href (hash ref): The manifest the peak was measured with
+#  12. $occurrences_only (boolean, optional): The occurrence records of the peak are all that is wanted (the ceiling
+#      evidence backfill, v10 D-049): no baseline results are needed. Such a result is never stored as a snapshot.
 #
 # RETURNS:
 #   - Hash reference to the complete snapshot structure, or undef on failure
@@ -26134,7 +26144,7 @@ sub _execute_history_pass {
 sub _assemble_seasonal_snapshot {
     my ($peak_results_href, $baseline_results_href, $residual_results_href,
         $event_config, $event_name, $peak_end, $profiles_aref, $baseline_start, $baseline_end,
-        $peak_start, $manifest_href) = @_;
+        $peak_start, $manifest_href, $occurrences_only) = @_;
 
     # Validate that profiles array was passed correctly
     unless (ref($profiles_aref) eq 'ARRAY' && @$profiles_aref) {
@@ -26487,7 +26497,7 @@ sub _assemble_seasonal_snapshot {
     # ======================================================================
     # STEP 4: Validate and return
     # ======================================================================
-    unless (scalar keys %peak_period_results && scalar keys %baseline_period_results) {
+    unless (scalar keys %peak_period_results && (scalar keys %baseline_period_results || $occurrences_only)) {
         warn "      - WARNING: Could not generate valid peak/baseline data for event '$event_name'. Skipping snapshot.\n";
         return undef;
     }
@@ -27075,6 +27085,22 @@ sub _mark_scores_invalid_for_snapshot {
 }
 
 # ==============================================================================
+# SUBROUTINE: _seasonal_history_manifest
+# PURPOSE:    The manifest a seasonal snapshot's peak and baseline are measured with: every profile, sanitised for
+#             history, with the event's exclusions where it has any. Shared by the snapshot generator and the ceiling
+#             evidence backfill, so both measure on one basis.
+# ==============================================================================
+sub _seasonal_history_manifest
+{
+    my ($exclusions_href) = @_;
+    my $runq_behavior = $runq_perc_behavior_mode // 'none';
+    my $tactical_manifest = build_transform_manifest(\@profiles, $nfit_runq_avg_method_str, $runq_behavior);
+    my $manifest = _sanitise_manifest_for_history($tactical_manifest);
+    _inject_exclusions_into_manifest($manifest, $exclusions_href) if defined $exclusions_href;
+    return $manifest;
+}
+
+# ==============================================================================
 # SUBROUTINE: _generate_seasonal_snapshot_for_period
 # PURPOSE:    Performs single-pass analysis for a seasonal event's peak and
 #             baseline periods using the manifest-driven Single Pass Engine
@@ -27092,14 +27118,7 @@ sub _generate_seasonal_snapshot_for_period {
     # ======================================================================
     # STEP 1: Build and sanitise the main manifest (all profiles)
     # ======================================================================
-    my $runq_behavior = $runq_perc_behavior_mode // 'none';
-    my $tactical_manifest = build_transform_manifest(\@profiles, $nfit_runq_avg_method_str, $runq_behavior);
-    my $main_historical_manifest = _sanitise_manifest_for_history($tactical_manifest);
-
-    # --- INJECT EXCLUSIONS IF PRESENT ---
-    if (defined $exclusions_href) {
-        _inject_exclusions_into_manifest($main_historical_manifest, $exclusions_href);
-    }
+    my $main_historical_manifest = _seasonal_history_manifest($exclusions_href);
 
     # ======================================================================
     # STEP 2: Build and sanitise the residual manifest (if configured)
@@ -27328,12 +27347,23 @@ sub update_monthly_history {
     }
     print STDERR "  ✓ Data Cache examination complete\n";
 
+    # Stored occurrences near their ceiling without ceiling evidence (v10 D-049), outside the months processed anew.
+    my ($evidence_jobs, $evidence_skipped) = ([], {});
+    if ($backfill_ceiling_evidence_flag)
+    {
+        ($evidence_jobs, $evidence_skipped) = _plan_ceiling_evidence_backfill(
+            $history_data, { map { ($_->{key} => 1) } @months_to_process }, $seasonality_config,
+            gmtime($cache_start_obj->epoch)->ymd, gmtime($cache_end_obj->epoch)->ymd, _profile_definitions_fingerprint(\@profiles));
+        print STDERR "  ↳  Ceiling evidence: $evidence_skipped->{$_} stored occurrence(s) near their ceiling not measured again ($_)\n"
+            foreach (sort keys %$evidence_skipped);
+    }
+
     # Pre-execution validation for the first month to be processed
     if (@months_to_process) {
         my $first_month_key = $months_to_process[0]{key};
         _validate_pre_update_conditions($system_cache_dir, $first_month_key, $force_flag);
     }
-    if (@months_to_process || @physb_months || @missing_physb_months || @pool_months) {
+    if (@months_to_process || @physb_months || @missing_physb_months || @pool_months || @$evidence_jobs) {
         # Create checkpoint backup before any modifications
         print STDERR "  • Creating pre-tactical checkpoint backup\n";
         _create_checkpoint_backup($system_cache_dir, 'pre-tactical', 1);
@@ -27369,6 +27399,9 @@ sub update_monthly_history {
         print STDERR "  ↳  Member exposure blocks absent or out of date for: " . join(", ", @exposure_keys) . "\n" if @exposure_keys;
         $pool_months_written = _build_pool_history($system_cache_dir, \@pool_months, $history_data, $pool_context, $exposure);
     }
+    my $evidence_written = @$evidence_jobs ? _backfill_ceiling_evidence($system_cache_dir, $evidence_jobs, $history_data, $seasonality_config) : 0;
+    print STDERR "  ↳  --backfill-ceiling-evidence: no stored occurrence near its ceiling can be given ceiling evidence\n"
+        if ($backfill_ceiling_evidence_flag && !@$evidence_jobs);
 
     # Track if this was a first run (no pre-existing partitions in the canonical history dir).
     # _write_full_history dies on failure, so reaching this point confirms a successful write.
@@ -27385,7 +27418,7 @@ sub update_monthly_history {
 
     # --- Step 4: Final Write ---
     # The history file is written only ONCE at the end if any changes were made.
-    if (@months_to_process || @physb_months || @missing_physb_months || $pool_months_written || $was_enriched) {
+    if (@months_to_process || @physb_months || @missing_physb_months || $pool_months_written || $was_enriched || $evidence_written) {
         print "  ↳  Finalising updates to history cache.\n";
 
         _write_full_history($system_cache_dir, $history_data);
@@ -27728,6 +27761,182 @@ sub _occurrence_ceiling_evidence
     $out{runq_per_vp_near} = 0 + $e->{runqPerVpNear} if looks_like_number($e->{runqPerVpNear} // '');
     $out{runq_per_vp_mid}  = 0 + $e->{runqPerVpMid}  if looks_like_number($e->{runqPerVpMid} // '');
     return \%out;
+}
+
+# ==============================================================================
+# SUBROUTINE: _occurrence_needs_ceiling_evidence
+# PURPOSE:    Whether a stored occurrence lacks the ceiling evidence it would carry if written today (v10 D-049): a
+#             window not stated as measured in part, a raw maximum at $OCCURRENCE_EVIDENCE_FROM of its ceiling or more
+#             (the ceiling it states, or for an older record the limit stored with its snapshot's clipping block), and
+#             no ceiling_evidence yet (assessed or not). Pure.
+# ARGS:       the stored occurrence (hash ref), its snapshot's clipping block for the LPAR and profile (hash ref or undef).
+# RETURNS:    1 or 0.
+# ==============================================================================
+sub _occurrence_needs_ceiling_evidence
+{
+    my ($record, $clip_block) = @_;
+    return 0 unless (ref($record) eq 'HASH' && !exists $record->{ceiling_evidence} && ($record->{window_coverage} // '') ne 'partial');
+    return 0 unless (defined $record->{vm} && defined $record->{profile}
+                     && ($record->{occurrence_start} // '') =~ /^\d{4}-\d{2}-\d{2}$/ && ($record->{occurrence_end} // '') =~ /^\d{4}-\d{2}-\d{2}$/);
+    my $ceiling = $record->{ceiling} // ((ref($clip_block) eq 'HASH') ? $clip_block->{capacityLimit} : undef);
+    my $raw = $record->{raw_peak_value};
+    return (looks_like_number($ceiling // '') && $ceiling > 0 && looks_like_number($raw // '')
+            && $raw >= $OCCURRENCE_EVIDENCE_FROM * $ceiling) ? 1 : 0;
+}
+
+# ==============================================================================
+# SUBROUTINE: _reproduce_ceiling_evidence
+# PURPOSE:    The ceiling evidence a stored occurrence gains from a new measurement of its window (v10 D-049): the new
+#             measurement's evidence where it reproduces the stored occurrence (a window in one configuration state,
+#             the same raw maximum, ceiling and sampling interval); otherwise unassessed with the reason. Where the
+#             stored snapshot states no definitions, the evidence notes that it was read on today's. Pure.
+# ARGS:       the stored occurrence, the limit stored with its snapshot where the record states none, the new
+#             occurrence record (or undef), whether the stored snapshot states its definitions.
+# RETURNS:    { evidence => hash ref, kind => string or undef }.
+# ==============================================================================
+sub _reproduce_ceiling_evidence
+{
+    my ($stored, $stored_limit, $new, $definitions_stated) = @_;
+    my $unassessed = sub { return { evidence => { version => $OCCURRENCE_EVIDENCE_VERSION, status => 'unassessed', reason => $_[0] } }; };
+    return $unassessed->('not measured again: the LPAR has no data for the window') unless (ref($new) eq 'HASH');
+    return $unassessed->('the window is no longer measured in one configuration state') unless (($new->{window_coverage} // '') eq 'complete');
+    my ($raw, $raw_again) = ($stored->{raw_peak_value}, $new->{raw_peak_value});
+    return $unassessed->('the raw maximum is not reproduced')
+        unless (looks_like_number($raw_again // '') && abs($raw_again - $raw) <= 1e-6 * ($raw > 1 ? $raw : 1));
+    my $ceiling = $stored->{ceiling} // $stored_limit;
+    return $unassessed->('the ceiling is not reproduced')
+        unless (looks_like_number($new->{ceiling} // '') && abs($new->{ceiling} - $ceiling) < 0.005);
+    return $unassessed->('the sampling interval is not reproduced')
+        if (defined $stored->{sampling_interval_s} && ($new->{sampling_interval_s} // -1) != $stored->{sampling_interval_s});
+    my $evidence = $new->{ceiling_evidence};
+    return $unassessed->('no ceiling evidence from the engine') unless (ref($evidence) eq 'HASH');
+    $evidence = { %$evidence };
+    $evidence->{basis_note} = 'the stored occurrence states no profile definitions: read on the definitions in force'
+        if (($evidence->{status} // '') eq 'assessed' && !$definitions_stated);
+    return { evidence => $evidence, kind => $new->{ceiling_kind} };
+}
+
+# ==============================================================================
+# SUBROUTINE: _plan_ceiling_evidence_backfill
+# PURPOSE:    The stored event windows whose occurrences need ceiling evidence (v10 D-049), outside the months this run
+#             processes anew: one job per month, event and window, with its occurrences. A window is not measured again
+#             where the event is no longer configured, the staged data does not hold every day of it, or its snapshot's
+#             stated definitions differ from today's: its occurrences stay as they are (never assessed), counted by
+#             reason. Pure.
+# ARGS:       the unified history (hash ref), the months processed anew (hash ref of month keys), the seasonality
+#             configuration, the first and last day of the staged data, today's profile definitions fingerprint.
+# RETURNS:    (array ref of { month, event, start, end, records => [ [record, stored limit] ] } in month order,
+#              hash ref of occurrences not measured again by reason).
+# ==============================================================================
+sub _plan_ceiling_evidence_backfill
+{
+    my ($history_href, $skip_href, $seasonality_config, $first_day, $last_day, $profile_definitions) = @_;
+    my (@jobs, %skipped);
+    foreach my $month (sort grep { /^\d{4}-\d{2}$/ } keys %{ $history_href // {} })
+    {
+        next if $skip_href->{$month};
+        my $snapshots = _safe_dig($history_href, $month, 'SeasonalEventSnapshots');
+        next unless (ref($snapshots) eq 'HASH');
+        foreach my $event (sort keys %$snapshots)
+        {
+            my $results = _safe_dig($snapshots, $event, 'results');
+            my $peaks = (ref($results) eq 'HASH') ? $results->{OccurrencePeaks} : undef;
+            next unless (ref($peaks) eq 'ARRAY');
+            my %by_window;
+            foreach my $record (@$peaks)
+            {
+                my $clip = _safe_dig($results, 'ClippingInfo', ($record->{vm} // ''), ($record->{profile} // ''));
+                next unless _occurrence_needs_ceiling_evidence($record, $clip);
+                my $limit = (ref($clip) eq 'HASH') ? $clip->{capacityLimit} : undef;
+                push @{ $by_window{"$record->{occurrence_start} $record->{occurrence_end}"} }, [ $record, $limit ];
+            }
+            next unless %by_window;
+            my $event_config = (ref($seasonality_config) eq 'HASH') ? $seasonality_config->{$event} : undef;
+            my $stated = $snapshots->{$event}{definitions};
+            foreach my $window (sort keys %by_window)
+            {
+                my ($start, $end) = split / /, $window;
+                my $why_not = (ref($event_config) ne 'HASH')                        ? 'the event is no longer configured'
+                            : ($start lt ($first_day // '9999') || $end gt ($last_day // ''))
+                                                                                    ? 'the staged data does not hold the whole window'
+                            : (ref($stated) eq 'HASH'
+                               && (($stated->{profile_definitions} // '') ne ($profile_definitions // '')
+                                   || ($stated->{exclusion_definitions} // '') ne _exclusion_definitions_fingerprint($event_config)))
+                                                                                    ? 'the profile or exclusion definitions changed since it was stored'
+                            : undef;
+                if ($why_not)
+                {
+                    $skipped{$why_not} += scalar @{ $by_window{$window} };
+                    next;
+                }
+                push @jobs, { month => $month, event => $event, start => $start, end => $end, records => $by_window{$window},
+                              definitions_stated => (ref($stated) eq 'HASH') ? 1 : 0 };
+            }
+        }
+    }
+    return (\@jobs, \%skipped);
+}
+
+# ==============================================================================
+# SUBROUTINE: _backfill_ceiling_evidence
+# PURPOSE:    Measures each planned event window again (the peak pass of its snapshot, on today's profiles and the
+#             event's exclusions) and gives each of its occurrences the evidence _reproduce_ceiling_evidence allows
+#             (v10 D-049). Only ceiling_evidence and ceiling_kind of an occurrence are written. Where the measurement
+#             of a window produces nothing (the engine failed), its occurrences are left as they were.
+# ARGS:       cache directory, jobs (_plan_ceiling_evidence_backfill), unified history (changed in place), seasonality
+#             configuration.
+# RETURNS:    the number of occurrences given evidence (assessed or unassessed).
+# ==============================================================================
+sub _backfill_ceiling_evidence
+{
+    my ($system_cache_dir, $jobs, $history_href, $seasonality_config) = @_;
+    my $count = 0;
+    $count += scalar(@{ $_->{records} }) foreach (@$jobs);
+    print STDERR "  ↳  Ceiling evidence: $count stored occurrence(s) near their ceiling in " . scalar(@$jobs)
+               . " event window(s) to measure again\n";
+    my (%assessed, %unassessed, $written, $failed);
+    foreach my $job (@$jobs)
+    {
+        my $event_config = $seasonality_config->{ $job->{event} };
+        my $exclusions = defined $event_config->{exclude_dates}
+            ? _parse_exclusion_dates($event_config->{exclude_dates}, _get_known_vms_from_cache($system_cache_dir))
+            : undef;
+        my $manifest = _seasonal_history_manifest($exclusions);
+        my ($start, $end) = map { Time::Piece->strptime($_, '%Y-%m-%d') } ($job->{start}, $job->{end});
+        # The pass name is part of a file name: no space.
+        my $peak = _execute_history_pass($system_cache_dir, $manifest, $start, $end, 1, 'CeilingEvidence');
+        # A measurement that produced nothing (the engine failed) gives no verdict: the occurrences stay as they were.
+        unless (ref($peak) eq 'HASH' && %$peak)
+        {
+            $failed += scalar @{ $job->{records} };
+            next;
+        }
+        my $again;
+        {
+            local $SIG{__WARN__} = sub { };
+            $again = _assemble_seasonal_snapshot($peak, {}, {}, $event_config, $job->{event}, $end, \@profiles,
+                                                 undef, undef, $start, $manifest, 1);
+        }
+        _annotate_occurrence_cadence($again, $history_href) if $again;
+        my %new = map { ("$_->{vm}\x00$_->{profile}" => $_) }
+                  grep { ref($_) eq 'HASH' } @{ _safe_dig($again, 'results', 'OccurrencePeaks') // [] };
+
+        foreach my $pair (@{ $job->{records} })
+        {
+            my ($record, $limit) = @$pair;
+            my $result = _reproduce_ceiling_evidence($record, $limit, $new{"$record->{vm}\x00$record->{profile}"}, $job->{definitions_stated});
+            $record->{ceiling_evidence} = $result->{evidence};
+            $record->{ceiling_kind} = $result->{kind} if defined $result->{kind};
+            $written++;
+            if (($result->{evidence}{status} // '') eq 'assessed') { $assessed{all}++; }
+            else { $unassessed{ $result->{evidence}{reason} }++; }
+        }
+        $history_href->{ $job->{month} }{Metadata}{LastUpdated} = localtime()->datetime();
+    }
+    print STDERR "  ✓ Ceiling evidence: " . ($assessed{all} // 0) . " added"
+               . join('', map { "; $unassessed{$_} unassessed ($_)" } sort keys %unassessed)
+               . ($failed ? "; $failed left as they were (the measurement failed)" : '') . "\n";
+    return $written // 0;
 }
 
 # ==============================================================================
@@ -39447,6 +39656,14 @@ Model behaviour depends on the event configuration:
                                               --physb-history, a cache without one is marked unavailable in monthly
                                               metadata; --no-physb-history writes none.
                                               Stored months gain blocks without their PhysC analysis changing.
+
+  --backfill-ceiling-evidence               : With --update-history, measure again the stored event occurrences that
+                                              reached 90% of their ceiling but carry no ceiling evidence (history
+                                              written before it existed), where the staged data still holds their
+                                              window. The evidence is added where the measurement reproduces the stored
+                                              occurrence (raw maximum, ceiling, sampling interval, one configuration
+                                              state); otherwise the occurrence is marked unassessed, with the reason.
+                                              Nothing else in a stored month changes; a second run changes nothing.
 
   --[no-]pool-history                       : With --update-history, add PoolHistory blocks when the cache holds pool
                                               observations (automatic; --no-pool-history writes none): per pool, the concurrent busy cores per UTC day and the

@@ -337,10 +337,18 @@ class EndToEndTests(unittest.TestCase):
                                   .replace("'nfit.scores.profile-requirement-2.json'", "'nfit.scores.profile-requirement-1.json'"))
         before = A.fingerprint(work)
         run = subprocess.run([sys.executable, TOOL, '--work', str(work), '--event', 'ad', '--seasonality', str(seasonality), '--no-seasonal-run',
-                              '--no-sizing', '--previous-forecast', str(previous)], capture_output=True, text=True, timeout=170)
+                              '--no-sizing', '--previous-forecast', str(previous), '--backfill-ceiling-evidence'],
+                             capture_output=True, text=True, timeout=170)
         text = run.stdout
         self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[-2500:])
         self.assertEqual(A.fingerprint(work), before)
+        # Step 0: the ceiling evidence of the stored occurrences (D-049). This history was written with the evidence,
+        # so there is nothing to add; the step still reports its cost, and a second run changes nothing.
+        self.assertIn('Ceiling evidence of the stored occurrences (backfill)', text)
+        self.assertIn('--backfill-ceiling-evidence: no stored occurrence near its ceiling can be given ceiling evidence', text)
+        self.assertRegex(text, r'  run time \d+\.\d s; peak memory \d+ MB \(largest process so far\)\n'
+                               r'  ceiling evidence added to the history: 0\.0 KB \(\+0\.00% of [\d.]+ MB\); the history in all [+-][\d.]+ KB'
+                               r' \(other blocks --update-history writes included\)\n  a second run: stored occurrences unchanged\n')
         self.assertIn('Running the previous nfit-forecast on the copy (its ledger is the previous ledger)', text)
         self.assertRegex(text, r'Censored path of the live forecast \(forecast contract\)\n  LPAR-profile pairs\s+previous\s+current\n'
                                r'  forecast by the run\s+(\d+)\s+\1\n')

@@ -13,7 +13,9 @@
 #            - what set the ceiling, and the ceiling evidence of an occurrence near it (D-049): written from the
 #              engine's evidence where the raw maximum reached 90% of the ceiling in a window measured in one state;
 #              unassessed, with the reason, where the engine gave none, measured another ceiling, or its minutes do
-#              not reach the levels the raw maximum reaches; absent below 90% and for a partial window.
+#              not reach the levels the raw maximum reaches; absent below 90% and for a partial window;
+#            - the backfill of that evidence into stored occurrences: which need it, which windows are measured again
+#              (and why others are not), and when a new measurement reproduces the stored occurrence.
 # USAGE    : perl occurrence_provenance.t      (from test/; or via dev/run-tests)
 # ==============================================================================
 use strict;
@@ -30,7 +32,8 @@ my $code = "package UUT;\nuse JSON ();\nuse Scalar::Util qw(looks_like_number);\
          . "our (\$OCCURRENCE_EVIDENCE_VERSION, \$OCCURRENCE_EVIDENCE_FROM) = (1, 0.90);\n";
 for my $name (qw(_assemble_seasonal_snapshot clean_perc_label _safe_dig _occurrence_sampling_interval _annotate_occurrence_cadence
                  _occurrence_window_partial _expand_date_range _profile_definitions_fingerprint _exclusion_definitions_fingerprint
-                 _ceiling_kind _occurrence_ceiling_evidence))
+                 _ceiling_kind _occurrence_ceiling_evidence _occurrence_needs_ceiling_evidence _reproduce_ceiling_evidence
+                 _plan_ceiling_evidence_backfill))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -121,6 +124,52 @@ is($reason->({ ceilingEvidence => $engine }, 4, 3.98, 1), 'the minutes do not re
    'unassessed: a maximum at 99.5% with no minute at 99%');
 is(UUT::_occurrence_ceiling_evidence({ ceilingEvidence => { %$engine, minutesAt95 => 0, longestRunMinutes => 0 } }, 4, 3.8, 1)->{status},
    'assessed', 'a maximum exactly at 95% may fall either side of it in single precision');
+
+# --- The backfill of ceiling evidence into stored occurrences (D-049) -------------------------------------------
+my $stored = sub { return { vm => $_[0], profile => 'P', occurrence_start => '2026-09-24', occurrence_end => '2026-09-30',
+                            raw_peak_value => $_[1], %{ $_[2] // {} } }; };
+ok(UUT::_occurrence_needs_ceiling_evidence($stored->('a', 3.85, { ceiling => 4, window_coverage => 'complete' }), undef), 'near its ceiling, no evidence: needs it');
+ok(UUT::_occurrence_needs_ceiling_evidence($stored->('a', 3.85), { capacityLimit => 4 }), 'an older record: the limit stored with its snapshot');
+ok(!UUT::_occurrence_needs_ceiling_evidence($stored->('a', 3.5, { ceiling => 4 }), undef), 'below 90%: not needed');
+ok(!UUT::_occurrence_needs_ceiling_evidence($stored->('a', 3.85, { ceiling => 4, window_coverage => 'partial' }), undef), 'a partial window: not needed');
+ok(!UUT::_occurrence_needs_ceiling_evidence($stored->('a', 3.85, { ceiling => 4, ceiling_evidence => { status => 'unassessed' } }), undef),
+   'evidence already given (assessed or not): not again');
+ok(!UUT::_occurrence_needs_ceiling_evidence($stored->('a', 3.85), undef), 'no ceiling known: not needed');
+
+my $assessed = { version => 1, status => 'assessed', sampling_interval_s => 60, minutes_at_90 => 400, minutes_at_95 => 160,
+                 minutes_at_99 => 0, longest_run_minutes => 20 };
+my $again = { vm => 'a', profile => 'P', window_coverage => 'complete', raw_peak_value => 3.85, ceiling => 4, sampling_interval_s => 60,
+              ceiling_evidence => $assessed, ceiling_kind => 'virtual processors' };
+my $old = $stored->('a', 3.85, { ceiling => 4, sampling_interval_s => 60 });
+is_deeply(UUT::_reproduce_ceiling_evidence($old, undef, $again, 1), { evidence => $assessed, kind => 'virtual processors' },
+          'reproduced: the new measurement\'s evidence and kind');
+is(UUT::_reproduce_ceiling_evidence($stored->('a', 3.85), 4, $again, 0)->{evidence}{basis_note},
+   'the stored occurrence states no profile definitions: read on the definitions in force', 'no stated definitions: said so');
+my $why = sub { return UUT::_reproduce_ceiling_evidence(@_)->{evidence}{reason}; };
+is($why->($old, undef, undef, 1), 'not measured again: the LPAR has no data for the window', 'not measured again');
+is($why->($old, undef, { %$again, window_coverage => 'partial' }, 1), 'the window is no longer measured in one configuration state', 'another state');
+is($why->($old, undef, { %$again, raw_peak_value => 3.84 }, 1), 'the raw maximum is not reproduced', 'another raw maximum');
+is($why->($old, undef, { %$again, ceiling => 6 }, 1), 'the ceiling is not reproduced', 'another ceiling');
+is($why->($old, undef, { %$again, sampling_interval_s => 300 }, 1), 'the sampling interval is not reproduced', 'another interval');
+is($why->($old, undef, { %$again, ceiling_evidence => undef }, 1), 'no ceiling evidence from the engine', 'no evidence from the engine');
+
+my $history = { '2026-09' => { SeasonalEventSnapshots => { ev => {
+                    definitions => { profile_definitions => 'flags-1:x', exclusion_definitions => 'NONE' },
+                    results => { OccurrencePeaks => [ $stored->('a', 3.85, { ceiling => 4 }), $stored->('b', 1.0, { ceiling => 4 }) ] } } } },
+                '2026-08' => { SeasonalEventSnapshots => { ev => {
+                    results => { OccurrencePeaks => [ { %{ $stored->('a', 3.9) }, occurrence_start => '2026-08-25', occurrence_end => '2026-08-31' } ],
+                                 ClippingInfo => { a => { P => { capacityLimit => 4 } } } } } } } };
+my ($jobs, $skipped) = UUT::_plan_ceiling_evidence_backfill($history, {}, { ev => {} }, '2026-08-01', '2026-10-31', 'flags-1:x');
+is_deeply([ map { [ $_->{month}, $_->{start}, scalar(@{ $_->{records} }), $_->{definitions_stated} ] } @$jobs ],
+          [ [ '2026-08', '2026-08-25', 1, 0 ], [ '2026-09', '2026-09-24', 1, 1 ] ], 'one window per month; only the occurrence near its ceiling');
+($jobs) = UUT::_plan_ceiling_evidence_backfill($history, { '2026-09' => 1 }, { ev => {} }, '2026-08-01', '2026-10-31', 'flags-1:x');
+is(scalar(@$jobs), 1, 'a month processed anew is left to the writer');
+($jobs, $skipped) = UUT::_plan_ceiling_evidence_backfill($history, {}, { ev => {} }, '2026-09-01', '2026-10-31', 'flags-1:y');
+is_deeply([ scalar(@$jobs), $skipped ], [ 0, { 'the staged data does not hold the whole window' => 1,
+                                               'the profile or exclusion definitions changed since it was stored' => 1 } ],
+          'windows outside the staged data, or stored under other definitions, are not measured again');
+($jobs, $skipped) = UUT::_plan_ceiling_evidence_backfill($history, {}, {}, '2026-08-01', '2026-10-31', 'flags-1:x');
+is_deeply($skipped, { 'the event is no longer configured' => 2 }, 'an event no longer configured');
 
 # --- The predictive model's reader: a window measured in part is left out for that LPAR-profile only -----------
 {
