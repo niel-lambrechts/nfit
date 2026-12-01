@@ -17,9 +17,20 @@
 #              3. rebuilds the ledger from nothing and compares the two;
 #            and reports, in counts only:
 #              - what history holds (records and candidates per month);
-#              - participation, month by month, in four groups: eligible now,
-#                awaiting regeneration, another quantity, target or provenance
-#                missing or ambiguous - with the reasons;
+#              - participation, month by month, in five groups: eligible now,
+#                awaiting observed occurrence (the target is known and lies
+#                after the latest observed occurrence), awaiting regeneration,
+#                another quantity, target or provenance missing or ambiguous -
+#                with the reasons;
+#              - the censored path of the live forecast, for the current and
+#                (with --previous-forecast) the previous nfit-forecast: pairs
+#                entering it, fitted, given a heuristic figure, withheld (by
+#                reason, with the ordinary forecast used), lifted by a breakout
+#                factor; fits by sampling interval and ceilings; and the
+#                forecast target of each pair (forecast contract, step 6);
+#              - the months scoring scans, and how many months storing
+#                candidates of the event lie outside them (not scored: a v10
+#                limit);
 #              - eligible forecasts, scored candidates and tournament-qualified
 #                models, each on its own;
 #              - whether the rebuilt ledger is identical, byte for byte;
@@ -61,7 +72,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 FORECAST = Path(os.environ.get('NFIT_FORECAST') or (REPO.parent / 'nfit-forecast' / 'nfit-forecast'))
-GROUPS = ('eligible now', 'awaiting regeneration', 'another quantity or no later target', 'target or provenance missing or ambiguous')
+GROUPS = ('eligible now', 'awaiting observed occurrence', 'awaiting regeneration', 'another quantity or no later target',
+          'target or provenance missing or ambiguous')
+# The reason nfit-forecast gives where no stored occurrence has results for the occurrence a candidate names.
+NO_STORED_OCCURRENCE = 'no stored occurrence of the event with results for the occurrence(s) the candidates name'
 
 
 def _module(name, path):
@@ -215,17 +229,157 @@ def previous_report(T, months, event, source, sources, previous, current):
     return lines
 
 
-def group_of(row):
-    """Which of the four groups a participation row belongs to."""
+def group_of(row, awaiting=False):
+    """Which of the five groups a participation row belongs to. awaiting: the occurrences the month's candidates
+    name all lie after the latest occurrence observed, so a missing result is not yet due (not missing evidence)."""
     if row['status'] == 'participates':
         return GROUPS[0]
     reason = row.get('reason') or ''
+    if awaiting and reason == NO_STORED_OCCURRENCE:
+        return GROUPS[1]
     if (reason.startswith(('no semantics marker', 'semantics version', 'output quantity not stated', 'target not established'))
             or 'not stated by the record' in reason or 'no forecasts' in reason):
-        return GROUPS[1]
-    if reason.startswith(('output is another quantity', 'names an occurrence its own data already covers')):
         return GROUPS[2]
-    return GROUPS[3]
+    if reason.startswith(('output is another quantity', 'names an occurrence its own data already covers')):
+        return GROUPS[3]
+    return GROUPS[4]
+
+
+def latest_observed(months, source):
+    """The end of the latest occurrence of the source event stored with results ('' where none)."""
+    ends = []
+    for data in months.values():
+        snap = (data.get('SeasonalEventSnapshots') or {}).get(source) or {}
+        if isinstance(snap.get('results'), dict) and snap['results']:
+            ends.append(str(snap.get('periodEndDate') or '')[:10])
+    return max(ends, default='')
+
+
+LINE = re.compile(r'^\[(.+?)\]\[(.+?)\] (.*)$')
+
+
+def run_log(private_log):
+    """The text of the log an nfit-forecast run wrote, found from the path it printed ('' where none)."""
+    try:
+        found = re.findall(r'Output Log: (\S+\.log)', Path(private_log).read_text(errors='replace'))
+        return Path(found[-1]).read_text(errors='replace') if found else ''
+    except OSError:
+        return ''
+
+
+def censored_census(log_text):
+    """The censored path of one run, from its log: counts only, per LPAR-profile pair, for the version before the
+    forecast contract (fallbacks and a breakout factor) and the one after (fit or withheld, with reasons)."""
+    pairs = {}
+    for line in log_text.splitlines():
+        m = LINE.match(line.strip())
+        if m:
+            pairs.setdefault((m.group(1), m.group(2)), []).append(m.group(3))
+    out = {'entered': 0, 'fit': 0, 'heuristic': 0, 'withheld': 0, 'estimate kept': 0, 'aborted': 0, 'not logged': 0, 'breakout': 0,
+           'reasons': {}, 'intervals': {}, 'limits': {}, 'fit ceilings': {}, 'withheld ceilings': {}}
+
+    def add(table, key, n=1):
+        out[table][key] = out[table].get(key, 0) + n
+
+    def ceilings(table, text):
+        for part in (text or '').split('|'):
+            name, _, n = part.partition(':')
+            if n.isdigit():
+                add(table, name, int(n))
+    for messages in pairs.values():
+        if not any(t.startswith('EXPERT OVERRIDE') for t in messages):
+            continue
+        out['entered'] += 1
+        figure = any(t.startswith('MANUAL TOBIT FORECAST') for t in messages)
+        fallback = any(t.startswith('TOBIT FALLBACK') or 'Manual Tobit model fitting failed' in t for t in messages)
+        withheld = next((t for t in messages if t.startswith('CENSORED FIT WITHHELD: ')), None)
+        fitted = next((t for t in messages if t.startswith('TOBIT DIAGNOSTIC: prediction=')), None)
+        out['breakout'] += 1 if any(t.startswith('BREAKOUT ADJUSTMENT: Applied') for t in messages) else 0
+        if withheld:
+            out['withheld'] += 1
+            add('reasons', withheld[len('CENSORED FIT WITHHELD: '):].split('. Occurrences usable=')[0])
+            out['estimate kept'] += 1 if 'hidden-demand estimate' in withheld else 0
+            c = re.search(r'ceilings=(\S+?)\. ', withheld)
+            ceilings('withheld ceilings', c.group(1) if c else '')
+        elif figure and fitted and not fallback:
+            out['fit'] += 1
+            i = re.search(r'interval_s=(\S+) \(([^)]*)\)', fitted)
+            add('intervals', f'{i.group(1)} s ({i.group(2)})' if i else 'not stated (before the forecast contract)')
+            l = re.search(r'limits=(constant|per occurrence)', fitted)
+            add('limits', l.group(1) if l else 'one limit (before the forecast contract)')
+            c = re.search(r'ceilings=(\S+)', fitted)
+            ceilings('fit ceilings', c.group(1) if c else '')
+        elif figure:
+            out['heuristic'] += 1
+        elif any('Cannot run Censored' in t or t.startswith('ABORTED') for t in messages):
+            out['aborted'] += 1
+        else:
+            out['not logged'] += 1
+    return out
+
+
+def forecast_targets(months, source):
+    """The forecast block the run stored with the source event's latest snapshot: (pairs, {how the target is stated: n})."""
+    for month in sorted(months, reverse=True):
+        snap = ((months[month].get('SeasonalEventSnapshots') or {}).get(source) or {})
+        block = (snap.get('forecast') or {}).get('ensemble_forecast')
+        if isinstance(block, dict) and block:
+            break
+    else:
+        return 0, {}
+    kinds, pairs = {}, 0
+    for by_profile in block.values():
+        for entry in (by_profile or {}).values():
+            if not isinstance(entry, dict):
+                continue
+            pairs += 1
+            if 'forecast_fit' in entry:
+                how = (f"{entry.get('forecast_fit')}: dated (target occurrence ending {str(entry.get('forecast_target_date'))[:7]})"
+                       if entry.get('forecast_target_date') else f"{entry.get('forecast_fit')}: date withheld ({entry.get('forecast_target_withheld')})")
+            else:
+                how = f"dated by the baseline's {entry.get('forecast_horizon_days')}-day horizon (before the forecast contract)"
+            kinds[how] = kinds.get(how, 0) + 1
+    return pairs, kinds
+
+
+def census_report(runs):
+    """Lines: the censored path and the forecast targets of each run, side by side ([(label, census, pairs, targets)])."""
+    labels = [r[0] for r in runs]
+    head = ''.join(f'{l:>10}' for l in labels)
+    lines = [f"  {'LPAR-profile pairs':<64}{head}"]
+    rows = [('forecast by the run', lambda c, p: p),
+            ('entering the censored path (clipping confidence at the threshold)', lambda c, p: c['entered']),
+            ('  a fit used as the forecast', lambda c, p: c['fit']),
+            ('  a heuristic figure used as the forecast (fallback, failed fit)', lambda c, p: c['heuristic']),
+            ('  withheld: the ordinary forecast used', lambda c, p: c['withheld']),
+            ('    of which a hidden-demand estimate kept as a diagnostic', lambda c, p: c['estimate kept']),
+            ('  aborted: no censored figure, the ordinary forecast used', lambda c, p: c['aborted']),
+            ('  outcome not logged', lambda c, p: c['not logged']),
+            ('  lifted by a breakout factor', lambda c, p: c['breakout']),
+            ('ordinary forecasts in all', lambda c, p: p - c['fit'] - c['heuristic'])]
+    for title, value in rows:
+        lines.append(f'  {title:<64}' + ''.join(f'{value(r[1], r[2]):>10}' for r in runs))
+    for label, census, _pairs, targets in runs:
+        lines.append(f'  {label}:')
+        for title, key in (('withheld, by reason', 'reasons'), ('fits, by sampling interval', 'intervals'), ('fits, by limits', 'limits'),
+                           ('observations of the fits, by ceiling source', 'fit ceilings'),
+                           ('observations of withheld fits, by ceiling source', 'withheld ceilings')):
+            if census[key]:
+                lines.append(f'    {title}:')
+                lines += [f'      {n:>6} x {k}' for k, n in sorted(census[key].items(), key=lambda kv: (-kv[1], kv[0]))]
+        if targets:
+            lines.append('    forecast target of each pair:')
+            lines += [f'      {n:>6} x {k}' for k, n in sorted(targets.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return lines
+
+
+def scan_span(source_text, today=None):
+    """The months nfit-forecast's routine scoring scans (those before the current month), oldest first, and their count."""
+    m = re.search(r'def ensure_history_freshness\(self, raw_history_data, scan_months=(\d+)\)', source_text)
+    n = int(m.group(1)) if m else 12
+    today = today or datetime.now()
+    index = today.year * 12 + today.month - 1
+    return ['%04d-%02d' % (k // 12, k % 12 + 1) for k in range(index - n, index)], n
 
 
 def set_candidate_sources(path, event, sources):
@@ -698,15 +852,23 @@ def main():
                 sys.exit(f'tournament-acceptance: the nfit-forecast run ({label}) exited {proc.returncode}. The working copy is kept for its log.')
 
         ledger_name = T['TOURNAMENT_LEDGER_FILE']
+        census_runs = []
+
+        def census(label, run_label):
+            found = months_of(history)
+            pairs, targets = forecast_targets(found, source)
+            census_runs.append((label, censored_census(run_log(case / f'tournament-acceptance-{run_label}.private.log')), pairs, targets))
         if a.previous_forecast:
             print('Running the previous nfit-forecast on the copy (its ledger is the previous ledger) ...', flush=True)
             forecast('previous', program='nfit-forecast.previous')
+            census('previous', 'previous')
             previous, previous_name = previous_ledger([history], ledger_name)
             previous_name += ', written by the previous nfit-forecast on this copy' if previous is not None else ''
         else:
             previous, previous_name = previous_ledger([work / 'case' / 'history' / stage.name, history], ledger_name, a.previous_ledger)
         print('Running the tournament (backfill, scoring, selection) ...', flush=True)
         forecast('first')
+        census('current', 'first')
         first = ledger_of(history, ledger_name)
         first_bytes = (history / ledger_name).read_bytes() if (history / ledger_name).is_file() else None
         made = sorted((app / 'output').glob(f'nfit-forecast.*.{a.event}.*.csv'), key=lambda p: p.stat().st_mtime)
@@ -734,17 +896,26 @@ def main():
         tables = T['tournament_participation_tables'](sorted(months.items()), a.event, source, sources)
         print('\nParticipation in scoring, month by month')
         totals = {}
+        observed_to = latest_observed(months, source)
         for t in tables:
             target = t.get('target')
-            where = (f"occurrence {target['occurrenceStart'] or '?'} to {target['occurrenceEnd']}"
-                     + ('' if target['observationsUsable'] else ' (results not verified)')) if target else 'no later occurrence stored'
+            pending = [str(e)[:10] for e in (t.get('pendingTargets') or [])]
+            awaiting = target is None and bool(pending) and all(end > observed_to for end in pending)
+            if target:
+                where = (f"occurrence {target['occurrenceStart'] or '?'} to {target['occurrenceEnd']}"
+                         + ('' if target['observationsUsable'] else ' (results not verified)'))
+            elif awaiting:
+                where = f"the occurrence ending {', '.join(sorted(pending))}, not yet observed"
+            else:
+                where = 'no later occurrence stored'
             print(f"  {t['forecastMonth']} (data ends {(t.get('origin') or {}).get('dataEnds') or 'not stated'}), scored against {where}")
             grouped = {}
             for name, row in sorted(t['models'].items()):
-                grouped.setdefault(group_of(row), []).append((name, row))
+                group = group_of(row, awaiting)
+                grouped.setdefault(group, []).append((name, row))
                 key = (name, row.get('sourceEvent') or '')
                 tally = totals.setdefault(key, {'months': 0, 'pairs': 0, 'groups': {}})
-                tally['groups'][group_of(row)] = tally['groups'].get(group_of(row), 0) + 1
+                tally['groups'][group] = tally['groups'].get(group, 0) + 1
                 if row['status'] == 'participates':
                     tally['months'] += 1
                     tally['pairs'] += row['pairs']
@@ -753,6 +924,12 @@ def main():
                     print(f"    {group:<42} {name:<28} {(row.get('sourceEvent') or ''):<24} {row['pairs']:>5} pairs  {row['reason'] or ''}")
         if not tables:
             print('  (no month stores a candidate)')
+        # The v10 limit: routine scoring scans the months before this one only. A month outside them is not scored,
+        # whatever evidence it holds (a rebuild across retained history is a v10.1 item).
+        scanned, n_scan = scan_span(source_text)
+        outside = sorted(t['forecastMonth'] for t in tables if t['forecastMonth'] not in scanned)
+        print(f"  scoring scans the {n_scan} months before this one ({scanned[0]} to {scanned[-1]}); months storing candidates "
+              f"of the event outside them: {len(outside)}" + (f" ({outside[0]} to {outside[-1]}; not scored)" if outside else ''))
 
         print('\n1. Eligible forecasts (admitted to scoring)')
         print(f"  {'model':<28} {'stored under':<24} {'months':>6} {'forecasts':>10}   months in each group")
@@ -799,6 +976,9 @@ def main():
         print('\n4. Matched comparison (the same LPAR, profile and occurrence)')
         report = matched_report(ledger_cases(first, a.event), minimum)
         print('\n'.join(report) if report else '  (nothing scored)')
+
+        print('\nCensored path of the live forecast (forecast contract)')
+        print('\n'.join(census_report(census_runs)))
 
         print(f'\nParticipation against the previous ledger ({previous_name})')
         if previous is not None:

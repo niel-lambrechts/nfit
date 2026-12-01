@@ -3,7 +3,9 @@
 # NAME     : test/tournament_acceptance_test.py
 # PURPOSE  : dev/tournament-acceptance runs the sizing tournament of one event
 #            on a disposable copy of a kept work tree and reports in counts.
-#            1. Its parts: the four participation groups, the candidate-source
+#            1. Its parts: the five participation groups, the census of the
+#               censored path from a run's log (before and after the forecast
+#               contract) and the forecast target of each pair, the candidate-source
 #               setting written into the copy's seasonality file, and the check
 #               that a selection carries the chosen candidate's own forecast and
 #               interval.
@@ -49,7 +51,7 @@ A = tool()
 
 class PartsTests(unittest.TestCase):
 
-    def test_each_reason_falls_in_one_of_four_groups(self):
+    def test_each_reason_falls_in_one_of_five_groups(self):
         group = lambda status, reason: A.group_of({'status': status, 'reason': reason})
         self.assertEqual(group('participates', 'states profile-demand; frozen ...'), 'eligible now')
         for reason in ('no semantics marker (written before the correction)', 'semantics version 1 (model-demand)',
@@ -63,8 +65,74 @@ class PartsTests(unittest.TestCase):
         for reason in ('its target (occurrence ending 2026-11-30; x) is not the occurrence in question (ends 2026-10-31)',
                        'not frozen before its target (data ends 2026-10-01, target occurrence starts 2026-10-01)',
                        'no later occurrence of the event with results in history', "exclusions differ from those of the source event 'ev'",
-                       'target results are not verified observations (no generatedOn)'):
+                       'target results are not verified observations (no generatedOn)',
+                       A.NO_STORED_OCCURRENCE):
             self.assertEqual(group('withheld', reason), 'target or provenance missing or ambiguous', reason)
+        # The occurrence named lies after the latest one observed: its result is not yet due, nothing is missing.
+        self.assertEqual(A.group_of({'status': 'withheld', 'reason': A.NO_STORED_OCCURRENCE}, awaiting=True), 'awaiting observed occurrence')
+        self.assertEqual(A.group_of({'status': 'withheld', 'reason': 'output is another quantity (weekly-raw-peak: 1)'}, awaiting=True),
+                         'another quantity or no later target')
+
+    def test_the_censored_path_is_counted_from_a_runs_log(self):
+        # Before the forecast contract: a fit lifted by a breakout factor, a fallback figure, a failed fit's
+        # extrapolation, an abort. After it: a fit with its interval and ceilings, two withheld fits (one with the
+        # engine's estimate kept as a diagnostic). Pairs outside the censored path are not counted in it.
+        old = '\n'.join([
+            '[vm1][P] EXPERT OVERRIDE: High clipping confidence detected. Engaging ...',
+            '[vm1][P] TOBIT DIAGNOSTIC: prediction=2.1000 sigma=0.1 capacity_limit=2.0000 soft_cap=5.0 raw_pi=[1.9, 2.3] rails=none',
+            '[vm1][P] BREAKOUT ADJUSTMENT: Applied 1.150x (saturation=40.0%, source=daily, capacity=2.0000)',
+            '[vm1][P] MANUAL TOBIT FORECAST: 2.4150 cores (interval: [2.1, 2.6])',
+            '[vm2][P] EXPERT OVERRIDE: High clipping confidence detected.',
+            '[vm2][P] TOBIT FALLBACK: 1 uncensored observation(s) in cleaned series ...',
+            '[vm2][P] MANUAL TOBIT FORECAST: 3.0000 cores (interval: [2.4, 3.6])',
+            '[vm3][P] EXPERT OVERRIDE: High clipping confidence detected.',
+            '[vm3][P] WARNING: Manual Tobit model fitting failed: singular. Falling back to simple extrapolation.',
+            '[vm3][P] MANUAL TOBIT FORECAST: 2.2000 cores (interval: [1.8, 2.6])',
+            '[vm4][P] EXPERT OVERRIDE: High clipping confidence detected.',
+            "[vm4][P] WARNING: Cannot run Censored Model without valid 'capacityLimit'. Aborting.",
+            '[vm5][P] MULTIPLIER FORECAST: baseline=1.0 x multiplier=1.2 = 1.2 cores'])
+        got = A.censored_census(old)
+        self.assertEqual({k: got[k] for k in ('entered', 'fit', 'heuristic', 'withheld', 'aborted', 'breakout')},
+                         {'entered': 4, 'fit': 1, 'heuristic': 2, 'withheld': 0, 'aborted': 1, 'breakout': 1})
+        self.assertEqual(got['intervals'], {'not stated (before the forecast contract)': 1})
+        new = '\n'.join([
+            '[vm1][P] EXPERT OVERRIDE: High clipping confidence detected.',
+            '[vm1][P] TOBIT DIAGNOSTIC: prediction=2.1000 sigma=0.1000 n=5 censored=2 below_limit=3 limits=per occurrence '
+            'interval_s=60 (recorded) ceilings=record:3|timeline:2 raw_pi=[1.9, 2.3] rails=none',
+            '[vm1][P] MANUAL TOBIT FORECAST: 2.1000 cores (interval: [1.9, 2.3])',
+            '[vm2][P] EXPERT OVERRIDE: High clipping confidence detected.',
+            "[vm2][P] CENSORED FIT WITHHELD: 1 occurrence(s) below their own limit (at least 2 needed). Occurrences usable=3, "
+            "withheld=none, removed by cleaning=0, ceilings=record:3. Using the ordinary forecast; hidden-demand estimate 4.7000 kept "
+            "as a diagnostic, not a fit.",
+            '[vm3][P] EXPERT OVERRIDE: High clipping confidence detected.',
+            "[vm3][P] CENSORED FIT WITHHELD: sampling intervals differ across the occurrences. Occurrences usable=4, withheld=none, "
+            "removed by cleaning=1, ceilings=timeline:4. Using the ordinary forecast."])
+        got = A.censored_census(new)
+        self.assertEqual({k: got[k] for k in ('entered', 'fit', 'heuristic', 'withheld', 'estimate kept', 'breakout')},
+                         {'entered': 3, 'fit': 1, 'heuristic': 0, 'withheld': 2, 'estimate kept': 1, 'breakout': 0})
+        self.assertEqual(got['reasons'], {'1 occurrence(s) below their own limit (at least 2 needed)': 1,
+                                          'sampling intervals differ across the occurrences': 1})
+        self.assertEqual((got['intervals'], got['limits']), ({'60 s (recorded)': 1}, {'per occurrence': 1}))
+        self.assertEqual((got['fit ceilings'], got['withheld ceilings']), ({'record': 3, 'timeline': 2}, {'record': 3, 'timeline': 4}))
+        # The forecast target of each pair: dated by the baseline's horizon before the contract; by fit after it.
+        before = {'2026-10': {'SeasonalEventSnapshots': {'ev': {'forecast': {'ensemble_forecast': {
+            'vm1': {'P': {'forecast': 2.0, 'forecast_horizon_days': 90}}}}}}}}
+        self.assertEqual(A.forecast_targets(before, 'ev'), (1, {"dated by the baseline's 90-day horizon (before the forecast contract)": 1}))
+        after = {'2026-09': {'SeasonalEventSnapshots': {'ev': {'forecast': {'ensemble_forecast': {'vm1': {'P': {'forecast': 9}}}}}}},
+                 '2026-10': {'SeasonalEventSnapshots': {'ev': {'forecast': {'ensemble_forecast': {
+                     'vm1': {'P': {'forecast_fit': 'censored fit over the occurrences', 'forecast_target_date': '2026-11-30'}},
+                     'vm2': {'P': {'forecast_fit': 'ensemble over the weekly background series (x)', 'forecast_target_date': None,
+                                   'forecast_target_withheld': 'forecasts the next week of the background series, not an event occurrence'}}}}}}}}
+        pairs, kinds = A.forecast_targets(after, 'ev')
+        self.assertEqual(pairs, 2)
+        self.assertEqual(kinds, {'censored fit over the occurrences: dated (target occurrence ending 2026-11)': 1,
+                                 'ensemble over the weekly background series (x): date withheld (forecasts the next week of the '
+                                 'background series, not an event occurrence)': 1})
+        text = '\n'.join(A.census_report([('previous', A.censored_census(old), 5, {}), ('current', got, 5, kinds)]))
+        self.assertRegex(text, r'entering the censored path \(clipping confidence at the threshold\)\s+4\s+3\n')
+        self.assertRegex(text, r'ordinary forecasts in all\s+2\s+4\n')
+        for name in ('vm1', 'vm2', 'vm3'):
+            self.assertNotIn(name, text)
 
     def test_candidate_sources_are_written_into_the_event_of_the_copy_only(self):
         folder = tempfile.mkdtemp(prefix='acc-')
@@ -223,6 +291,9 @@ class EndToEndTests(unittest.TestCase):
         import profile_demand_test as P
         M.MemberExposureTests.roots = []
         self.addCleanup(M.MemberExposureTests.tearDownClass)
+        # The fixture's template is made once and kept on the class; an earlier test's clean-up removes its folder.
+        if P.Case.template and not os.path.isdir(P.Case.template):
+            P.Case.template = None
         case = P.Case('occurrence', peak={P.PROFILE: 1.2}, models=('predictive_peak', 'multiplicative_seasonal'), later_peak=1.3,
                       target_event={'eventName': 'ev', 'periodEndDate': '2026-09-12', 'generatedOn': '2026-09-13T00:00:00'})
         # A kept work tree: the application in app/, staged data and history in case/.
@@ -256,6 +327,8 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[-2500:])
         self.assertEqual(A.fingerprint(work), before)
         self.assertIn('Running the previous nfit-forecast on the copy (its ledger is the previous ledger)', text)
+        self.assertRegex(text, r'Censored path of the live forecast \(forecast contract\)\n  LPAR-profile pairs\s+previous\s+current\n'
+                               r'  forecast by the run\s+(\d+)\s+\1\n')
         self.assertIn('Participation against the previous ledger (nfit.scores.profile-requirement-1.json, written by the previous '
                       'nfit-forecast on this copy)', text)
         self.assertRegex(text, r'predictive_peak\s+(\d+)\s+\1\s+\1\s+0\s+0\s+0\n')
@@ -292,6 +365,11 @@ class EndToEndTests(unittest.TestCase):
         self.assertRegex(text, r'predictive_peak\s+\d+\s+\d+\s+\d+\.\d{4}')
         self.assertIn('none: every selection falls back to the median of the pool (bootstrap)', text)     # one scored occurrence is not five
         self.assertIn('Ledger rebuilt from nothing: identical, byte for byte', text)
+        # October's candidates are for 1 November, after the latest observed occurrence: awaiting it, not missing.
+        self.assertRegex(text, r'2026-10 \(data ends [\d-]+\), scored against the occurrence ending 2026-11-01, not yet observed')
+        self.assertRegex(text, r'awaiting observed occurrence\s+event_multiplier\s+ad\s+0 pairs')
+        self.assertRegex(text, r'scoring scans the 12 months before this one \(\d{4}-\d\d to \d{4}-\d\d\); months storing candidates of the '
+                               r'event outside them: \d+')
         self.assertIn('Participation against the previous ledger (nfit.scores.profile-requirement-1.json)', text)
         self.assertRegex(text, r'retired_model\s+1\s+0\s+0\s+0\s+1\s+0\n')
         self.assertRegex(text, r'retired_model\s+1 x the model has no stored candidate in that month now')

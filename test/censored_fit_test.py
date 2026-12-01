@@ -25,7 +25,7 @@ import os
 import tempfile
 import unittest
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FORECAST = os.environ.get('NFIT_FORECAST') or os.path.abspath(os.path.join(HERE, '..', '..', 'nfit-forecast', 'nfit-forecast'))
@@ -48,7 +48,8 @@ def load():
         return None
     with open(FORECAST, encoding='utf-8') as fh:
         tree = ast.parse(fh.read())
-    names = {'state_ceiling', 'load_states_timeline', 'timeline_ceiling', 'censored_fit_inputs', 'event_daily_support'}
+    names = {'state_ceiling', 'load_states_timeline', 'timeline_ceiling', 'censored_fit_inputs', 'event_daily_support',
+             '_ceiling_sources_text'}
     consts = {'CENSORED_NEAR_LIMIT_EPS', 'CENSORING_MECHANISM'}
     classes = {'TobitModel', 'CLADModel', 'CensoredModelDiagnostics'} if sm is not None else set()
     methods = {'_censored_timeline_rows', '_censored_fit_withheld', '_censored_projection_model'}
@@ -62,7 +63,7 @@ def load():
             nodes.append(node)
         elif isinstance(node, ast.ClassDef):
             nodes += [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name in methods]
-    ns = {'pd': pd, 'np': np, 'defaultdict': defaultdict, 'datetime': datetime, 'os': os, 'json': json,
+    ns = {'pd': pd, 'np': np, 'defaultdict': defaultdict, 'datetime': datetime, 'timezone': timezone, 'os': os, 'json': json,
           'logging': __import__('logging')}
     if sm is not None:
         ns.update({'sm': sm, 'optimize': optimize, 'stats': stats, 'norm': norm})
@@ -122,11 +123,13 @@ class ObservationRules(unittest.TestCase):
                           timeline=timeline, declared=60)
         self.assertEqual(got['limits'], [4.0, 4.0, 6.0])
         self.assertEqual(got['withheld'], {'ceiling changed inside the occurrence': 1})
+        self.assertEqual(got['ceiling_sources'], {'timeline': 3}, 'where each ceiling used came from (step 6)')
         self.assertEqual((got['interval_s'], got['interval_basis']), (60, 'declared for history before v10'))
 
     def test_an_old_certified_occurrence_needs_no_timeline(self):
         got = self.inputs([obs(d, 2.0 + i / 10) for i, d in enumerate(DATES[:3])], timeline=[])
         self.assertIsNone(got['reason'])
+        self.assertEqual(got['ceiling_sources'], {'record': 3})
         self.assertEqual(got['interval_basis'], 'recorded')
 
     def test_a_partial_window_or_another_source_is_not_certified_by_the_record(self):
@@ -253,6 +256,8 @@ class CensoredModel(unittest.TestCase):
         self.assertEqual(withheld['reason'], '1 occurrence(s) below their own limit (at least 2 needed)')
         self.assertEqual(withheld['heuristicEstimate'], 4.7)
         self.assertIn('not a fitted result', withheld['heuristicSource'])
+        line = next(l for l in engine.log_messages if 'CENSORED FIT WITHHELD' in l)
+        self.assertIn(', ceilings=record:3. Using the ordinary forecast', line)
 
     def test_a_fit_and_no_breakout(self):
         week = lambda end: (pd.Timestamp(end) - pd.Timedelta(days=6)).strftime('%Y-%m-%d')
@@ -271,6 +276,8 @@ class CensoredModel(unittest.TestCase):
         meta = withdaily['meta']
         self.assertEqual(meta['censoredInputs']['censored'], 2)
         self.assertEqual(meta['censoredInputs']['belowLimit'], 3)
+        self.assertEqual(meta['censoredInputs']['ceilingSources'], {'record': 5})
+        self.assertTrue(any('TOBIT DIAGNOSTIC: ' in l and ' ceilings=record:5 ' in l for l in engine.log_messages))
         self.assertEqual(meta['saturationEvidence']['days'], 35, 'evidence over the five week-long windows only, with its denominator')
         self.assertIn('own clipping flag', meta['censoringMechanism'])
         self.assertFalse(any('BREAKOUT' in line for line in engine.log_messages))
