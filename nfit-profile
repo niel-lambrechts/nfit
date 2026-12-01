@@ -51,6 +51,15 @@ my $RIGHTSIZING_POLICY_CONTRACT_VERSION = '0.2.2';
 # before may hold either of two smoothings, so each bucket is made once again.
 my $SEASONAL_ENGINE_VERSION = '1.1.0';
 
+# --- Ceiling evidence of a stored event occurrence (v10 D-049) ---
+# An occurrence whose raw maximum reached $OCCURRENCE_EVIDENCE_FROM of its ceiling carries the engine's measure of how
+# long its profile's minutes stayed near that ceiling (time at 90, 95 and 99 per cent, the longest unbroken run at 95
+# per cent, the run queue per VP near the ceiling and at mid load), measured on the occurrence's own window and
+# configuration state. Below that share it needs none. Version 1: the engine's ceilingEvidence version 1, read on the
+# profile's minutes of the measured segment.
+my $OCCURRENCE_EVIDENCE_VERSION = 1;
+my $OCCURRENCE_EVIDENCE_FROM    = 0.90;
+
 # --- Configuration ---
 my $DEFAULT_AVG_METHOD     = 'ema';
 my $DEFAULT_DECAY_LEVEL    = 'medium';
@@ -26431,6 +26440,15 @@ sub _assemble_seasonal_snapshot {
                 {
                     $occ_record{ceiling}        = 0 + $max_capacity;
                     $occ_record{ceiling_source} = 'configuration state of the measured segment';
+                    # How long the window stayed near its ceiling, and what set that ceiling (v10 D-049): only for an
+                    # occurrence that reached it, where the forecast reads them; the history does not grow elsewhere.
+                    my $evidence = _occurrence_ceiling_evidence($clipping_metrics, $max_capacity, $occurrence_raw_peak, $whole_window);
+                    if ($evidence)
+                    {
+                        $occ_record{ceiling_evidence} = $evidence;
+                        my $kind = _ceiling_kind(_safe_dig($source_state, 'metadata'), $max_capacity);
+                        $occ_record{ceiling_kind} = $kind if defined $kind;
+                    }
                 }
                 $occ_record{peak_timestamp} = $peak_ts if defined $peak_ts;
                 $occ_record{sanitised_peak_value}  = 0 + $sanitised_peak if defined $sanitised_peak;
@@ -27639,6 +27657,77 @@ sub _occurrence_sampling_interval
     return undef if (grep { !defined $interval_of{$_} } @days);
     my %distinct = map { ($interval_of{$_} => 1) } @days;
     return (scalar(keys %distinct) == 1) ? (keys %distinct)[0] + 0 : undef;
+}
+
+# ==============================================================================
+# SUBROUTINE: _ceiling_kind
+# PURPOSE:    What set a configuration state's ceiling (v10 D-049), as the stager sets max_capacity: capped, the
+#             entitlement; uncapped, the virtual processors, or the shared processor pool size where it is known and
+#             smaller. Named only where that rule gives the ceiling stated; otherwise undef (unknown). Pure.
+# ARGS:       the state's metadata (hash ref), the ceiling stated for it.
+# RETURNS:    'entitlement', 'virtual processors', 'pool size', or undef.
+# ==============================================================================
+sub _ceiling_kind
+{
+    my ($meta, $ceiling) = @_;
+    return undef unless (ref($meta) eq 'HASH' && looks_like_number($ceiling // '') && $ceiling > 0);
+    my $number = sub { my ($v) = @_; return (looks_like_number($v // '') ? $v + 0 : 0); };
+    my ($kind, $value);
+    if ($number->($meta->{capped}))
+    {
+        ($kind, $value) = ('entitlement', $number->($meta->{entitlement}));
+    }
+    else
+    {
+        my ($vps, $pool) = ($number->($meta->{virtual_cpus}), $number->($meta->{pool_cpu}));
+        ($kind, $value) = ($pool > 0 && $pool < $vps) ? ('pool size', $pool) : ('virtual processors', $vps);
+    }
+    return ($value > 0 && abs($value - $ceiling) < 0.005) ? $kind : undef;
+}
+
+# ==============================================================================
+# SUBROUTINE: _occurrence_ceiling_evidence
+# PURPOSE:    The ceiling evidence a stored occurrence carries (v10 D-049), from the engine's ceilingEvidence of the
+#             occurrence's window. Only for a window measured in one state whose raw maximum reached
+#             $OCCURRENCE_EVIDENCE_FROM of its ceiling. Unassessed, with the reason, where the engine gives none, measured
+#             it against another ceiling, or its minutes do not reach the levels the raw maximum reaches (the two do
+#             not describe the same window). Pure.
+# ARGS:       the engine's clipping result (hash ref), the record's ceiling, its raw maximum, whether its window was
+#             measured completely.
+# RETURNS:    a hash ref, or undef where the occurrence needs no evidence.
+# ==============================================================================
+sub _occurrence_ceiling_evidence
+{
+    my ($clipping, $ceiling, $raw_peak, $whole_window) = @_;
+    return undef unless ($whole_window && looks_like_number($ceiling // '') && $ceiling > 0 && looks_like_number($raw_peak // '')
+                         && $raw_peak >= $OCCURRENCE_EVIDENCE_FROM * $ceiling);
+    my $unassessed = sub { return { version => $OCCURRENCE_EVIDENCE_VERSION, status => 'unassessed', reason => $_[0] }; };
+    my $e = (ref($clipping) eq 'HASH') ? $clipping->{ceilingEvidence} : undef;
+    return $unassessed->('no ceiling evidence from the engine') unless (ref($e) eq 'HASH' && ($e->{version} // 0) == 1);
+    return $unassessed->('measured against another ceiling')
+        unless (looks_like_number($e->{ceiling} // '') && abs($e->{ceiling} - $ceiling) < 0.005);
+    # The raw maximum and the engine's minutes must agree on every level the maximum reaches. The minutes are held in
+    # single precision: a maximum within 1e-4 of a level's share may fall either side of it, and is not tested there.
+    my $share = $raw_peak / $ceiling;
+    foreach my $level (90, 95, 99)
+    {
+        my $minutes = $e->{"minutesAt$level"};
+        return $unassessed->('the minutes do not reproduce the raw maximum') unless looks_like_number($minutes // '');
+        next if (abs($share - $level / 100) < 1e-4);
+        return $unassessed->('the minutes do not reproduce the raw maximum') unless (($share >= $level / 100) == ($minutes > 0));
+    }
+    my %out = (
+        version             => $OCCURRENCE_EVIDENCE_VERSION,
+        status              => 'assessed',
+        sampling_interval_s => 0 + $e->{samplingIntervalS},
+        minutes_at_90       => 0 + $e->{minutesAt90},
+        minutes_at_95       => 0 + $e->{minutesAt95},
+        minutes_at_99       => 0 + $e->{minutesAt99},
+        longest_run_minutes => 0 + $e->{longestRunMinutes},
+    );
+    $out{runq_per_vp_near} = 0 + $e->{runqPerVpNear} if looks_like_number($e->{runqPerVpNear} // '');
+    $out{runq_per_vp_mid}  = 0 + $e->{runqPerVpMid}  if looks_like_number($e->{runqPerVpMid} // '');
+    return \%out;
 }
 
 # ==============================================================================

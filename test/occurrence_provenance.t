@@ -9,7 +9,11 @@
 #              daily peak series, or the profile percentile where there is none); schema v2;
 #            - the sampling interval of each occurrence from the months' per-day groups: one interval, or none
 #              where a day is unlabelled or the intervals differ (never assumed to be one minute);
-#            - the readers' test for a window measured in part.
+#            - the readers' test for a window measured in part;
+#            - what set the ceiling, and the ceiling evidence of an occurrence near it (D-049): written from the
+#              engine's evidence where the raw maximum reached 90% of the ceiling in a window measured in one state;
+#              unassessed, with the reason, where the engine gave none, measured another ceiling, or its minutes do
+#              not reach the levels the raw maximum reaches; absent below 90% and for a partial window.
 # USAGE    : perl occurrence_provenance.t      (from test/; or via dev/run-tests)
 # ==============================================================================
 use strict;
@@ -22,9 +26,11 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT;\nuse JSON ();\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(sum sum0 min max);\nuse Time::Piece; use Time::Seconds;\nuse JSON::PP;\n"
-         . "our (\$FLOAT_EPSILON, \$DEFAULT_PERCENTILE, \$MANDATORY_PEAK_PROFILE_FOR_HINT) = (1e-9, 95, 'P-99W1');\n";
+         . "our (\$FLOAT_EPSILON, \$DEFAULT_PERCENTILE, \$MANDATORY_PEAK_PROFILE_FOR_HINT) = (1e-9, 95, 'P-99W1');\n"
+         . "our (\$OCCURRENCE_EVIDENCE_VERSION, \$OCCURRENCE_EVIDENCE_FROM) = (1, 0.90);\n";
 for my $name (qw(_assemble_seasonal_snapshot clean_perc_label _safe_dig _occurrence_sampling_interval _annotate_occurrence_cadence
-                 _occurrence_window_partial _expand_date_range _profile_definitions_fingerprint _exclusion_definitions_fingerprint))
+                 _occurrence_window_partial _expand_date_range _profile_definitions_fingerprint _exclusion_definitions_fingerprint
+                 _ceiling_kind _occurrence_ceiling_evidence))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -93,6 +99,28 @@ is($snapshot->{Derivation}{smoothingTimeBasis}, 'elapsed-time', 'the smoothing b
 ok(UUT::_occurrence_window_partial($snapshot->{results}, 'split', 'P'), 'partial for the LPAR whose window crossed a change');
 ok(!UUT::_occurrence_window_partial($snapshot->{results}, 'single', 'P'), 'not for the other');
 ok(!UUT::_occurrence_window_partial({ OccurrencePeaks => [ { vm => 'split', profile => 'P' } ] }, 'split', 'P'), 'a record from before v10 says nothing: kept');
+
+# --- What set the ceiling, and the ceiling evidence of an occurrence near it (D-049) -----------------------------
+is(UUT::_ceiling_kind({ capped => 1, entitlement => 2.5 }, 2.5), 'entitlement', 'capped: the entitlement');
+is(UUT::_ceiling_kind({ capped => 0, virtual_cpus => 4, pool_cpu => 16 }, 4), 'virtual processors', 'uncapped: the VPs');
+is(UUT::_ceiling_kind({ capped => 0, virtual_cpus => 8, pool_cpu => 6 }, 6), 'pool size', 'uncapped, a smaller pool: the pool size');
+ok(!defined UUT::_ceiling_kind({ capped => 0, virtual_cpus => 4 }, 3), 'a ceiling the rule does not give: unknown');
+
+my $engine = { version => 1, ceiling => 4, samplingIntervalS => 60, minutesAt90 => 400, minutesAt95 => 160, minutesAt99 => 0,
+               longestRunMinutes => 20, runqPerVpNear => 4.3, runqPerVpMid => 1.7, samples => 10080 };
+is_deeply(UUT::_occurrence_ceiling_evidence({ ceilingEvidence => $engine }, 4, 3.85, 1),
+          { version => 1, status => 'assessed', sampling_interval_s => 60, minutes_at_90 => 400, minutes_at_95 => 160,
+            minutes_at_99 => 0, longest_run_minutes => 20, runq_per_vp_near => 4.3, runq_per_vp_mid => 1.7 },
+          'raw maximum at 96%: the engine\'s evidence, as written');
+ok(!defined UUT::_occurrence_ceiling_evidence({ ceilingEvidence => $engine }, 4, 3.5, 1), 'below 90%: none needed');
+ok(!defined UUT::_occurrence_ceiling_evidence({ ceilingEvidence => $engine }, 4, 3.85, 0), 'a partial window: none');
+my $reason = sub { return UUT::_occurrence_ceiling_evidence(@_)->{reason}; };
+is($reason->({}, 4, 3.85, 1), 'no ceiling evidence from the engine', 'unassessed: no evidence from the engine');
+is($reason->({ ceilingEvidence => { %$engine, ceiling => 6 } }, 4, 3.85, 1), 'measured against another ceiling', 'unassessed: another ceiling');
+is($reason->({ ceilingEvidence => $engine }, 4, 3.98, 1), 'the minutes do not reproduce the raw maximum',
+   'unassessed: a maximum at 99.5% with no minute at 99%');
+is(UUT::_occurrence_ceiling_evidence({ ceilingEvidence => { %$engine, minutesAt95 => 0, longestRunMinutes => 0 } }, 4, 3.8, 1)->{status},
+   'assessed', 'a maximum exactly at 95% may fall either side of it in single precision');
 
 # --- The predictive model's reader: a window measured in part is left out for that LPAR-profile only -----------
 {
