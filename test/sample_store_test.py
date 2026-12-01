@@ -172,6 +172,25 @@ class SampleStoreTests(unittest.TestCase):
         self.same(['--manifest', 'm.json', '--enable-clipping-detection', '--physb-paired'])
         self.assertTrue(os.path.isfile(os.path.join(self.cache, STORE, 'store.json')))
 
+    def test_both_passes_give_the_same_ceiling_evidence(self):
+        # The sample times travel beside the raw streams on both passes (v10 D-049): the evidence is present, so the
+        # comparison above is not satisfied by its absence on both.
+        stored = self.same(['--manifest', 'm.json', '--enable-clipping-detection'])
+        found = [c['ceilingEvidence'] for text in stored for c in self.clipping_blocks(json.loads(text)) if 'ceilingEvidence' in c]
+        self.assertTrue(found, 'ceiling evidence in the output')
+        self.assertTrue(all(e['samplingIntervalS'] == 60 and e['version'] == 1 for e in found))
+
+    @staticmethod
+    def clipping_blocks(node):
+        if isinstance(node, dict):
+            if 'isClipped' in node and 'clippingConfidence' in node:
+                yield node
+            for value in node.values():
+                yield from SampleStoreTests.clipping_blocks(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from SampleStoreTests.clipping_blocks(value)
+
     def test_decay_over_states_with_growth(self):
         self.same(['--manifest', 'm.json', '--decay-over-states', '--enable-growth-prediction'])
 

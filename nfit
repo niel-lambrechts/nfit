@@ -63,7 +63,9 @@ my $VERSION = '9.26.219.0';
 #   5: the EMA weight follows the sampling interval (see $EMA_REFERENCE_INTERVAL_S).
 #      Results of data that is not at one minute differ; earlier entries must
 #      not be served. One-minute results are recomputed to the same values.
-my $L2_CACHE_FORMAT_VERSION = 5;
+#   6: clipping results carry ceilingEvidence (v10 D-049); earlier entries lack
+#      it and must not be served. Every other value is recomputed unchanged.
+my $L2_CACHE_FORMAT_VERSION = 6;
 
 # --- L1 data-cache schema ---
 # Versions of .nfit.cache.data this engine reads. Schema 1 is the original
@@ -160,6 +162,15 @@ my $CLIPPING_DEFINITE_THRESHOLD = 0.95; # P99.75 > 95% of max_capacity = definit
 my $CLIPPING_POTENTIAL_THRESHOLD = 0.90; # P99.75 > 90% of max_capacity = potential clip
 my $PCR_LOW_CONFIDENCE_THRESHOLD = 0.4;  # Peak Curvature Ratio below this adds confidence
 my $PCR_HIGH_CONFIDENCE_THRESHOLD = 0.2; # Peak Curvature Ratio below this adds high confidence
+# Ceiling evidence of a window (v10 D-049): how long PhysC stayed near the configuration ceiling. Levels are shares of
+# the ceiling; a run is unbroken samples at $CEILING_RUN_LEVEL, ended by a missing sample (a step above
+# $CEILING_GAP_FACTOR x the sampling interval, which also covers an excluded hour or day). Mid load is the band the
+# run-queue comparison is set against.
+my $CEILING_EVIDENCE_VERSION = 1;
+my @CEILING_EVIDENCE_LEVELS  = (0.90, 0.95, 0.99);
+my $CEILING_RUN_LEVEL        = 0.95;
+my $CEILING_GAP_FACTOR       = 1.5;
+my @CEILING_MID_BAND         = (0.50, 0.80);
 
 # --- Argument Parsing ---
 my $manifest_file;
@@ -3076,6 +3087,9 @@ sub synthesize_hybrid_timeseries {
 #   2. $raw_runq_aref (array ref): A buffer of raw, high-frequency RunQ values.
 #   3. $max_capacity (numeric): The authoritative max_capacity for the state.
 #   4. $smt (numeric): The SMT value for the state, for RunQ context.
+#   5. $raw_epoch_aref (array ref, optional): The sample times (epoch seconds),
+#      paired with the two streams; with them the result carries ceilingEvidence.
+#   6. $vcpu (numeric, optional): The state's virtual processors, for RunQ per VP.
 # RETURNS:
 #   - A hash reference containing the clipping analysis results:
 #     {
@@ -3088,7 +3102,7 @@ sub synthesize_hybrid_timeseries {
 # ==============================================================================
 sub _calculate_clipping_metrics
 {
-    my ($raw_physc_aref, $raw_runq_aref, $max_capacity, $smt) = @_;
+    my ($raw_physc_aref, $raw_runq_aref, $max_capacity, $smt, $raw_epoch_aref, $vcpu) = @_;
 
     my %results = (
         isClipped           => 0,
@@ -3100,6 +3114,10 @@ sub _calculate_clipping_metrics
 
     # The pipeline requires a valid capacity limit and sufficient data points.
     return \%results unless (defined $max_capacity && $max_capacity > 0.1 && @$raw_physc_aref > 10);
+
+    # How long the window stayed near its ceiling (v10 D-049), where the sample times are known and paired.
+    my $evidence = _ceiling_evidence($raw_physc_aref, $raw_runq_aref, $raw_epoch_aref, $max_capacity, $vcpu);
+    $results{ceilingEvidence} = $evidence if $evidence;
 
     # --- Stage I & II: Raw Detection & Shape Analysis ---
     # To perform the analysis, we need several key percentiles from the raw data.
@@ -3189,6 +3207,77 @@ sub _calculate_clipping_metrics
     }
 
     return \%results;
+}
+
+# ==============================================================================
+# SUBROUTINE: _ceiling_evidence
+# PURPOSE:    How long one window's PhysC stayed near its configuration ceiling (v10 D-049): the time at or above each
+#             level of @CEILING_EVIDENCE_LEVELS, the longest unbroken run at $CEILING_RUN_LEVEL, and the median run
+#             queue per VP in the minutes at that level and at mid load. Time is samples x the sampling interval (the
+#             median step between samples). A run ends where a sample is missing: a step above $CEILING_GAP_FACTOR x
+#             the interval, which an excluded hour or day also makes. The streams hold the window of one configuration
+#             state, so no run crosses a state change. Pure.
+# ARGS:       PhysC, RunQ and epoch array refs (paired, in time order), the ceiling, the VPs (optional).
+# RETURNS:    a hash ref, or undef where the times are missing or not paired with the values.
+# ==============================================================================
+sub _ceiling_evidence
+{
+    my ($physc_aref, $runq_aref, $epoch_aref, $ceiling, $vcpu) = @_;
+    return undef unless (ref($epoch_aref) eq 'ARRAY' && @$epoch_aref && @$epoch_aref == @$physc_aref
+                         && @$runq_aref == @$physc_aref && defined $ceiling && $ceiling > 0);
+    my $n = scalar @$physc_aref;
+    my @steps = sort { $a <=> $b } grep { $_ > 0 } map { $epoch_aref->[$_] - $epoch_aref->[$_ - 1] } (1 .. $n - 1);
+    return undef unless @steps;
+    my $interval = $steps[int(@steps / 2)];
+    my $per_sample = $interval / 60;
+
+    my %at = map { ($_ => 0) } @CEILING_EVIDENCE_LEVELS;
+    my ($run, $longest, @runq_near, @runq_mid) = (0, 0);
+    my ($mid_low, $mid_high) = @CEILING_MID_BAND;
+    for my $i (0 .. $n - 1)
+    {
+        my $share = $physc_aref->[$i] / $ceiling;
+        foreach my $level (@CEILING_EVIDENCE_LEVELS)
+        {
+            $at{$level}++ if ($share >= $level);
+        }
+        my $gap = ($i > 0 && ($epoch_aref->[$i] - $epoch_aref->[$i - 1]) > $CEILING_GAP_FACTOR * $interval);
+        if ($share >= $CEILING_RUN_LEVEL)
+        {
+            $run = $gap ? 1 : $run + 1;
+            $longest = $run if ($run > $longest);
+            push @runq_near, $runq_aref->[$i];
+        }
+        else
+        {
+            $run = 0;
+            push @runq_mid, $runq_aref->[$i] if ($share >= $mid_low && $share < $mid_high);
+        }
+    }
+
+    my $round = sub { return 0 + sprintf('%.2f', $_[0]); };
+    my $per_vp = sub
+    {
+        my ($values) = @_;
+        return undef unless (@$values && defined $vcpu && $vcpu > 0);
+        my @sorted = sort { $a <=> $b } @$values;
+        my $mid = int(@sorted / 2);
+        my $median = (@sorted % 2) ? $sorted[$mid] : ($sorted[$mid - 1] + $sorted[$mid]) / 2;
+        return $round->($median / $vcpu);
+    };
+    my %evidence = (
+        version               => $CEILING_EVIDENCE_VERSION,
+        ceiling               => 0 + $ceiling,
+        samples               => $n,
+        samplingIntervalS     => 0 + $interval,
+        longestRunMinutes     => $round->($longest * $per_sample),
+        runLevel              => $CEILING_RUN_LEVEL,
+    );
+    $evidence{'minutesAt' . int($_ * 100 + 0.5)} = $round->($at{$_} * $per_sample) foreach (@CEILING_EVIDENCE_LEVELS);
+    my ($near, $mid) = ($per_vp->(\@runq_near), $per_vp->(\@runq_mid));
+    $evidence{runqPerVpNear} = $near if defined $near;
+    $evidence{runqPerVpMid}  = $mid  if defined $mid;
+    return \%evidence;
 }
 
 # ==============================================================================
@@ -3898,7 +3987,7 @@ sub _columnar_pass
             my $want_peak_ts    = (defined $peak_ts_ref && $is_physc);
             my $want_raw        = ($clipping && $is_physc);
             my $p_state = $c->{persistent_transform_states}{$vm}{$key} //= initialise_transform_state($entry);
-            my (%packed, %raw_physc, %raw_runq, %daily, %daily_peak, $peak_ts);
+            my (%packed, %raw_physc, %raw_runq, %raw_epoch, %daily, %daily_peak, $peak_ts);
             $peak_ts = $peak_ts_ref->{$vm}{$key} if $want_peak_ts;
 
             # The smoothing state, as update_transform_state keeps it. The
@@ -3913,7 +4002,7 @@ sub _columnar_pass
 
             # The bin and the day change rarely, so their targets are looked up
             # only when they change.
-            my ($current_bin, $t_state, $packed_ref, $raw_physc_ref, $raw_runq_ref);
+            my ($current_bin, $t_state, $packed_ref, $raw_physc_ref, $raw_runq_ref, $raw_epoch_ref);
             my ($current_day, $daily_ref);
             $current_day = -1;
 
@@ -3933,6 +4022,7 @@ sub _columnar_pass
                     $packed_ref    = \$packed{$bin_key};
                     $raw_physc_ref = \$raw_physc{$bin_key};
                     $raw_runq_ref  = \$raw_runq{$bin_key};
+                    $raw_epoch_ref = \$raw_epoch{$bin_key};
                 }
 
                 my $value;
@@ -4008,6 +4098,7 @@ sub _columnar_pass
                     {
                         $$raw_physc_ref .= pack('f<', $physc);
                         $$raw_runq_ref  .= pack('f<', $runq_col->[$i]);
+                        $$raw_epoch_ref .= pack('L<', $epoch->[$i]);
                     }
                 }
             }
@@ -4016,6 +4107,7 @@ sub _columnar_pass
             delete $packed{$_} for grep { !defined $packed{$_} } keys %packed;
             delete $raw_physc{$_} for grep { !defined $raw_physc{$_} } keys %raw_physc;
             delete $raw_runq{$_} for grep { !defined $raw_runq{$_} } keys %raw_runq;
+            delete $raw_epoch{$_} for grep { !defined $raw_epoch{$_} } keys %raw_epoch;
             delete $daily{$_} for grep { !defined $daily{$_} } keys %daily;
             $c->{analysis_data}{$vm}{$_}{$key} = $packed{$_} for keys %packed;
             $c->{daily_raw_data}{$vm}{$key}{ $day_info{$_}[0] } = $daily{$_} for keys %daily;
@@ -4025,6 +4117,7 @@ sub _columnar_pass
             {
                 $c->{raw_data}{$vm}{$_}{ $key . "_raw_physc" } = $raw_physc{$_} for keys %raw_physc;
                 $c->{raw_data}{$vm}{$_}{ $key . "_raw_runq" }  = $raw_runq{$_}  for keys %raw_runq;
+                $c->{raw_data}{$vm}{$_}{ $key . "_raw_epoch" } = $raw_epoch{$_} for keys %raw_epoch;
             }
         }
     }
@@ -4871,6 +4964,8 @@ sub process_data_point {
             # Use a different hash to store raw data streams.
             update_packed_array($raw_data, $vm, $bin_key, $key."_raw_physc", $physc);
             update_packed_array($raw_data, $vm, $bin_key, $key."_raw_runq", $runq);
+            # The sample's time, paired with the two streams above (a row reaches here only with both values numeric).
+            $raw_data->{$vm}{$bin_key}{ $key . "_raw_epoch" } .= pack('L<', $ts_epoch);
         }
     }
 }
@@ -5144,9 +5239,11 @@ sub finalize_results {
                 if ($enable_clipping_detection && $transform_info->{metric} eq 'PhysC') {
                     my $raw_physc_packed = $raw_data->{$vm}{$state_id}{$key."_raw_physc"} // '';
                     my $raw_runq_packed  = $raw_data->{$vm}{$state_id}{$key."_raw_runq"} // '';
+                    my $raw_epoch_packed = $raw_data->{$vm}{$state_id}{$key."_raw_epoch"} // '';
 
                     my @raw_physc = unpack('f<*', $raw_physc_packed);
                     my @raw_runq  = unpack('f<*', $raw_runq_packed);
+                    my @raw_epoch = unpack('L<*', $raw_epoch_packed);
 
                     # Resolve the state object for metadata (max_cpu, smt).
                     # When enable_windowed_decay is active, $state_id is a string window key
@@ -5160,7 +5257,8 @@ sub finalize_results {
                     my $max_cap = $meta_state->{metadata}{max_cpu};
                     my $smt_val = $meta_state->{metadata}{smt};
 
-                    my $clipping_results = _calculate_clipping_metrics(\@raw_physc, \@raw_runq, $max_cap, $smt_val);
+                    my $clipping_results = _calculate_clipping_metrics(\@raw_physc, \@raw_runq, $max_cap, $smt_val,
+                                                                       \@raw_epoch, $meta_state->{metadata}{virtual_cpus});
 
                     # Merge clipping results into the final metrics hash
                     $final_metrics{$vm}{$state_id}{$key}{Clipping} = $clipping_results;
