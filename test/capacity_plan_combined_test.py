@@ -18,6 +18,7 @@
 import csv
 import glob
 import json
+import re
 import os
 import sys
 import unittest
@@ -94,7 +95,7 @@ class CapacityPlanCombinedTests(unittest.TestCase):
     def test_recency_decay_names_no_occurrence(self):
         run = self.recency
         self.assertEqual(run['plans'], 0)
-        self.assertEqual(run['log'].count('Seasonal Capacity Plan'), 1)
+        self.assertEqual(len(re.findall(r'^Seasonal Capacity Plan ', run['log'], re.M)), 1)          # one section (the checks name it too)
         self.assertIn('Not produced: the recency-decay model sizes the last completed occurrence of the event, not the next one.', run['log'])
         self.assertEqual(run['snapshot']['context']['capacityPlan'],
                          {'produced': False, 'reason': 'the recency-decay model sizes the last completed occurrence of the event, not the next one'})

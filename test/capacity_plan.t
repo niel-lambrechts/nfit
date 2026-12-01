@@ -35,7 +35,7 @@ my $code = "package UUT; use Scalar::Util qw(looks_like_number); use List::Util 
 foreach my $name (qw(_safe_dig _rationale_wrap add_months days_in_month _get_recurring_monthly_period determine_event_period
                      _detect_concurrent_events_strict _event_windows_between _events_linked_as_alternatives _parse_day_of_week _capacity_plan_pair _capacity_plan_pools _capacity_plan_event_days
                      _capacity_plan_calendar _capacity_plan_time_basis _capacity_plan_member_figures _capacity_plan_step_limit
-                     _capacity_plan_build _capacity_plan_lines _selection_combination))
+                     _capacity_plan_build _capacity_plan_frame_lines _capacity_plan_lines _selection_combination))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n";

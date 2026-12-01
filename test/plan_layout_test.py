@@ -267,7 +267,7 @@ class PlanLayoutTest(unittest.TestCase):
         checks = ' '.join(rp.section(log, 'Pool and VP Checks').split())
         self.assertIn('They change no figure in the CSV. ', checks)
         self.assertNotIn('tagged in the CSV', checks)                                  # D-020: a seasonal run writes no such tags
-        self.assertIn('the default pool (0) is not assessed.', checks)                 # no frame check in a seasonal run
+        self.assertIn('the default pool (0) and the frame are checked in the Event-Window Plan', checks)   # seasonal: there, on the event figures (D-053)
         self.assertNotIn('Frame, pool and role checks', log)
 
 
