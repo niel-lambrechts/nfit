@@ -9,7 +9,8 @@
 #            minutes at each day's sampling interval, for the states asked for, inside the range only. A weekday-only
 #            population needs no weekend day; a profile the contested record does not list is placed by its
 #            population (the peak helper, profiles not in the CSV). The
-#            "At its VPs" reading of the Event-Window Evidence section follows the largest count, cautiously.
+#            "At its VPs" reading of the Event-Window Evidence section names the most frequent observed state, "mixed"
+#            where two share the largest count, and claims nothing of what more VPs would have given.
 # USAGE    : perl occurrence_pool_state.t      (from test/; or via dev/run-tests)
 # ==============================================================================
 use strict;
@@ -32,6 +33,7 @@ foreach my $decl ('%MEMBER_EXPOSURE_RULES', '@AT_CEILING_STATES', '$CONTESTED_BU
     $code .= "$line\n";
 }
 for my $name (qw(_annotate_occurrence_pool_state _population_window_days _at_ceiling_minutes _at_its_vps_reading _at_its_vps_report_lines
+                  _exposure_population_label
                   _contested_history_read _contested_month_reason _safe_dig))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -134,16 +136,25 @@ is_deeply(UUT::_at_ceiling_minutes(\@pairs, 'vmA', 'online', '2026-09-24', '2026
 
 # --- The reading -------------------------------------------------------------------------------------------------
 is(UUT::_at_its_vps_reading({ open => 30, contested => 8, alone => 4, unknown => 0 }), 'open', 'spare the largest');
-is(UUT::_at_its_vps_reading({ open => 8, contested => 8, alone => 8, unknown => 0 }), 'contested', 'a three-way tie: others busy');
-is(UUT::_at_its_vps_reading({ open => 8, contested => 0, alone => 8, unknown => 0 }), 'alone', 'spare tied with alone: alone');
+is(UUT::_at_its_vps_reading({ open => 8, contested => 8, alone => 8, unknown => 0 }), 'mixed', 'a three-way tie: mixed');
+is(UUT::_at_its_vps_reading({ open => 8, contested => 0, alone => 8, unknown => 0 }), 'mixed', 'spare tied with alone: mixed');
+is(UUT::_at_its_vps_reading({ open => 40, contested => 35, alone => 25, unknown => 0 }), 'open', 'no majority: the most frequent');
 is(UUT::_at_its_vps_reading({ open => 5, contested => 5, alone => 0, unknown => 10 }), 'unknown', 'not observed as often as observed: not known');
 is(UUT::_at_its_vps_reading({ open => 6, contested => 5, alone => 0, unknown => 10 }), 'open', 'observed more often: read');
 my @report = UUT::_at_its_vps_report_lines({
     vmA => { none => { atCeiling => { open => 30, contested => 8, alone => 4, unknown => 0, windowsNotKept => 0 } } },
     vmB => { none => { atCeiling => { open => 0, contested => 0, alone => 0, unknown => 0, windowsNotKept => 0 } } },
     vmC => { online => { atCeiling => { open => 9, contested => 0, alone => 0, unknown => 0, windowsNotKept => 2 } } } });
-is(scalar(grep { /^  vmA\s+42 min: spare 30, full with others busy 8, full by it alone 4, not observed 0\.$/ } @report), 1, 'an LPAR at its VPs: its minutes');
-is(scalar(grep { /its VPs set the limit; more VPs could have let it use that capacity/ } @report), 1, '... and the reading');
+is(scalar(grep { /^  vmA\s+42 min: spare 30, tight with others busy 8, pool full with little other use 4, not observed 0\.$/ } @report), 1,
+   'an LPAR at its VPs: its minutes');
+is(scalar(grep { /Most frequent: spare capacity was observed while the LPAR was near its VP count\./ } @report), 1, '... and what was measured');
+is(scalar(grep { /set the limit|could have/ } @report), 0, 'no claim of what more VPs would have given');
+is(scalar(grep { /all hours/ } @report), 1, 'the hours it describes are named');
+my @tight = UUT::_at_its_vps_report_lines({ vmF => { none => { atCeiling => { open => 2, contested => 9, alone => 0, unknown => 0, windowsNotKept => 0 } } } });
+is(scalar(grep { /tight in the pool or on the frame; check both before adding VPs/ } @tight), 1, 'tight: pool or frame, both to check');
+is(scalar(grep { /maximum/ } @tight), 0, 'tight: nothing said of the pool maximum');
+my @online = UUT::_at_its_vps_report_lines({ vmO => { online => { atCeiling => { open => 5, contested => 0, alone => 0, unknown => 0, windowsNotKept => 0 } } } });
+is(scalar(grep { /\(online hours/ } @online), 1, 'an LPAR without an all-hours population: its hours named on its line');
 is(scalar(grep { /vmB/ } @report), 0, 'an LPAR never at its VPs: no line');
 is(scalar(grep { /1 LPAR\(s\) not counted/ } @report), 1, 'an LPAR whose windows predate the counts: counted apart');
 

@@ -50,7 +50,9 @@ $minute->($_, 3.85, 3.0, 4.00) foreach (10 .. 19);    # contested: full, 0.15 of
 $minute->($_, 3.90, 3.0, 3.95) foreach (20 .. 24);    # alone: full with its own work (others 0.05)
 $minute->($_, 3.90, 3.0, undef) foreach (25 .. 29);   # unknown: no pool observation
 $minute->(30, 3.90, undef, 3.90);                      # unknown: no PhysB in the minute
-$minute->($_, 2.00, 1.5, 2.00) foreach (31 .. 59);    # below its width: counted nowhere
+$minute->($_, 3.85, 3.0, 3.85) foreach (31 .. 34);    # spare in the pool, the frame short of spare cores (below)
+$physical{ $t0 + 60 * $_ } = { idle => 0, size => 64 } foreach (31 .. 34);
+$minute->($_, 2.00, 1.5, 2.00) foreach (35 .. 59);    # below its width: counted nowhere
 
 my @trackers = map { {
     vm => 'vmW', pool => 11, population => $_, profiles => [ 'P' ], from => $t0, to => $t0 + 3600, stateStart => $t0,
@@ -59,12 +61,13 @@ my @trackers = map { {
 UUT::_exposure_process_day(\@trackers, $day, { vmW => \%cpu }, { 11 => \%pool }, \%physical);
 
 my $counts = $trackers[0]{daily}{$day}{atCeiling};
-is_deeply($counts, [ 10, 10, 5, 6 ], 'open, contested, alone, unknown: the minutes at its own width by pool state');
+is_deeply($counts, [ 10, 14, 5, 6 ], 'open, contested, alone, unknown: the minutes at its own width by pool state; a short frame '
+          . 'with spare in the pool is contested, never alone (never read as the pool maximum)');
 ok(!defined $trackers[1]{daily}{$day}{atCeiling}, 'a population that does not admit the hour counts nothing');
 
 my ($block) = UUT::_contested_block(\@trackers);
 my $at = $block->{vmW}[0]{populations}{none}{atCeiling};
-is_deeply($at, { '2026-09-01' => { open => 10, contested => 10, alone => 5, unknown => 6 } },
+is_deeply($at, { '2026-09-01' => { open => 10, contested => 14, alone => 5, unknown => 6 } },
           'kept per evaluated day, by name, with no empty state');
 ok(!exists $block->{vmW}[0]{populations}{online}, 'nothing for a population without an eligible minute');
 
