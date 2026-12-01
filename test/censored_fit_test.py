@@ -154,6 +154,16 @@ class ObservationRules(unittest.TestCase):
         self.assertEqual(got['cleaned'], 1)
         self.assertEqual(got['reason'], '1 occurrence(s) below their own limit (at least 2 needed)')
 
+    def test_none_usable_is_said_as_such(self):
+        # Every occurrence left out for a reason of its own: the reason is that none is usable, with the counts.
+        legacy = dict(schema=None, source='limit stored with the occurrence (newest state of its window)', coverage=None)
+        got = self.inputs([obs(d, 3.99, clipped=True, **legacy) for d in DATES[:4]], declared=60)
+        self.assertEqual(got['reason'], '0 usable occurrence(s) (at least 3 needed)')
+        self.assertEqual(got['withheld'], {'no configuration timeline for the LPAR': 4})
+        # Two usable, both below their limits: too few, not too few below.
+        got = self.inputs([obs(DATES[0], 2.0), obs(DATES[1], 2.2)])
+        self.assertEqual(got['reason'], '2 usable occurrence(s) (at least 3 needed)')
+
     def test_estimates_and_profile_values_never_enter(self):
         rows = [obs(DATES[0], None, reason='profile percentile in the raw field'),
                 obs(DATES[1], None, reason='no occurrence record (profile value only)')]

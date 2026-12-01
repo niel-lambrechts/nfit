@@ -114,6 +114,21 @@ class PartsTests(unittest.TestCase):
                                           'sampling intervals differ across the occurrences': 1})
         self.assertEqual((got['intervals'], got['limits']), ({'60 s (recorded)': 1}, {'per occurrence': 1}))
         self.assertEqual((got['fit ceilings'], got['withheld ceilings']), ({'record': 3, 'timeline': 2}, {'record': 3, 'timeline': 4}))
+        self.assertEqual((got['usable'], got['not usable']), ({'3 or more': 2}, {'removed by cleaning': 1}))
+        # None usable: why each occurrence was left out, summed over the pairs.
+        none = A.censored_census('\n'.join([
+            '[vm7][P] EXPERT OVERRIDE: High clipping confidence detected.',
+            "[vm7][P] CENSORED FIT WITHHELD: 0 usable occurrence(s) (at least 3 needed). Occurrences usable=0, "
+            "withheld={'no configuration timeline for the LPAR': 2, 'sampling interval unknown': 1}, removed by cleaning=0, "
+            "ceilings=none. Using the ordinary forecast.",
+            '[vm8][P] EXPERT OVERRIDE: High clipping confidence detected.',
+            "[vm8][P] CENSORED FIT WITHHELD: 0 usable occurrence(s) (at least 3 needed). Occurrences usable=0, "
+            "withheld={'no configuration timeline for the LPAR': 3}, removed by cleaning=1, ceilings=none. Using the ordinary forecast."]))
+        self.assertEqual(none['usable'], {'0': 2})
+        self.assertEqual(none['not usable'], {'no configuration timeline for the LPAR': 5, 'sampling interval unknown': 1, 'removed by cleaning': 1})
+        report = '\n'.join(A.census_report([('current', none, 2, {})]))
+        self.assertIn('occurrences of withheld fits not usable, by reason:', report)
+        self.assertRegex(report, r'5 x no configuration timeline for the LPAR')
         # The forecast target of each pair: dated by the baseline's horizon before the contract; by fit after it.
         before = {'2026-10': {'SeasonalEventSnapshots': {'ev': {'forecast': {'ensemble_forecast': {
             'vm1': {'P': {'forecast': 2.0, 'forecast_horizon_days': 90}}}}}}}}
