@@ -9,12 +9,15 @@
 #               interval.
 #            2. End to end on a small kept tree (where nfit-forecast's modules
 #               are installed): the kept tree is left as found, the working copy
-#               is removed, the ledger rebuilt from nothing is identical, and no
-#               LPAR or system is named.
+#               is removed, the ledger rebuilt from nothing is identical byte for
+#               byte, participation is set against the ledger of the previous
+#               semantics version with the cause of each lost contribution, and
+#               no LPAR or system is named.
 # USAGE    : python3 test/tournament_acceptance_test.py
 # ==============================================================================
 import csv
 import importlib.machinery
+import json
 import importlib.util
 import os
 import shutil
@@ -215,7 +218,8 @@ class MatchedTests(unittest.TestCase):
 @unittest.skipUnless(TT.T and M.perl_ready() and TT.RUNTIME, "nfit-forecast, perl with JSON or nfit-forecast's Python modules unavailable")
 class EndToEndTests(unittest.TestCase):
 
-    def test_the_acceptance_run_on_a_copy_of_a_kept_tree(self):
+    def kept_tree(self):
+        """A kept work tree (the application in app/, staged data and history in case/) and its seasonality file."""
         import profile_demand_test as P
         M.MemberExposureTests.roots = []
         self.addCleanup(M.MemberExposureTests.tearDownClass)
@@ -235,6 +239,40 @@ class EndToEndTests(unittest.TestCase):
         seasonality.write_text(text.replace(P.NEXT_DATES, P.NEXT_DATES + ', 2026-11-01:2026-11-01').replace('2026-09-01:2026-09-01, ', '')
                                .replace('model = multiplicative_seasonal', 'model = predictive_peak')
                                + '\n[ad]\nmodel = adaptive_peak\nsource_event = ev\npriority = 10\n')
+        return work, seasonality
+
+    def test_the_previous_version_runs_first_and_its_ledger_is_carried_over(self):
+        # A previous nfit-forecast that differs only in its semantics version: the current one takes over the history
+        # it scored (each month scored again under the current version), and every contribution is kept as it was.
+        work, seasonality = self.kept_tree()
+        source = Path(TT.FORECAST).read_text()
+        previous = work.parent / 'nfit-forecast.previous'
+        previous.write_text(source.replace("TOURNAMENT_SEMANTICS = 'profile-requirement-2'", "TOURNAMENT_SEMANTICS = 'profile-requirement-1'")
+                                  .replace("'nfit.scores.profile-requirement-2.json'", "'nfit.scores.profile-requirement-1.json'"))
+        before = A.fingerprint(work)
+        run = subprocess.run([sys.executable, TOOL, '--work', str(work), '--event', 'ad', '--seasonality', str(seasonality), '--no-seasonal-run',
+                              '--no-sizing', '--previous-forecast', str(previous)], capture_output=True, text=True, timeout=170)
+        text = run.stdout
+        self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[-2500:])
+        self.assertEqual(A.fingerprint(work), before)
+        self.assertIn('Running the previous nfit-forecast on the copy (its ledger is the previous ledger)', text)
+        self.assertIn('Participation against the previous ledger (nfit.scores.profile-requirement-1.json, written by the previous '
+                      'nfit-forecast on this copy)', text)
+        self.assertRegex(text, r'predictive_peak\s+(\d+)\s+\1\s+\1\s+0\s+0\s+0\n')
+        self.assertIn('no contribution of the previous ledger is lost', text)
+        self.assertIn('Ledger rebuilt from nothing: identical, byte for byte', text)
+        self.assertRegex(text, r'Occurrence ahead: 2026-11-01 to 2026-11-01\n\s+established as: the event.s next occurrence')
+
+    def test_the_acceptance_run_on_a_copy_of_a_kept_tree(self):
+        import profile_demand_test as P
+        work, seasonality = self.kept_tree()
+        # The ledger of the previous semantics version, in the kept tree's history: a September contribution of a
+        # model that is no longer stored, and a May contribution of a month that stores no candidate now.
+        def scores(losses):
+            return {'monthly_scores': {m: {'pinball_loss': loss} for m, loss in losses.items()}}
+        previous = {'meta': {'semantics': 'profile-requirement-1'}, 'scores': {P.LPARS[0]: {P.PROFILE: {'ad': {'models': {
+            'retired_model': scores({'2026-09': 0.25}), 'predictive_peak': scores({'2026-05': 0.5})}}}}}}
+        (work / 'case' / 'history' / M.SERIAL / 'nfit.scores.profile-requirement-1.json').write_text(json.dumps(previous))
         before = A.fingerprint(work)
 
         run = subprocess.run([sys.executable, TOOL, '--work', str(work), '--event', 'ad', '--seasonality', str(seasonality), '--no-seasonal-run'],
@@ -250,10 +288,14 @@ class EndToEndTests(unittest.TestCase):
         self.assertRegex(text, r'eligible now\s+event_multiplier\s+ad\s+\d+ pairs')
         self.assertRegex(text, r'another quantity or no later target\s+holt\s+ad\s+0 pairs  output is another quantity')
         self.assertIn('1. Eligible forecasts (admitted to scoring)', text)
-        self.assertRegex(text, r'2\. Scored candidates \(the ledger of this run\)\n  ledger nfit\.scores\.profile-requirement-1\.json: profile-requirement-1, quantity profile-demand')
+        self.assertRegex(text, r'2\. Scored candidates \(the ledger of this run\)\n  ledger nfit\.scores\.profile-requirement-2\.json: profile-requirement-2, quantity profile-demand')
         self.assertRegex(text, r'predictive_peak\s+\d+\s+\d+\s+\d+\.\d{4}')
         self.assertIn('none: every selection falls back to the median of the pool (bootstrap)', text)     # one scored occurrence is not five
-        self.assertIn('Ledger rebuilt from nothing: identical', text)
+        self.assertIn('Ledger rebuilt from nothing: identical, byte for byte', text)
+        self.assertIn('Participation against the previous ledger (nfit.scores.profile-requirement-1.json)', text)
+        self.assertRegex(text, r'retired_model\s+1\s+0\s+0\s+0\s+1\s+0\n')
+        self.assertRegex(text, r'retired_model\s+1 x the model has no stored candidate in that month now')
+        self.assertRegex(text, r'predictive_peak\s+1 x no candidate of the event stored in that month now')
         self.assertIn('4. Matched comparison (the same LPAR, profile and occurrence)', text)
         self.assertRegex(text, r'holt_event\s+all\s+1\s+\d+\s+\d\.\d{4}')                   # the derived candidates are scored and compared
         self.assertIn('ad, candidates for selection: those stored in 2026-10', text)
