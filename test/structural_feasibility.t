@@ -144,6 +144,13 @@ is(join(',', map { $_->{PoolId} } @$pools), '7,34', 'default and unidentified po
 is($pools->[1]{Status}, 'FITS', 'a sum within the ceiling fits');
 ok(near($pools->[1]{ProposedSum}, 5.0) && $pools->[1]{Shortfall} == 0 && $pools->[1]{LowestShortfall} == 0, '  with no shortfall');
 ok(!defined $pools->[1]{Members}[0]{FitsAlone}, '  a reduction carries no fits-alone verdict');
+my $with_default = UUT::_assess_pool_entitlement_feasibility([
+    { vm => 'x1', pool_id => 34, pool_cpu => 6, current_ent => 2.5, proposed_ent => 2.0, lowest_ent => 1.5 },
+    { vm => 'd1', pool_id => 0,  pool_cpu => 64, current_ent => 40, proposed_ent => 90 },
+    { vm => 'n1', pool_id => undef, pool_cpu => 4, current_ent => 4, proposed_ent => 9 },
+], { include_default => 1 });
+is(join(',', map { $_->{PoolId} } @$with_default), '0,34', 'asked for (the event-window plan, D-053): the default pool is assessed too');
+ok($with_default->[0]{Status} eq 'SHORTFALL' && near($with_default->[0]{Ceiling}, 64), '  against the size its members report');
 
 # Tolerance: values are compared as shown in the CSV.
 $pools = UUT::_assess_pool_entitlement_feasibility([
