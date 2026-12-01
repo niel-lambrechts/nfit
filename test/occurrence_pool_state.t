@@ -6,7 +6,9 @@
 #            writes ceiling_evidence.pool_minutes for an assessed occurrence only
 #            where every day of its window was evaluated in its profile's hours and kept the counts; nothing
 #            otherwise; never twice; never for an unassessed occurrence. _at_ceiling_minutes gives the counts as
-#            minutes at each day's sampling interval, for the states asked for, inside the range only; the
+#            minutes at each day's sampling interval, for the states asked for, inside the range only. A weekday-only
+#            population needs no weekend day; a profile the contested record does not list is placed by its
+#            population (the peak helper, profiles not in the CSV). The
 #            "At its VPs" reading of the Event-Window Evidence section follows the largest count, cautiously.
 # USAGE    : perl occurrence_pool_state.t      (from test/; or via dev/run-tests)
 # ==============================================================================
@@ -29,7 +31,7 @@ foreach my $decl ('%MEMBER_EXPOSURE_RULES', '@AT_CEILING_STATES', '$CONTESTED_BU
     (my $line = $1) =~ s/^my /our /;
     $code .= "$line\n";
 }
-for my $name (qw(_annotate_occurrence_pool_state _at_ceiling_minutes _at_its_vps_reading _at_its_vps_report_lines
+for my $name (qw(_annotate_occurrence_pool_state _population_window_days _at_ceiling_minutes _at_its_vps_reading _at_its_vps_report_lines
                   _contested_history_read _contested_month_reason _safe_dig))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -88,6 +90,33 @@ is(UUT::_annotate_occurrence_pool_state($missing), 0, 'a day of the window not e
 my $old = { '2026-09' => { %{ month(days => \@week, at => $at, old => 1) },
                            SeasonalEventSnapshots => { ev => { results => { OccurrencePeaks => [ $occurrence->('P') ] } } } } };
 is(UUT::_annotate_occurrence_pool_state($old), 0, 'a month written before the counts: nothing written');
+
+# --- Weekday-only populations and profiles the record does not list -------------------------------------------
+is(UUT::_population_window_days('online+no-weekends', '2026-09-24', '2026-10-01'), 5, 'a weekday-only population: Thursday to Wednesday is 5 days');
+is(UUT::_population_window_days('none', '2026-09-24', '2026-10-01'), 7, 'all hours: 7 days');
+my $weekdays = [ grep { !/-2[67]$/ } @week ];
+my $mixed = month(days => \@week, at => $at);
+my $cb = $mixed->{ContestedBusy}{vmA}[0]{populations};
+$cb->{'online+no-weekends'} = { profiles => [ 'O' ], cadenceMinutes => 1, atCeiling => { '2026-09-28' => { open => 7 } } };
+$mixed->{MemberExposure}{vmA}[0]{populations}{'online+no-weekends'} = {
+    daily => [ map { { date => $_, expectedMinutes => 540, pairedMinutes => 540, classifiedMinutes => 540 } } @$weekdays ] };
+$mixed->{SeasonalEventSnapshots} = { ev => { results => { OccurrencePeaks => [
+    $occurrence->('O'), $occurrence->('Peak'), $occurrence->('Half'), $occurrence->('Elsewhere') ] } } };
+my $map = { O => 'online+no-weekends', Peak => 'none', Half => 'online', Elsewhere => 'batch' };
+is(UUT::_annotate_occurrence_pool_state({ '2026-09' => $mixed }, $map), 3, 'three occurrences given pool minutes');
+my @mixed = @{ $mixed->{SeasonalEventSnapshots}{ev}{results}{OccurrencePeaks} };
+is_deeply($mixed[0]{ceiling_evidence}{pool_minutes}, { open => 7, contested => 0, alone => 0, unknown => 0 },
+          'a weekday-only profile: its five weekdays evaluated suffice');
+is_deeply($mixed[1]{ceiling_evidence}{pool_minutes}, { open => 0, contested => 0, alone => 0, unknown => 0 },
+          'the peak helper, which no population lists: placed by its population');
+is($mixed[2]{ceiling_evidence}{pool_minutes}{contested}, 20, 'a profile not in the CSV: placed by its population');
+ok(!exists $mixed[3]{ceiling_evidence}{pool_minutes}, 'a population the record does not hold: nothing');
+my $gap = month(days => \@week, at => $at);
+$gap->{ContestedBusy}{vmA}[0]{populations}{'online+no-weekends'} = { profiles => [ 'O' ], cadenceMinutes => 1 };
+$gap->{MemberExposure}{vmA}[0]{populations}{'online+no-weekends'} = {
+    daily => [ map { { date => $_, expectedMinutes => 540, pairedMinutes => 540, classifiedMinutes => 540 } } @{$weekdays}[0 .. 3] ] };
+$gap->{SeasonalEventSnapshots} = { ev => { results => { OccurrencePeaks => [ $occurrence->('O') ] } } };
+is(UUT::_annotate_occurrence_pool_state({ '2026-09' => $gap }, $map), 0, 'a weekday of a weekday-only window missing: nothing written');
 
 # --- The minutes -------------------------------------------------------------------------------------------------
 my $coarse = month(days => \@week, at => $at);
