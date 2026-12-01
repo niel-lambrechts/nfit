@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/clipping-evidence
+# PURPOSE  : Read-only research count for the censoring rule of the forecast
+#            contract (D-049). For every stored occurrence of an event, the
+#            minutes of its window in the staged L1 cache are set against the
+#            occurrence's own configuration ceiling: how long the LPAR stayed
+#            near its ceiling, and whether work was waiting in those minutes
+#            (run queue, busy share where the cache holds PhysB). Occurrences
+#            are grouped by the engine's clipping flag, the band of their raw
+#            maximum against the ceiling, and the kind of ceiling.
+#            The minutes are those of the whole window (all hours), not the
+#            profile's own hours: 'max agrees' says for how many occurrences the
+#            window's maximum is the stored raw maximum. Runs follow the
+#            timestamps and break at a gap. Medians are over distinct
+#            LPAR-windows, not profile rows.
+# USAGE    : dev/clipping-evidence [--work DIR] --event NAME | dev/nfit-redact
+# OUTPUT   : counts and medians only; no LPAR, system or cell value.
+# ==============================================================================
+import argparse
+import ast
+import collections
+import csv
+import json
+import statistics
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+FORECAST = REPO.parent / 'nfit-forecast' / 'nfit-forecast'
+BANDS = (0.99, 0.97, 0.95, 0.90, 0.80)
+LEVELS = (0.90, 0.95, 0.99)                                 # time at or above these shares of the ceiling
+NEAR = 0.95                                                 # the level of the run and of the run-queue comparison
+SUSTAINED = 10                                              # minutes of one unbroken run at NEAR counted as sustained
+
+
+def forecast_parts():
+    """The forecast's own reading of an occurrence (response, ceiling), so the count uses the rule under review."""
+    tree = ast.parse(FORECAST.read_text())
+    want = {'censored_response', 'state_ceiling', 'load_states_timeline', 'timeline_ceiling'}
+    ns = {'json': json, 'datetime': datetime, 'timezone': timezone, 'pd': __import__('pandas')}
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in want]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(FORECAST), 'exec'), ns)
+    return ns
+
+
+def day(epoch):
+    return datetime.fromtimestamp(int(epoch), timezone.utc).strftime('%Y-%m-%d')
+
+
+def number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def kind(meta):
+    if number(meta.get('capped')):
+        return 'capped (entitlement)'
+    vps, pool = number(meta.get('virtual_cpus')) or 0, number(meta.get('pool_cpu')) or 0
+    return 'uncapped, pool size' if 0 < pool < vps else 'uncapped, VPs'
+
+
+def band(ratio):
+    for low in BANDS:
+        if ratio >= low:
+            return f'>= {low:.0%}'
+    return f'< {BANDS[-1]:.0%}'
+
+
+def seconds(stamp):
+    return datetime.fromisoformat(stamp.strip().rstrip('Z').replace(' ', 'T')).replace(tzinfo=timezone.utc).timestamp()
+
+
+def minute_figures(rows, limit, vps, smt, stored_max):
+    """The figures of one LPAR's window: rows are (epoch, PhysC, RunQ, PhysB) in time order."""
+    steps = sorted(b[0] - a[0] for a, b in zip(rows, rows[1:]) if b[0] > a[0])
+    interval = steps[len(steps) // 2] if steps else 60.0
+    near = [r for r in rows if r[1] >= NEAR * limit]
+    mid = [r for r in rows if 0.5 * limit <= r[1] < 0.8 * limit]
+    longest = run = 0
+    previous = None
+    for r in rows:                                          # an unbroken run: consecutive samples, no gap, all at NEAR
+        gap = previous is not None and r[0] - previous > 1.5 * interval
+        run = (0 if gap else run) + 1 if r[1] >= NEAR * limit else 0
+        longest = max(longest, run)
+        previous = r[0]
+
+    def runq(group, per):
+        values = [r[2] / per for r in group if r[2] is not None]
+        return statistics.median(values) if values and per else None
+
+    def busy(group):
+        values = [r[3] / r[1] for r in group if r[3] is not None and r[1] > 0]
+        return statistics.median(values) if values else None
+
+    top = max(r[1] for r in rows)
+    out = {f'at{int(level * 100)}': sum(1 for r in rows if r[1] >= level * limit) * interval / 60.0 for level in LEVELS}
+    out.update({
+        'longest': longest * interval / 60.0, 'days': len({int(r[0] // 86400) for r in near}),
+        'agrees': abs(top - stored_max) <= 0.01 * limit,
+        'runq_near': runq(near, vps), 'runq_mid': runq(mid, vps), 'runq_logical': runq(near, vps * smt),
+        'busy_near': busy(near), 'busy_mid': busy(mid),
+    })
+    return out
+
+
+def median(values, fmt='{:.2f}'):
+    values = [v for v in values if v is not None]
+    return fmt.format(statistics.median(values)) if values else '-'
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--work', default=str(REPO / '.private' / 'history-check-prod'), help='the work tree kept by dev/history-integration-check --keep')
+    ap.add_argument('--event', required=True, help="the event whose stored occurrences are counted")
+    a = ap.parse_args()
+    root = Path(a.work) / 'case'
+    if not (root / 'stage').is_dir():
+        sys.exit('clipping-evidence: no kept tree with a stage there')
+    ns = forecast_parts()
+    groups = collections.defaultdict(list)                  # (flag, band, kind) -> [(lpar key, figures or None)]
+    for stage in sorted((root / 'stage').iterdir()):
+        states_file = stage / '.nfit.cache.states'
+        timeline = ns['load_states_timeline'](str(states_file))
+        try:
+            raw_states = json.loads(states_file.read_text())
+        except (OSError, ValueError):
+            raw_states = {}
+        occurrences = []
+        for path in sorted((root / 'history' / stage.name).glob('nfit.hist.*.json')):
+            for data in json.loads(path.read_text()).values():
+                results = ((data.get('SeasonalEventSnapshots') or {}).get(a.event) or {}).get('results') or {}
+                clip = results.get('ClippingInfo') or {}
+                for occ in results.get('OccurrencePeaks') or []:
+                    if occ.get('window_coverage') == 'partial':
+                        continue
+                    vm, first, last = occ.get('vm'), occ.get('occurrence_start'), occ.get('occurrence_end')
+                    flag = ((clip.get(vm) or {}).get(occ.get('profile')) or {}).get('isClipped')
+                    flagged = None if flag is None else (flag.strip().lower() in ('1', 'true', 'yes') if isinstance(flag, str) else bool(flag))
+                    response, _ = ns['censored_response'](occ)
+                    limit, _ = ns['timeline_ceiling'](timeline.get(vm, []), first, last)
+                    if response is None or not limit:
+                        continue
+                    meta = next((s.get('metadata') or {} for s in raw_states.get(vm, [])
+                                 if day(s['start_epoch']) <= last <= day(s['end_epoch'])), {})
+                    occurrences.append((vm, first, last, flagged, response, limit, meta))
+        # The minutes of the windows, read once per system.
+        wanted = collections.defaultdict(set)
+        for vm, first, last, *_ in occurrences:
+            wanted[vm].add((first, last))
+        days = {d for windows in wanted.values() for first, last in windows
+                for d in (str(x.date()) for x in __import__('pandas').date_range(first, last))}
+        minutes = collections.defaultdict(list)
+        data_file = stage / '.nfit.cache.data'
+        if data_file.is_file():
+            with data_file.open(newline='') as fh:
+                header = fh.readline().strip().split(',')
+                at = {name: header.index(name) for name in ('VMName', 'PhysC', 'RunQ', 'PhysB') if name in header}
+                for line in fh:
+                    if line[:10] not in days:
+                        continue
+                    cells = line.rstrip('\n').split(',')
+                    vm = cells[at['VMName']]
+                    if vm not in wanted:
+                        continue
+                    physc = number(cells[at['PhysC']])
+                    if physc is None:
+                        continue
+                    row = (seconds(cells[0]), physc, number(cells[at['RunQ']]) if 'RunQ' in at else None,
+                           number(cells[at['PhysB']]) if 'PhysB' in at else None)
+                    for first, last in wanted[vm]:
+                        if first <= line[:10] <= last:
+                            minutes[(vm, first, last)].append(row)
+        for vm, first, last, flagged, response, limit, meta in occurrences:
+            rows = sorted(minutes.get((vm, first, last)) or [])
+            found = minute_figures(rows, limit, number(meta.get('virtual_cpus')) or 0, number(meta.get('smt')) or 0, response) if rows else None
+            flag = 'flag missing' if flagged is None else ('flag set' if flagged else 'no flag')
+            groups[(flag, band(response / limit), kind(meta))].append(((stage.name, vm, first), found))
+
+    print(f"Event {a.event}: occurrences by clipping flag, raw maximum against its ceiling, and kind of ceiling.")
+    print("Minutes are those of the whole occurrence window (all hours). 'max agrees': occurrences whose stored raw maximum is the window's maximum.")
+    print("Medians are over distinct LPAR-windows with minute data. 'min at N%': time with PhysC at or above that share of the ceiling.")
+    print(f"'longest run': the longest unbroken time at {NEAR:.0%} (a gap in the samples ends a run); 'sustained': LPAR-windows with a run of {SUSTAINED} minutes or more.")
+    print(f"RunQ figures are medians over the minutes at {NEAR:.0%} ('near') and at 50% to 80% of the ceiling ('mid'); busy is PhysB / PhysC.")
+    head = ('flag', 'raw max / ceiling', 'ceiling', 'occurrences', 'LPARs', 'LPAR-windows', 'max agrees') + tuple(f'min at {int(l * 100)}%' for l in LEVELS) + (
+            'longest run', 'sustained', 'days near', 'RunQ/VP near', 'RunQ/VP mid', 'RunQ/logical CPU near', 'busy near', 'busy mid')
+    print('  ' + ' | '.join(head))
+    for key in sorted(groups):
+        rows = groups[key]
+        measured = [f for _, f in rows if f]
+        have = list({k: f for k, f in rows if f}.values())   # one per LPAR-window
+        cells = list(key) + [len(rows), len({k[:2] for k, _ in rows}), len(have),
+                             f"{sum(1 for f in measured if f['agrees']) / len(measured):.0%}" if measured else '-']
+        cells += [median([f[f'at{int(l * 100)}'] for f in have], '{:.0f}') for l in LEVELS]
+        cells += [median([f['longest'] for f in have], '{:.0f}'),
+                  f"{sum(1 for f in have if f['longest'] >= SUSTAINED) / len(have):.0%}" if have else '-',
+                  median([f['days'] for f in have], '{:.0f}'),
+                  median([f['runq_near'] for f in have]), median([f['runq_mid'] for f in have]), median([f['runq_logical'] for f in have]),
+                  median([f['busy_near'] for f in have]), median([f['busy_mid'] for f in have])]
+        print('  ' + ' | '.join(str(c) for c in cells))
+
+
+if __name__ == '__main__':
+    main()
