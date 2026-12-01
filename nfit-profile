@@ -30371,10 +30371,11 @@ sub _add_lightweight_metadata {
 # ==============================================================================
 # SUBROUTINE: _enrich_history_with_growth_rationale
 # PURPOSE:    Performs a final enrichment pass on the unified history data (which is passed as an argument).
-#             It robustly scans the nfit L2 Results Cache for growth-enabled
-#             model runs, reads the embedded 'profileLabel' from the data, and
-#             injects the 'growthRationale' block into the correct location,
-#             keyed by the profile name.
+#             It scans the nfit L2 Results Cache for growth-enabled model runs and
+#             writes each month's 'growthRationale' and 'TacticalValues' from the
+#             analysis of that month alone, chosen the same way whatever order the
+#             cache is read in; a block is replaced only where it differs, so a run
+#             on unchanged inputs writes nothing (v10 D-050).
 # ==============================================================================
 sub _enrich_history_with_growth_rationale {
     my ($system_cache_dir, $history_data) = @_;
@@ -30401,16 +30402,21 @@ sub _enrich_history_with_growth_rationale {
         return 0; # Return false (was not modified)
     }
 
-    # --- Step 2: Scan L2 cache and build a structured hash of all available growth data ---
-    # This hash is the single source of truth for all growth rationale.
-    # Structure: {vm_name}{profile_name}{model_type} = rationale_hash
+    # --- Step 2: The growth analyses of the cache, each with the days its daily series covers ---
+    # One LPAR, profile and model can hold several analyses (different windows). Each month takes the
+    # analysis of that month alone (its daily series starts and ends in the month): the latest data end,
+    # then the earliest start, then the smallest canonical text, whatever the order the cache is read in
+    # (v10 D-050). An analysis spanning months, or without daily dates, is written nowhere.
+    # Structure: {vm}{profile}{model}{month} = [ { first, last, rationale, BaseValue, FinalValue } ]
     my %growth_data_found;
-    foreach my $l2_key (keys %$l2_cache_data) {
+    my %skipped = (spanning => 0, undated => 0);
+    my $json_cmp = JSON->new->canonical->allow_nonref;
+    foreach my $l2_key (sort keys %$l2_cache_data) {
         my $l2_results_aref = $l2_cache_data->{$l2_key};
         next unless (ref($l2_results_aref) eq 'ARRAY' && @$l2_results_aref);
 
         my $first_result = $l2_results_aref->[0];
-        my $analysis_type = $first_result->{analysisType} // '';
+        my $analysis_type = (ref($first_result) eq 'HASH' ? $first_result->{analysisType} : undef) // '';
         my $model_type;
 
         if ($analysis_type eq 'hybrid_decay_aggregated') {
@@ -30422,104 +30428,84 @@ sub _enrich_history_with_growth_rationale {
         }
 
         foreach my $result (@$l2_results_aref) {
-            my $vm = $result->{vmName};
+            my $vm = (ref($result) eq 'HASH') ? $result->{vmName} : undef;
             next unless $vm;
-
-            # Instead of a top-level profileLabel, iterate the metrics.physc
-            # block to find all profiles and their nested rationales.
             my $physc_metrics = _safe_dig($result, 'metrics', 'physc');
             next unless (ref($physc_metrics) eq 'HASH');
 
-            foreach my $profile_name (keys %$physc_metrics) {
+            foreach my $profile_name (sort keys %$physc_metrics) {
                 my $profile_data = $physc_metrics->{$profile_name};
-
-                # Check for the rationale (the trigger)
-                if (ref($profile_data) eq 'HASH' && $profile_data->{growthRationale}) {
-                    # --- Store the rationale AND its associated tactical values ---
-                    $growth_data_found{$vm}{$profile_name}{$model_type} = {
-                        rationale  => $profile_data->{growthRationale},
-                        BaseValue  => $profile_data->{BaseValue},
-                        FinalValue => $profile_data->{FinalValue}
-                    };
+                next unless (ref($profile_data) eq 'HASH' && $profile_data->{growthRationale});
+                my @dates = (ref($profile_data->{DailySeries}) eq 'HASH') ? keys %{ $profile_data->{DailySeries} } : ();
+                @dates = map { (ref($_) eq 'HASH') ? ($_->{date} // ()) : () } @{ $profile_data->{DailyPeakSeries} }
+                    if (!@dates && ref($profile_data->{DailyPeakSeries}) eq 'ARRAY');
+                @dates = sort grep { defined && /^\d{4}-\d{2}-\d{2}$/ } @dates;
+                unless (@dates) {
+                    $skipped{undated}++;
+                    next;
                 }
-           }
-        }
-    }
-
-    # --- Step 3: Iterate through history and inject the found growth data ---
-    my $was_modified = 0;
-    foreach my $month_key (keys %$history_data) {
-        next unless (ref($history_data->{$month_key}) eq 'HASH' && $history_data->{$month_key}{MonthlyWorkloadAnalysis});
-        my $workload_analysis = $history_data->{$month_key}{MonthlyWorkloadAnalysis};
-
-        foreach my $vm_name (keys %$workload_analysis) {
-            # Skip VMs for which no growth data was ever found.
-            next unless exists $growth_data_found{$vm_name};
-
-            my $vm_analysis = $workload_analysis->{$vm_name};
-
-            # Inject all found growth data for this VM.
-            foreach my $profile_name (keys %{$growth_data_found{$vm_name}}) {
-                foreach my $model_type (keys %{$growth_data_found{$vm_name}{$profile_name}}) {
-
-                    # --- Unpack the new data wrapper ---
-                    my $new_data_wrapper = $growth_data_found{$vm_name}{$profile_name}{$model_type}; # This is the hash {rationale, BaseValue, FinalValue}
-                    my $new_rationale    = $new_data_wrapper->{rationale};
-
-                    # Ensure the nested structure exists for Rationale.
-                    $vm_analysis->{growthRationale} //= {};
-                    $vm_analysis->{growthRationale}{$profile_name} //= {};
-
-                    # --- Create new block for Tactical Values ---
-                    # This is the new block to store tactical results
-                    $vm_analysis->{TacticalValues} //= {};
-                    $vm_analysis->{TacticalValues}{$profile_name} //= {};
-
-                    # --- Check if the Rationale data is new or different ---
-                    # We use JSON generation to compare structures. This handles:
-                    # 1. Deep nesting (recursive)
-                    # 2. Key sorting (canonical)
-                    # 3. Numeric/String normalization (mostly)
-
-                    my $json_cmp = JSON->new->canonical->allow_nonref;
-
-                    if (!exists $vm_analysis->{growthRationale}{$profile_name}{$model_type}) {
-                        $was_modified = 1;
-                    } else {
-                        # Compare the serialized canonical strings
-                        my $existing_json = $json_cmp->encode($vm_analysis->{growthRationale}{$profile_name}{$model_type});
-                        my $new_json      = $json_cmp->encode($new_rationale);
-
-                        if ($existing_json ne $new_json) {
-                            $was_modified = 1;
-                        }
-                    }
-
-                    if ($was_modified) {
-                         $vm_analysis->{growthRationale}{$profile_name}{$model_type} = $new_rationale;
-                    }
-
-                    # --- Harvest BaseValue and FinalValue ---
-                    # This archives the tactical model's input (BaseValue)
-                    # and output (FinalValue) for long-term auditing.
-                    my $base_val = $new_data_wrapper->{BaseValue};
-                    my $final_val = $new_data_wrapper->{FinalValue};
-
-                    if (!exists $vm_analysis->{TacticalValues}{$profile_name}{$model_type} ||
-                        $vm_analysis->{TacticalValues}{$profile_name}{$model_type}{BaseValue} ne $base_val ||
-                        $vm_analysis->{TacticalValues}{$profile_name}{$model_type}{FinalValue} ne $final_val)
-                    {
-                        # Add the tactical results for this profile AND model
-                        $vm_analysis->{TacticalValues}{$profile_name}{$model_type} = {
-                            BaseValue  => $base_val,
-                            FinalValue => $final_val
-                        };
-                        $was_modified = 1;
-                    }
+                my ($first, $last) = @dates[0, -1];
+                if (substr($first, 0, 7) ne substr($last, 0, 7)) {
+                    $skipped{spanning}++;
+                    next;
                 }
+                push @{ $growth_data_found{$vm}{$profile_name}{$model_type}{ substr($last, 0, 7) } }, {
+                    first => $first, last => $last,
+                    rationale  => $profile_data->{growthRationale},
+                    BaseValue  => $profile_data->{BaseValue},
+                    FinalValue => $profile_data->{FinalValue},
+                };
             }
         }
     }
+
+    # --- Step 3: Each month takes its own analysis; a stored block is replaced only where it differs ---
+    my $was_modified = 0;
+    my %written = (months => 0, blocks => 0);
+    my $same_value = sub {
+        my ($x, $y) = @_;
+        return (looks_like_number($x // '') && looks_like_number($y // '')) ? (abs($x - $y) < 1e-9) : (($x // '') eq ($y // ''));
+    };
+    foreach my $month_key (sort keys %$history_data) {
+        next unless (ref($history_data->{$month_key}) eq 'HASH' && ref($history_data->{$month_key}{MonthlyWorkloadAnalysis}) eq 'HASH');
+        my $workload_analysis = $history_data->{$month_key}{MonthlyWorkloadAnalysis};
+        my $month_written = 0;
+
+        foreach my $vm_name (sort keys %$workload_analysis) {
+            next unless (exists $growth_data_found{$vm_name} && ref($workload_analysis->{$vm_name}) eq 'HASH');
+            my $vm_analysis = $workload_analysis->{$vm_name};
+
+            foreach my $profile_name (sort keys %{ $growth_data_found{$vm_name} }) {
+                foreach my $model_type (sort keys %{ $growth_data_found{$vm_name}{$profile_name} }) {
+                    my $candidates = $growth_data_found{$vm_name}{$profile_name}{$model_type}{$month_key} or next;
+                    my ($chosen) = sort { $b->{last} cmp $a->{last} || $a->{first} cmp $b->{first}
+                                          || $json_cmp->encode([ @{$a}{qw(rationale BaseValue FinalValue)} ])
+                                             cmp $json_cmp->encode([ @{$b}{qw(rationale BaseValue FinalValue)} ]) } @$candidates;
+                    my $stored_rationale = _safe_dig($vm_analysis, 'growthRationale', $profile_name, $model_type);
+                    my $stored_values    = _safe_dig($vm_analysis, 'TacticalValues', $profile_name, $model_type);
+                    my $changed = 0;
+                    if (!defined $stored_rationale || $json_cmp->encode($stored_rationale) ne $json_cmp->encode($chosen->{rationale})) {
+                        $vm_analysis->{growthRationale}{$profile_name}{$model_type} = $chosen->{rationale};
+                        $changed = 1;
+                    }
+                    # The tactical model's input (BaseValue) and output (FinalValue), kept for auditing.
+                    if (ref($stored_values) ne 'HASH' || !$same_value->($stored_values->{BaseValue}, $chosen->{BaseValue})
+                        || !$same_value->($stored_values->{FinalValue}, $chosen->{FinalValue})) {
+                        $vm_analysis->{TacticalValues}{$profile_name}{$model_type} = { BaseValue => $chosen->{BaseValue}, FinalValue => $chosen->{FinalValue} };
+                        $changed = 1;
+                    }
+                    next unless $changed;
+                    $was_modified = 1;
+                    $written{blocks}++;
+                    $month_written = 1;
+                }
+            }
+        }
+        $written{months}++ if $month_written;
+    }
+    printf "  - INFO: Growth rationale: %d block(s) in %d month(s) written from the analysis of that month; "
+         . "%d analyses spanning months and %d without daily dates written nowhere.\n",
+           $written{blocks}, $written{months}, $skipped{spanning}, $skipped{undated};
 
     # --- Step 4: Write back to the history file ONLY if it was modified ---
     if ($was_modified) {
