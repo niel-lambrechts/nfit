@@ -74,9 +74,9 @@ def load():
 NS = load()
 
 
-def obs(date, value, *, start=None, clipped=False, schema='v2', ceiling=4.0, interval=60,
+def obs(date, value, *, start=None, clipped=False, schema='v2', cadence=True, ceiling=4.0, interval=60,
         source='configuration state of the measured segment', coverage='complete', reason=None):
-    return {'date': date, 'start': start or date, 'clipped': clipped, 'schema': schema, 'response': value,
+    return {'date': date, 'start': start or date, 'clipped': clipped, 'schema': schema, 'cadence_stated': cadence, 'response': value,
             'reason': reason, 'ceiling': ceiling, 'ceiling_source': source, 'window_coverage': coverage,
             'sampling_interval_s': interval}
 
@@ -110,13 +110,13 @@ class ObservationRules(unittest.TestCase):
         self.assertEqual(got['dates'], DATES[1:4])
 
     def test_a_legacy_stored_limit_certifies_nothing_without_a_timeline(self):
-        legacy = dict(schema=None, source='limit stored with the occurrence (newest state of its window)', coverage=None)
+        legacy = dict(schema=None, cadence=False, source='limit stored with the occurrence (newest state of its window)', coverage=None)
         got = self.inputs([obs(d, 2.0 + i / 10, **legacy) for i, d in enumerate(DATES[:3])], declared=60)
         self.assertEqual(got['withheld'], {'no configuration timeline for the LPAR': 3})
         self.assertIsNotNone(got['reason'])
 
     def test_a_legacy_occurrence_is_certified_by_one_ceiling_in_the_timeline(self):
-        legacy = dict(schema=None, source='limit stored with the occurrence (newest state of its window)', coverage=None)
+        legacy = dict(schema=None, cadence=False, source='limit stored with the occurrence (newest state of its window)', coverage=None)
         timeline = [('2026-01-01', '2026-05-15', 4.0), ('2026-05-16', '2026-12-31', 6.0)]
         got = self.inputs([obs(DATES[0], 2.0, start='2026-03-25', **legacy), obs(DATES[1], 2.2, start='2026-04-24', **legacy),
                            obs(DATES[2], 2.4, start='2026-05-10', **legacy), obs(DATES[3], 2.6, start='2026-06-24', **legacy)],
@@ -137,7 +137,7 @@ class ObservationRules(unittest.TestCase):
         self.assertEqual(sum(got['withheld'].values()), 2)
 
     def test_sampling_interval(self):
-        legacy = dict(schema=None, source='x', coverage=None)
+        legacy = dict(schema=None, cadence=False, source='x', coverage=None)
         timeline = [('2026-01-01', '2026-12-31', 4.0)]
         rows = [obs(d, 2.0 + i / 10, **legacy) for i, d in enumerate(DATES[:3])]
         self.assertEqual(self.inputs(rows, timeline=timeline)['withheld'], {'sampling interval unknown': 3}, 'not declared')
@@ -145,6 +145,13 @@ class ObservationRules(unittest.TestCase):
         v2_unknown = [obs(d, 2.0, interval=None) for d in DATES[:3]]
         self.assertEqual(self.inputs(v2_unknown, declared=60)['withheld'], {'sampling interval unknown': 3},
                          'a v10 record without its interval is not covered by the declaration')
+        # Schema v2 was written from March 2026, before v10 stated intervals (D-048): such a record, without the
+        # v10 Derivation on its snapshot, is history before v10 and takes the declared interval.
+        before_v10 = [obs(d, 2.0 + i / 10, cadence=False, interval=None) for i, d in enumerate(DATES[:3])]
+        got = self.inputs(before_v10, declared=60)
+        self.assertIsNone(got['reason'])
+        self.assertEqual((got['interval_s'], got['interval_basis']), (60, 'declared for history before v10'))
+        self.assertEqual(self.inputs(before_v10)['withheld'], {'sampling interval unknown': 3}, 'not declared')
         mixed = [obs(DATES[0], 2.0), obs(DATES[1], 2.1, interval=900), obs(DATES[2], 2.2)]
         self.assertEqual(self.inputs(mixed)['reason'], 'sampling intervals differ across the occurrences')
 
@@ -156,7 +163,7 @@ class ObservationRules(unittest.TestCase):
 
     def test_none_usable_is_said_as_such(self):
         # Every occurrence left out for a reason of its own: the reason is that none is usable, with the counts.
-        legacy = dict(schema=None, source='limit stored with the occurrence (newest state of its window)', coverage=None)
+        legacy = dict(schema=None, cadence=False, source='limit stored with the occurrence (newest state of its window)', coverage=None)
         got = self.inputs([obs(d, 3.99, clipped=True, **legacy) for d in DATES[:4]], declared=60)
         self.assertEqual(got['reason'], '0 usable occurrence(s) (at least 3 needed)')
         self.assertEqual(got['withheld'], {'no configuration timeline for the LPAR': 4})

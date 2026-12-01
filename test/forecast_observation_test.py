@@ -131,6 +131,14 @@ class ForecastObservationTests(unittest.TestCase):
         self.assertEqual((b['response'], b['reason'], b['ceiling'], b['ceiling_source']),
                          (3.0, None, 4, 'limit stored with the occurrence (newest state of its window)'),
                          'an older record: its raw sibling, and the limit stored with it, named as such')
+        self.assertFalse(b['cadence_stated'], 'a snapshot without Derivation was written before v10 (D-048)')
+        stated = snapshot(occurrence('c', 3.0, history_schema_version='v2', sampling_interval_s=60, **V2))
+        stated['Derivation'] = {'smoothingTimeBasis': 'elapsed-time', 'rawPeak': 'maximum of interval averages'}
+        reader = Reader()
+        with contextlib.redirect_stdout(io.StringIO()):
+            NS['_load_historical_snapshots_from_memory'](reader, {}, 'ev', None, None, {'2026-09': {'SeasonalEventSnapshots': {'ev': stated}}})
+        c, = reader.censored_observations[('c', 'P')]
+        self.assertEqual((c['cadence_stated'], c['sampling_interval_s']), (True, 60), 'a v10 snapshot states its interval')
 
     def test_the_full_history_table_withholds_a_partial_window(self):
         with tempfile.TemporaryDirectory() as folder:
