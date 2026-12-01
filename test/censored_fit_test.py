@@ -293,8 +293,10 @@ class InferredCensoring(unittest.TestCase):
 @unittest.skipUnless(NS, 'nfit-forecast, pandas or numpy unavailable')
 class DailySupport(unittest.TestCase):
 
-    DAYS = pd.date_range('2026-01-01', '2026-06-30', freq='D')
-    DAILY = pd.Series(2.0, index=DAYS)
+    @classmethod
+    def setUpClass(cls):
+        # Built here, not in the class body: without pandas the class is skipped, and its body must still load.
+        cls.DAILY = pd.Series(2.0, index=pd.date_range('2026-01-01', '2026-06-30', freq='D'))
 
     def test_only_the_windows_kept(self):
         support = NS['event_daily_support'](self.DAILY, ['2026-01-25', '2026-03-25'], ['2026-01-31', '2026-03-31'],
