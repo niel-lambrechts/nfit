@@ -68,6 +68,19 @@ class SeasonalReaderCompareTests(unittest.TestCase):
         self.assertEqual(R.population_of_profile(members, 'v', 'O3-95W15'), 'online+no-weekends')
         self.assertEqual(R.population_of_profile(members, 'v', 'G3-95W15'), 'none')
 
+    def test_borrowing_relied_on_is_counted_where_the_floor_is_withheld(self):
+        doc = {'members': {
+            'a': {'planningProfile': 'O1', 'profiles': {'O1': {'tierFloor': {'withheld': True}}},
+                  'eventWindow': {'borrowingReliedOn': 0.9}, 'capacityPlan': {'borrowingReliedOn': 0.9}},
+            'b': {'planningProfile': 'O1', 'profiles': {'O1': {'tierFloor': {'withheld': True}}}, 'capacityPlan': {'borrowingReliedOn': 0.5}},
+            'c': {'planningProfile': 'O1', 'profiles': {'O1': {'tierFloor': {'withheld': True}}}},
+            'd': {'planningProfile': 'G3', 'profiles': {'G3': {'tierFloor': {'withheld': False}}}, 'capacityPlan': {}}},
+            'context': {'capacityPlan': {'pools': [{'reliedOn': 1.4, 'verdict': 'fits'}, {'reliedOn': 0, 'verdict': 'fits'}]}}}
+        got = R.borrowing(doc)
+        self.assertEqual({k: got[k] for k in ('floorWithheld', 'reliedInEventWindow', 'reliedInCapacityPlan', 'reliedNowhere', 'reliedCores')},
+                         {'floorWithheld': 3, 'reliedInEventWindow': 1, 'reliedInCapacityPlan': 2, 'reliedNowhere': 1, 'reliedCores': 1.4})
+        self.assertEqual((got['pools'], got['poolsReliedOnCores'], got['poolVerdicts']), (2, 1.4, {'fits': 2}))
+
 
 if __name__ == '__main__':
     unittest.main()
