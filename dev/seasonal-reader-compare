@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/seasonal-reader-compare
+# PURPOSE  : Acceptance of a change to how nfit-profile reads its stored pool
+#            evidence (v10 D-052: the contested reader's expected days for a
+#            weekday-only population). On the work tree kept by
+#            dev/history-integration-check --keep, the history is first brought
+#            up to date with the current nfit-profile (--update-history
+#            --pool-history --backfill-ceiling-evidence); the same seasonal
+#            event is then sized twice on that same history: with a baseline
+#            nfit-profile (a file, e.g. the committed version) and with the
+#            current one. Reported in aggregate:
+#              - pool minutes at the ceiling against the time the ceiling
+#                evidence states at 95% of the VPs, on the same occurrences;
+#              - event-window evidence: verdicts per LPAR and population,
+#                usable occurrences and days missing from history, before and
+#                after, weekday-only and all-days populations apart;
+#              - the model's own value and the tier's guarantee demand (the
+#                tier-floor record: before the pool-borrowing rule decides
+#                whether the floor applies), whether the floor was withheld,
+#                profile values, and the published entitlement and VPs,
+#                before and after;
+#              - one representative row whose figures or verdict moved, from
+#                the corrected day count to the published figure (through
+#                dev/nfit-redact; printed only).
+#            Guard: the model's own values, the guarantee demand and every
+#            all-days population's evidence and profile values must be
+#            unchanged; otherwise it says so and exits 1.
+#            The kept tree's history is restored at the end.
+# USAGE    : dev/seasonal-reader-compare --event NAME --baseline FILE [--work DIR] [--profile-args '...']
+# OUTPUT   : a summary (aggregates; no LPAR, pool or system is named outside
+#            the redacted representative row)
+# ==============================================================================
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import shlex
+import shutil
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+pr = _module('protection_replay', REPO / 'dev' / 'protection-replay')
+spc = _module('seasonal_protection_compare', REPO / 'dev' / 'seasonal-protection-compare')
+EPS = spc.EPS
+
+
+def weekday_only(population):
+    return str(population or '').endswith('+no-weekends')
+
+
+def kind_of(population):
+    return 'weekday-only' if weekday_only(population) else 'all days'
+
+
+def reconciliation(history):
+    """Pool minutes at the ceiling against the ceiling evidence's minutes at 95%, for the assessed occurrences of
+    uncapped LPARs whose ceiling is their VPs (the same threshold): counts and the median ratio."""
+    out = {'compared': 0, 'equal': 0, 'poolMore': 0, 'poolLess': 0, 'withoutPoolMinutes': 0, 'ratios': []}
+    for path in sorted(Path(history).glob('nfit.hist.*.json')):
+        for _month, data in json.loads(path.read_text()).items():
+            for snapshot in ((data or {}).get('SeasonalEventSnapshots') or {}).values():
+                for occ in ((snapshot or {}).get('results') or {}).get('OccurrencePeaks') or []:
+                    ev = occ.get('ceiling_evidence') if isinstance(occ, dict) else None
+                    if not isinstance(ev, dict) or ev.get('status') != 'assessed' or occ.get('ceiling_kind') != 'virtual processors':
+                        continue
+                    minutes = ev.get('pool_minutes')
+                    if not isinstance(minutes, dict):
+                        out['withoutPoolMinutes'] += 1
+                        continue
+                    pool, stated = sum(v for v in minutes.values() if isinstance(v, (int, float))), ev.get('minutes_at_95') or 0
+                    out['compared'] += 1
+                    if abs(pool - stated) < 0.5:
+                        out['equal'] += 1
+                    elif pool > stated:
+                        out['poolMore'] += 1
+                    else:
+                        out['poolLess'] += 1
+                    if stated:
+                        out['ratios'].append(pool / stated)
+    ratios = sorted(out.pop('ratios'))
+    out['medianRatio'] = round(statistics.median(ratios), 3) if ratios else None
+    out['ratio10to90'] = [round(ratios[int(0.1 * (len(ratios) - 1))], 3), round(ratios[int(0.9 * (len(ratios) - 1))], 3)] if ratios else None
+    return out
+
+
+def evidence_by_population(members):
+    """{(vm, population): {verdict, usableWindows, daysWithoutHistory, profiles}} of a run's stored proposal."""
+    out = {}
+    for vm, member in (members or {}).items():
+        for population, e in ((member or {}).get('eventEvidence') or {}).items():
+            out[(vm, population)] = e
+    return out
+
+
+def model_targets(members):
+    """{(vm, profile): (own, demand, withheld)} from the tier-floor record of each sized profile: the model's own value
+    before the tier floor, the tier's guarantee demand, and whether the floor was withheld. The cut-protection target is
+    not used: it already carries the pool-borrowing rule's outcome, which is what the evidence changes."""
+    out = {}
+    for vm, member in (members or {}).items():
+        for profile, block in ((member or {}).get('profiles') or {}).items():
+            tf = (block or {}).get('tierFloor') or {}
+            if isinstance(tf, dict) and (tf.get('own') is not None or tf.get('demand') is not None):
+                out[(vm, profile)] = (tf.get('own'), tf.get('demand'), bool(tf.get('withheld')))
+    return out
+
+
+def population_of_profile(members, vm, profile):
+    for population, e in (((members or {}).get(vm) or {}).get('eventEvidence') or {}).items():
+        if profile in (e.get('profiles') or []):
+            return population
+    return (((((members or {}).get(vm) or {}).get('profiles') or {}).get(profile) or {}).get('cutProtection') or {}).get('population')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--event', required=True, help='the seasonal event to size')
+    ap.add_argument('--baseline', required=True, help='the baseline nfit-profile (a file), e.g. the committed version')
+    ap.add_argument('--work', default=str(REPO / '.private' / 'history-check-prod'), help='the work tree kept by dev/history-integration-check --keep')
+    ap.add_argument('--seasonality', default=str(REPO / 'etc' / 'nfit.seasonality.cfg'), help='the seasonality file to use')
+    ap.add_argument('--profile-args', default='', help='extra nfit-profile options for both runs')
+    a = ap.parse_args()
+    work, baseline = Path(a.work).resolve(), Path(a.baseline).resolve()
+    if not baseline.is_file():
+        sys.exit('seasonal-reader-compare: the baseline nfit-profile is not a file (see --baseline)')
+    app, case = work / 'app', work / 'case'
+    stage = next(iter(sorted((case / 'stage').glob('*'))), None) if (case / 'stage').is_dir() else None
+    if stage is None or not (case / 'history' / stage.name).is_dir():
+        sys.exit('seasonal-reader-compare: no kept work tree with history (run dev/history-integration-check --keep first)')
+    history = case / 'history' / stage.name
+    original = case / 'history.reader-compare-original' / stage.name
+    prepared = case / 'history.reader-compare-prepared' / stage.name
+    for folder in (original, prepared):
+        if folder.exists():
+            shutil.rmtree(folder)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(history, original)
+
+    for name in pr.EXECUTABLES:
+        shutil.copy(REPO / name, app / name)
+        (app / name).chmod(0o700)
+    shutil.copy(Path(a.seasonality).resolve(), app / 'etc' / 'nfit.seasonality.cfg')
+    env = pr.perl_env()
+    base = ['--nmondir', str(stage), '--apply-seasonality', a.event] + shlex.split(a.profile_args)
+    if (app / 'config.csv').is_file() and (app / 'config.csv').stat().st_size:
+        base += ['--config', str(app / 'config.csv')]
+    failed = False
+    try:
+        print('Bringing the history up to date (current nfit-profile: --update-history --pool-history --backfill-ceiling-evidence) ...',
+              flush=True)
+        pr.invoke(app, case, 'reader-compare-prepare', ['--nmondir', str(stage), '--update-history', '--pool-history',
+                                                        '--backfill-ceiling-evidence'], env)
+        shutil.copytree(history, prepared, dirs_exist_ok=True)
+        rec = reconciliation(prepared)
+
+        shutil.copy(baseline, app / 'nfit-profile')
+        (app / 'nfit-profile').chmod(0o700)
+        print(f'{a.event}: sized with the baseline nfit-profile', flush=True)
+        before, _, seconds_before, members_before = spc.one_run(app, case, stage, history, prepared, 'reader-compare-baseline', base, env)
+        shutil.copy(REPO / 'nfit-profile', app / 'nfit-profile')
+        (app / 'nfit-profile').chmod(0o700)
+        print(f'{a.event}: sized with the current nfit-profile', flush=True)
+        after, log, seconds_after, members_after = spc.one_run(app, case, stage, history, prepared, 'reader-compare-current', base, env)
+    finally:
+        shutil.rmtree(history)
+        shutil.copytree(original, history)                  # the kept tree's history as it was found
+    if not before or not after:
+        sys.exit('seasonal-reader-compare: a run produced no CSV (see its private log in the work tree)')
+
+    print('\nPool minutes at the ceiling against the ceiling evidence (uncapped, VPs as the ceiling, minutes at 95%)')
+    print(f"  compared {rec['compared']}: equal {rec['equal']}, pool minutes more {rec['poolMore']}, fewer {rec['poolLess']}; "
+          f"without pool minutes {rec['withoutPoolMinutes']}")
+    print(f"  pool minutes / stated minutes: median {rec['medianRatio']}, 10th to 90th percentile {rec['ratio10to90']}")
+
+    # Event-window evidence, per LPAR and population.
+    eb, ea = evidence_by_population(members_before), evidence_by_population(members_after)
+    print('\nEvent-window evidence, per LPAR and population (before -> after)')
+    for kind in ('weekday-only', 'all days'):
+        keys = sorted(k for k in set(eb) | set(ea) if kind_of(k[1]) == kind)
+        moves, usable, missing = {}, [0, 0], [0, 0]
+        for k in keys:
+            b, n = eb.get(k) or {}, ea.get(k) or {}
+            move = f"{b.get('verdict', 'absent')} -> {n.get('verdict', 'absent')}"
+            moves[move] = moves.get(move, 0) + 1
+            usable[0] += b.get('usableWindows') or 0
+            usable[1] += n.get('usableWindows') or 0
+            missing[0] += b.get('daysWithoutHistory') or 0
+            missing[1] += n.get('daysWithoutHistory') or 0
+        print(f'  {kind}: {len(keys)} LPAR-populations; usable occurrences {usable[0]} -> {usable[1]}; '
+              f'days missing from history {missing[0]} -> {missing[1]}')
+        for move, count in sorted(moves.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f'      {count:>6} x {move}')
+        if kind == 'all days' and any(m.split(' -> ')[0] != m.split(' -> ')[1] for m in moves):
+            failed = True
+            print('  CHECK FAILED: an all-days population changed its evidence verdict')
+
+    # The model's own targets, the profile values and the published figures.
+    tb, ta = model_targets(members_before), model_targets(members_after)
+    both = set(tb) & set(ta)
+    differs = lambda x, y: (x is None) != (y is None) or (x is not None and abs(x - y) > EPS)
+    own_moved = sum(1 for k in both if differs(tb[k][0], ta[k][0]))
+    demand_moved = sum(1 for k in both if differs(tb[k][1], ta[k][1]))
+    withheld = {}
+    for k in both:
+        if tb[k][2] != ta[k][2]:
+            move = f"{'withheld' if tb[k][2] else 'applied'} -> {'withheld' if ta[k][2] else 'applied'}"
+            withheld[move] = withheld.get(move, 0) + 1
+    print(f'\nTier-floor records: {len(both)} compared ({len(set(tb) ^ set(ta))} in one run only); model own value moved {own_moved}, '
+          f'guarantee demand moved {demand_moved}')
+    print('  tier floor: ' + (', '.join(f'{n} x {m}' for m, n in sorted(withheld.items())) or 'unchanged'))
+    if not both:
+        failed = True
+        print('  CHECK FAILED: no tier-floor record to compare; the model demand was not checked')
+    elif own_moved or demand_moved:
+        failed = True
+        print('  CHECK FAILED: the model demand moved')
+    common = sorted(set(before) & set(after))
+    profiles = sorted({p for vm in common for p in ((members_after.get(vm) or {}).get('profiles') or {})})
+    cells = {'weekday-only': [], 'all days': []}
+    for vm in common:
+        for p in profiles:
+            b, n = spc.number(before[vm].get(p)), spc.number(after[vm].get(p))
+            if b is not None and n is not None:
+                cells[kind_of(population_of_profile(members_after, vm, p))].append((b, n))
+    for kind, pairs in cells.items():
+        m = spc.movement(pairs)
+        print(f"  profile values, {kind}: {m['compared']} compared, {m['raised']} raised (+{m['raisedByCores']}), "
+              f"{m['lowered']} lowered (-{m['loweredByCores']})")
+        if kind == 'all days' and (m['raised'] or m['lowered']):
+            failed = True
+            print('  CHECK FAILED: an all-days profile value moved')
+    published = {'weekday-only': {'ec': [], 'vp': []}, 'all days': {'ec': [], 'vp': []}}
+    moved_rows = []
+    for vm in common:
+        plan = (members_after.get(vm) or {}).get('planningProfile')
+        kind = kind_of(population_of_profile(members_after, vm, plan)) if plan else 'all days'
+        for column, key in (('Cycle EC', 'ec'), ('Cycle VP', 'vp')):
+            b, n = spc.number(before[vm].get(column)), spc.number(after[vm].get(column))
+            if b is not None and n is not None:
+                published[kind][key].append((b, n))
+                if abs(n - b) > EPS:
+                    moved_rows.append(vm)
+    print('\nPublished planning rows (Cycle EC, Cycle VP), by the population of the planning profile')
+    for kind, groups in published.items():
+        ec, vp = spc.movement(groups['ec']), spc.movement(groups['vp'])
+        print(f"  {kind}: {ec['compared']} rows; entitlement raised {ec['raised']} (+{ec['raisedByCores']}), lowered {ec['lowered']} "
+              f"(-{ec['loweredByCores']}); VPs raised {vp['raised']}, lowered {vp['lowered']}")
+    print(f'  rows whose entitlement or VPs moved: {len(set(moved_rows))}')
+
+    # One representative row: a moved planning row, else an LPAR whose planning profile's verdict changed.
+    pick = sorted(set(moved_rows))[:1]
+    if not pick:
+        pick = sorted(vm for vm in common
+                       if (members_after.get(vm) or {}).get('planningProfile')
+                       and (eb.get((vm, population_of_profile(members_after, vm, members_after[vm]['planningProfile']))) or {}).get('verdict')
+                       != (ea.get((vm, population_of_profile(members_after, vm, members_after[vm]['planningProfile']))) or {}).get('verdict'))[:1]
+    if pick:
+        vm = pick[0]
+        plan = (members_after.get(vm) or {}).get('planningProfile')
+        population = population_of_profile(members_after, vm, plan)
+        side = lambda members, ev, rows: {
+            'evidence': {k: (ev.get((vm, population)) or {}).get(k) for k in ('verdict', 'usableWindows', 'windowsRequested', 'daysWithoutHistory', 'coverage')},
+            'cutProtection': {k: ((((members.get(vm) or {}).get('profiles') or {}).get(plan) or {}).get('cutProtection') or {}).get(k)
+                              for k in ('status', 'target', 'adjusted', 'bound', 'cut')},
+            'tierFloor': {k: ((((members.get(vm) or {}).get('profiles') or {}).get(plan) or {}).get('tierFloor') or {}).get(k)
+                          for k in ('gate', 'withheld', 'own', 'floor', 'demand', 'noRule')},
+            'eventWindow': {k: (((members.get(vm) or {}).get('eventWindow') or {})).get(k) for k in ('allowanceWithheld', 'borrowingReliedOn')},
+            'profileValue': spc.number(rows[vm].get(plan)), 'cycleEC': spc.number(rows[vm].get('Cycle EC')),
+            'cycleVP': spc.number(rows[vm].get('Cycle VP')), 'action': rows[vm].get('Action')}
+        text = json.dumps({'lpar': vm, 'planningProfile': plan, 'population': population,
+                           'before': side(members_before, eb, before), 'after': side(members_after, ea, after)}, indent=2, sort_keys=True)
+        redacted = subprocess.run([str(REPO / 'dev' / 'nfit-redact')], input=text + '\n', capture_output=True, text=True)
+        print('\nRepresentative row (redacted)')
+        print(redacted.stdout if redacted.returncode == 0 and redacted.stdout.strip() else '  (dev/nfit-redact gave no output; nothing is shown)')
+    else:
+        print('\nRepresentative row: none (no planning row moved and no planning profile changed its evidence verdict)')
+    print(f'\nRun time: baseline {seconds_before} s, current {seconds_after} s (the second run reuses the engine results the first '
+          'cached). Kept tree: history as it was found.')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

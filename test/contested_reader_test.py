@@ -12,7 +12,8 @@
 # a day without observed competition; a day without support, a month whose
 # record and support were written from different data, and an unknown version
 # are unavailable, never quiet; days at another interval; months merged; days
-# the history does not hold; and the count-weighted percentile against the
+# the history does not hold; a weekday-only population, which expects no
+# weekend day (D-052); and the count-weighted percentile against the
 # percentile of the expanded observations.
 # ==============================================================================
 import glob
@@ -30,7 +31,8 @@ from pathlib import Path
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..'))
 FORECAST = os.environ.get('NFIT_FORECAST') or os.path.abspath(os.path.join(REPO, '..', 'nfit-forecast', 'nfit-forecast'))
-PERL_SUBS = ('_safe_dig', '_contested_month_reason', '_contested_history_read', '_contested_history_bound', '_contested_history_level')
+PERL_SUBS = ('_safe_dig', '_contested_month_reason', '_population_window_days', '_contested_history_read', '_contested_history_bound',
+             '_contested_history_level')
 
 
 def perl_ready():
@@ -271,6 +273,43 @@ class ContestedReaderTests(unittest.TestCase):
         self.assertEqual(r['days'], {'window': 4, 'withHistory': 3, 'withoutHistory': 1, 'contested': 3})
         self.assertEqual(r['status'], 'partial')                         # one day of the window is not in history
         self.assertEqual(figures, [[0.9, 0.9, 9], [0.7, 0.6, 9]])
+
+    WEEK = ['2026-09-%02d' % d for d in range(24, 31)]          # Thursday 24 to Wednesday 30 September 2026
+    WEEKDAYS = [d for d in WEEK if d not in ('2026-09-26', '2026-09-27')]
+
+    def test_a_weekday_only_population_expects_no_weekend_day(self):
+        # D-052: member exposure writes no record for a day outside the population's hours.
+        for population in ('online+no-weekends', 'batch+no-weekends'):
+            months = [['2026-09', month([(d, 540, 540, 540) for d in self.WEEKDAYS], population=population)]]
+            r, _ = self.read(months, '2026-09-24', '2026-10-01', population=population)
+            self.assertEqual((r['days']['window'], r['days']['withHistory'], r['days']['withoutHistory'], r['status']),
+                             (5, 5, 0, 'complete'), population + ': all five weekdays measured')
+            months = [['2026-09', month([(d, 540, 540, 540) for d in self.WEEKDAYS if d != '2026-09-29'], population=population)]]
+            r, _ = self.read(months, '2026-09-24', '2026-10-01', population=population)
+            self.assertEqual((r['days']['window'], r['days']['withoutHistory'], r['status']), (5, 1, 'partial'),
+                             population + ': a weekday missing stays missing')
+
+    def test_a_weekend_only_window_of_a_weekday_population_proves_nothing(self):
+        population = 'online+no-weekends'
+        months = [['2026-09', month([(d, 540, 540, 540) for d in self.WEEKDAYS], population=population)]]
+        r, _ = self.read(months, '2026-09-26', '2026-09-28', population=population)
+        self.assertEqual((r['days']['window'], r['dayRecords']['evaluated'], r['status'], r['contestedObserved']),
+                         (0, 0, 'unavailable', None))
+        e = self.event(months, [['2026-09-26', '2026-09-28']], population=population)
+        self.assertNotEqual(e['status'], 'noCompetition', 'zero eligible days never establish an absence of competition')
+        self.assertEqual(e['usableWindows'], 0)
+
+    def test_a_seven_day_population_still_needs_every_day(self):
+        months = [['2026-09', month([(d, 1440, 1440, 1440) for d in self.WEEKDAYS])]]
+        r, _ = self.read(months, '2026-09-24', '2026-10-01')
+        self.assertEqual((r['days']['window'], r['days']['withoutHistory'], r['status']), (7, 2, 'partial'))
+        e = self.event(months, [['2026-09-24', '2026-10-01']])
+        self.assertEqual((e['status'], e['daysWithoutHistory']), ('insufficient', 2))
+        weekday = 'online+no-weekends'
+        months = [['2026-09', month([(d, 540, 540, 540) for d in self.WEEKDAYS], population=weekday)]]
+        e = self.event(months, [['2026-09-24', '2026-10-01']], population=weekday)
+        self.assertEqual((e['status'], e['daysWithoutHistory'], e['usableWindows']), ('noCompetition', 0, 1),
+                         'the same week of a weekday-only population supports the absence')
 
     def test_the_window_limits_what_is_read(self):
         m = month([('2026-09-01', 1440, 1440, 1440), ('2026-09-02', 1440, 1440, 1440)],
