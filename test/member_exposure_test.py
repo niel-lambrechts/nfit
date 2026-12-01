@@ -367,6 +367,17 @@ class MemberExposureTests(unittest.TestCase):
         self.assertEqual((s['aboveMinutes'], s['aboveScarceMinutes'], s['aboveCompetitionMinutes'],
                           s['aboveOwnWidthMinutes'], s['longestJointRunMinutes']), (20, 20, 0, 20, 20))
 
+    def test_minutes_at_its_own_width_are_kept_by_pool_state(self):
+        # D-049: vmS fills pool 9 alone at its own width for 20 minutes (W6, 14:00, online hours); vmA and vmB never
+        # reach 95% of their VPs, so they have none.
+        m = self.month()
+        state, = m['ContestedBusy']['vmS']
+        for pop, n in (('none', 20), ('online+no-weekends', 20)):
+            self.assertEqual(state['populations'][pop].get('atCeiling'), {'2026-09-01': {'alone': n}}, pop)
+        self.assertNotIn('atCeiling', state['populations']['batch'])
+        for vm in ('vmA', 'vmB'):
+            self.assertFalse(any('atCeiling' in p for s in m['ContestedBusy'][vm] for p in s['populations'].values()), vm)
+
     def test_populations_follow_the_profile_windows(self):
         online, raw = self.columns('vmA', 'online+no-weekends', '2026-09-01')
         self.assertEqual((raw['expectedMinutes'], online['aboveMinutes']), (540, 30))       # W1 only
@@ -510,7 +521,8 @@ class MemberExposureTests(unittest.TestCase):
             source = fh.read()
         import re as _re
         subs = ''.join(_re.search(r'^(sub %s\s*\{.*?^\})' % name, source, _re.S | _re.M).group(1) + '\n' for name in ('_contested_block', '_pool_iso'))
-        script = 'use strict; use warnings; use JSON; use Time::Piece;\n' + subs + code
+        states = _re.search(r'^(my @AT_CEILING_STATES = .*?;)$', source, _re.M).group(1)
+        script = 'use strict; use warnings; use JSON; use Time::Piece;\n' + states + '\n' + subs + code
         out = subprocess.run(['perl', '-e', script], capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr[-800:])
         block, counts = json.loads(out.stdout)

@@ -834,7 +834,13 @@ my %MEMBER_EXPOSURE_RULES = (
     nearVp                 => 0.95,     # own width: PhysC >= nearVp x VPs (uncapped)
     cappedNear             => 0.98,     #            PhysC >= cappedNear x entitlement (capped)
     jointRunCredit         => 'day-the-run-ends',
+    # The minutes at the LPAR's own width, by the pool's state in each (v10 D-049): open (the pool had spare
+    # capacity), contested (other LPARs were using it), alone (full with this LPAR's own work), unknown (no pool
+    # verdict, or no PhysB in the minute). Kept in ContestedBusy as atCeiling.
+    atCeiling              => 'own-width-minutes-by-pool-state-1',
 );
+# The pool states of a minute at the LPAR's own width, in the order they are counted (v10 D-049).
+my @AT_CEILING_STATES = qw(open contested alone unknown);
 my @MEMBER_EXPOSURE_COLUMNS = qw(aboveMinutes excessCoreMinutes aboveScarceMinutes aboveCompetitionMinutes
                                  aboveOwnWidthMinutes aboveUnclassifiedMinutes longestJointRunMinutes);
 # Cut protection (v10 stage 3.3; shadow: recorded, not applied). A cut may add
@@ -2690,6 +2696,18 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         print {$LOG_FH} "                     capacity N/M min: in N of the M minutes near the width the pool had spare\n";
         print {$LOG_FH} "                     capacity; the rest are counted as full with others busy, full by this LPAR\n";
         print {$LOG_FH} "                     alone, or pool not observed.\n";
+        print {$LOG_FH} "\n";
+        print {$LOG_FH} "  At its VPs         The minutes of an event's past windows in which an uncapped LPAR consumed\n";
+        print {$LOG_FH} "                     (PhysC) 95% or more of its virtual processors, counted by what its pool was\n";
+        print {$LOG_FH} "                     doing in the same minute: spare capacity, full with others busy, full by this\n";
+        print {$LOG_FH} "                     LPAR alone, or not observed (no PhysB or no pool record). Spare: its VPs set\n";
+        print {$LOG_FH} "                     the limit, and more VPs could have let it use that capacity. Full with others\n";
+        print {$LOG_FH} "                     busy: more VPs alone would not have added capacity. Full by this LPAR alone:\n";
+        print {$LOG_FH} "                     the pool's size set the limit. \"Mostly\" follows the largest count, ties\n";
+        print {$LOG_FH} "                     read the more cautious way; where the pool was not observed in as many\n";
+        print {$LOG_FH} "                     minutes as it was observed, what set the limit is not known. Counted in the\n";
+        print {$LOG_FH} "                     LPAR's current configuration. It describes the windows measured at the\n";
+        print {$LOG_FH} "                     installed VP count and changes no figure.\n";
         print {$LOG_FH} "\n";
         print {$LOG_FH} "  Pool reduction     A lower maximum for a user-defined pool, offered for the planner's review and\n";
         print {$LOG_FH} "  candidate          never as an instruction. It is the largest of: what the members' entitlements\n";
@@ -27402,6 +27420,9 @@ sub update_monthly_history {
     my $evidence_written = @$evidence_jobs ? _backfill_ceiling_evidence($system_cache_dir, $evidence_jobs, $history_data, $seasonality_config) : 0;
     print STDERR "  ↳  --backfill-ceiling-evidence: no stored occurrence near its ceiling can be given ceiling evidence\n"
         if ($backfill_ceiling_evidence_flag && !@$evidence_jobs);
+    # The pool's state in the minutes each stored occurrence spent at its ceiling (D-049), where the record holds it.
+    my $pool_state_written = _annotate_occurrence_pool_state($history_data);
+    print STDERR "  ↳  Pool state at the ceiling stated for $pool_state_written stored occurrence(s)\n" if $pool_state_written;
 
     # Track if this was a first run (no pre-existing partitions in the canonical history dir).
     # _write_full_history dies on failure, so reaching this point confirms a successful write.
@@ -27418,7 +27439,8 @@ sub update_monthly_history {
 
     # --- Step 4: Final Write ---
     # The history file is written only ONCE at the end if any changes were made.
-    if (@months_to_process || @physb_months || @missing_physb_months || $pool_months_written || $was_enriched || $evidence_written) {
+    if (@months_to_process || @physb_months || @missing_physb_months || $pool_months_written || $was_enriched || $evidence_written
+        || $pool_state_written) {
         print "  ↳  Finalising updates to history cache.\n";
 
         _write_full_history($system_cache_dir, $history_data);
@@ -27937,6 +27959,55 @@ sub _backfill_ceiling_evidence
                . join('', map { "; $unassessed{$_} unassessed ($_)" } sort keys %unassessed)
                . ($failed ? "; $failed left as they were (the measurement failed)" : '') . "\n";
     return $written // 0;
+}
+
+# ==============================================================================
+# SUBROUTINE: _annotate_occurrence_pool_state
+# PURPOSE:    The pool's state in the minutes a stored occurrence spent at the LPAR's own width (v10 D-049): for each
+#             occurrence whose ceiling evidence is assessed and states no pool minutes yet, the minutes at its own width
+#             in its window, by pool state (open, contested, alone, unknown), from the contested record of its months,
+#             in the hours of its profile. Written only where every day of the window was evaluated and its month kept
+#             the counts; otherwise nothing is written, and a later run tries again. Only pool_minutes is written.
+# ARGS:       the unified history (changed in place).
+# RETURNS:    the number of occurrences given pool minutes.
+# ==============================================================================
+sub _annotate_occurrence_pool_state
+{
+    my ($history_href) = @_;
+    my $written = 0;
+    my @months = sort grep { /^\d{4}-\d{2}$/ && ref($history_href->{$_}) eq 'HASH' } keys %{ $history_href // {} };
+    foreach my $month (@months)
+    {
+        my $snapshots = _safe_dig($history_href, $month, 'SeasonalEventSnapshots');
+        next unless (ref($snapshots) eq 'HASH');
+        foreach my $event (sort keys %$snapshots)
+        {
+            foreach my $record (@{ _safe_dig($snapshots, $event, 'results', 'OccurrencePeaks') // [] })
+            {
+                my $evidence = (ref($record) eq 'HASH') ? $record->{ceiling_evidence} : undef;
+                next unless (ref($evidence) eq 'HASH' && ($evidence->{status} // '') eq 'assessed' && !exists $evidence->{pool_minutes});
+                my ($vm, $profile, $start, $end) = @{$record}{qw(vm profile occurrence_start occurrence_end)};
+                next unless (defined $vm && defined $profile && ($start // '') =~ /^\d{4}-\d{2}-\d{2}$/ && ($end // '') =~ /^\d{4}-\d{2}-\d{2}$/);
+                my %window_months = map { (substr($_, 0, 7) => 1) } ($start, $end);
+                my @pairs = map { [ $_, $history_href->{$_} ] } grep { $history_href->{$_} } sort keys %window_months;
+                # The profile's hours: the population of the contested record that lists it.
+                my ($population) = map { my $s = $_; grep { grep { $_ eq $profile } @{ $s->{populations}{$_}{profiles} // [] } }
+                                                         sort keys %{ $s->{populations} // {} } }
+                                   map { @{ _safe_dig($_->[1], 'ContestedBusy', $vm) // [] } } @pairs;
+                next unless defined $population;
+                my $to = (Time::Piece->strptime($end, '%Y-%m-%d') + ONE_DAY)->ymd;
+                # Every day of the window evaluated (the contested reader's support), in months that kept the counts.
+                my $read = _contested_history_read(\@pairs, $vm, $population, $start, $to);
+                next unless ($read->{dayRecords}{evaluated} && !$read->{dayRecords}{unavailable} && !$read->{days}{withoutHistory}
+                             && $read->{dayRecords}{evaluated} == $read->{days}{window});
+                my $minutes = _at_ceiling_minutes(\@pairs, $vm, $population, $start, $to);
+                next if ($minutes->{monthsNotKept});
+                $evidence->{pool_minutes} = { map { ($_ => 0 + $minutes->{$_}) } @AT_CEILING_STATES };
+                $written++;
+            }
+        }
+    }
+    return $written;
 }
 
 # ==============================================================================
@@ -32834,6 +32905,17 @@ sub _evidence_count_text
     return sprintf('%d of the %d-minute intervals', $n, $cadence);
 }
 
+# Whether a minute's PhysC is at the LPAR's own width: capped, cappedNear x the entitlement; uncapped, nearVp x the
+# VPs. Pure.
+sub _exposure_at_own_width
+{
+    my ($c, $ent, $vp, $capped, $rule) = @_;
+    my $eps = 1e-9;
+    return $capped
+        ? ((defined $ent && $ent > 0 && $c >= $rule->{cappedNear} * $ent - $eps) ? 1 : 0)
+        : ((defined $vp && $vp > 0 && $c >= $rule->{nearVp} * $vp - $eps) ? 1 : 0);
+}
+
 sub _exposure_process_day
 {
     my ($trackers_aref, $day, $cpu_href, $pool_minutes_href, $physical_href) = @_;
@@ -32882,6 +32964,12 @@ sub _exposure_process_day
             $acc->{expected}++;
             $acc->{expectedObs} += 1 / $cadence;
             my $sample = $member_minutes->{$minute};
+            # A minute at the LPAR's own width without PhysB has no pool verdict here: counted as unknown (D-049).
+            if ($sample && $sample->[0] && !$sample->[2]
+                && _exposure_at_own_width($sample->[1] / $sample->[0], $ent, $vp, $capped, \%rule))
+            {
+                ($acc->{atCeiling} //= [ (0) x scalar(@AT_CEILING_STATES) ])->[3]++;
+            }
             next unless ($sample && $sample->[2]);
             my $c = $sample->[1] / $sample->[0];
             my $b = $sample->[3] / $sample->[2];
@@ -32912,9 +33000,10 @@ sub _exposure_process_day
             my $competition = ($physical eq 'scarce'
                 || ($local eq 'scarce' && defined $others
                     && $others >= _exposure_tolerance($rule{othersAbsCores}, $rule{othersRel}, $ceiling) - $eps)) ? 1 : 0;
-            my $own_width = $capped
-                ? ((defined $ent && $ent > 0 && $c >= $rule{cappedNear} * $ent - $eps) ? 1 : 0)
-                : ((defined $vp && $vp > 0 && $c >= $rule{nearVp} * $vp - $eps) ? 1 : 0);
+            my $own_width = _exposure_at_own_width($c, $ent, $vp, $capped, \%rule);
+            # At the ceiling (D-049): the pool's state in a minute at the LPAR's own width.
+            ($acc->{atCeiling} //= [ (0) x scalar(@AT_CEILING_STATES) ])->[ !$classified ? 3 : !$scarce ? 0 : $competition ? 1 : 2 ]++
+                if $own_width;
             $acc->{classified}++ if $classified;
             $acc->{scarce}++     if $scarce;
             # Pool use (stage 3.4): busy work above the entitlement while the LPAR's own pool was at its maximum.
@@ -33028,6 +33117,8 @@ sub _exposure_process_day
 # { LPAR => [ per configuration state: { stateStartUTC, fromUTC, toUTCExclusive, populations => {
 #     population => { profiles, cadenceMinutes, cadenceByDate (days at another interval), evaluatedDays,
 #                     readings => { date => [ [busy, consumed, observations], ... ] },
+#                     atCeiling => { date => { open, contested, alone, unknown } } (minutes at the LPAR's own
+#                                  width by pool state, on evaluated days that had any; D-049),
 #                     unavailable => { date => reason } } } } ] }
 # A population with no evaluated and no unavailable day is left out; an LPAR with none is left out.
 sub _contested_block
@@ -33038,7 +33129,7 @@ sub _contested_block
     $counts{$_} = 0 for qw(observations pairs contestedDayRecords evaluatedDayRecords unavailableDayRecords);
     foreach my $tracker (@$trackers_aref)
     {
-        my (%cells, %cadence_days, %cadence_of, %unavailable);
+        my (%cells, %cadence_days, %cadence_of, %unavailable, %at_ceiling);
         my $evaluated = 0;
         foreach my $day (sort { $a <=> $b } keys %{ $tracker->{daily} // {} })
         {
@@ -33052,6 +33143,12 @@ sub _contested_block
                 next;
             }
             $evaluated++;
+            # Minutes at the LPAR's own width by pool state (D-049), on a day that had any.
+            if (ref($acc->{atCeiling}) eq 'ARRAY' && grep { $_ } @{ $acc->{atCeiling} })
+            {
+                my @n = @{ $acc->{atCeiling} };
+                $at_ceiling{$date} = { map { ($AT_CEILING_STATES[$_] => $n[$_] + 0) } grep { $n[$_] } 0 .. $#n };
+            }
             $cadence_of{$date} = $acc->{cadence} // 1;
             $cadence_days{ $cadence_of{$date} }++;
         }
@@ -33087,6 +33184,7 @@ sub _contested_block
             (defined $usual ? (cadenceMinutes => $usual + 0) : ()),
             (%other ? (cadenceByDate => \%other) : ()),
             (%readings ? (readings => \%readings) : ()),
+            (%at_ceiling ? (atCeiling => \%at_ceiling) : ()),
             (%unavailable ? (unavailable => \%unavailable) : ()),
         };
     }
@@ -33175,6 +33273,7 @@ sub _contested_history_read
         my $states = _safe_dig($data, 'MemberExposure', $vm);
         next unless (ref($states) eq 'ARRAY');
         my $month_reason = _contested_month_reason($data);
+
         my $record_states = $month_reason ? [] : (_safe_dig($data, 'ContestedBusy', $vm) // []);
         foreach my $state (@$states)
         {
@@ -33276,6 +33375,46 @@ sub _contested_history_read
     return \%result;
 }
 
+# Minutes at the LPAR's own width by pool state (v10 D-049), from the contested records of the
+# given months, for one population, on the days from $from_date up to (not including)
+# $to_exclusive. The record keeps observations at each day's sampling interval; they are given
+# here as minutes. $state_ok (optional) decides per stored configuration state whether its days
+# count. A month of the range that the contested reader would not read, or that was written
+# before the record kept these counts, adds nothing and is counted in monthsNotKept.
+# Returns { open, contested, alone, unknown, monthsNotKept }.
+sub _at_ceiling_minutes
+{
+    my ($months_aref, $vm, $population, $from_date, $to_exclusive, $state_ok) = @_;
+    my %minutes = map { ($_ => 0) } @AT_CEILING_STATES;
+    my $not_kept = 0;
+    my ($first_month, $last_month) = (substr($from_date, 0, 7), substr($to_exclusive, 0, 7));
+    foreach my $pair (@{ $months_aref // [] })
+    {
+        my ($month, $data) = @$pair;
+        next if ($month lt $first_month || $month gt $last_month || ($month eq $last_month && substr($to_exclusive, 8, 2) eq '01'));
+        my $states = _safe_dig($data, 'ContestedBusy', $vm);
+        next unless (ref($states) eq 'ARRAY' && @$states);
+        if (_contested_month_reason($data)
+            || (_safe_dig($data, 'Metadata', 'ContestedBusyEvidence', 'rules', 'atCeiling') // '') ne $MEMBER_EXPOSURE_RULES{atCeiling})
+        {
+            $not_kept++;
+            next;
+        }
+        foreach my $state (@$states)
+        {
+            next if ($state_ok && !$state_ok->($state));
+            my $record = _safe_dig($state, 'populations', $population);
+            next unless (ref($record) eq 'HASH' && ref($record->{atCeiling}) eq 'HASH');
+            foreach my $date (grep { $_ ge $from_date && $_ lt $to_exclusive } keys %{ $record->{atCeiling} })
+            {
+                my $cadence = ($record->{cadenceByDate} // {})->{$date} // $record->{cadenceMinutes} // 1;
+                $minutes{$_} += ($record->{atCeiling}{$date}{$_} // 0) * $cadence foreach (@AT_CEILING_STATES);
+            }
+        }
+    }
+    return { %minutes, monthsNotKept => $not_kept };
+}
+
 # Event-window evidence (rule event-window-evidence-1): what history holds of one LPAR's work
 # during pool competition in the hours of one population, over a set of past event windows
 # ([ [from, toExclusive], ... ], whole UTC days; overlapping or adjoining windows are joined).
@@ -33312,10 +33451,16 @@ sub _contested_event_evidence
     my (%cells, %cadences, %reasons);
     my %sum = (contested => 0, contestedDays => 0, contestedMinutes => 0, eligibleMinutes => 0, classifiedMinutes => 0, daysWithoutHistory => 0);
     my $worst;
+    my %at_ceiling = map { ($_ => 0) } @AT_CEILING_STATES;
+    my $ceiling_not_kept = 0;
     foreach my $w (@windows)
     {
         my $r = _contested_history_read($months_aref, $vm, $population, @$w, $opts);
         push @day_rows, @{ $r->{dayRows} // [] };
+        # Minutes at its own width by pool state (D-049); a window in a month without the counts is counted apart.
+        my $at = _at_ceiling_minutes($months_aref, $vm, $population, @$w, (ref($opts) eq 'HASH' ? $opts->{state} : undef));
+        $at_ceiling{$_} += $at->{$_} foreach (@AT_CEILING_STATES);
+        $ceiling_not_kept++ if ($at->{monthsNotKept});
         push @{ $out{windows} }, { from => $w->[0], toExclusive => $w->[1], status => $r->{status}, reason => $r->{reason},
                                    coverage => $r->{coverage}, worstDayShare => $r->{worstDayShare},
                                    daysWithoutHistory => $r->{days}{withoutHistory},
@@ -33353,6 +33498,7 @@ sub _contested_event_evidence
     $out{worstDayShare}      = $worst;
     $out{cadenceMinutes}     = [ map { $_ + 0 } sort { $a <=> $b } keys %cadences ];
     $out{reasons}            = \%reasons;
+    $out{atCeiling}          = { %at_ceiling, windowsNotKept => $ceiling_not_kept };
     # Fewer usable occurrences than the model itself requires of its history: no verdict of quiet.
     $out{occurrencesShort} = ($out{usableWindows} < $min_occurrences) ? JSON::true : JSON::false;
     my $absence_supported = (@windows && $out{usableWindows} >= $min_occurrences
@@ -34716,7 +34862,61 @@ sub _event_evidence_report_lines
             . ($e->{mixedCadence} ? sprintf('; sampled at %s minutes: no contested level, and read as %d-minute data',
                                             join(' and ', @{ $e->{cadenceMinutes} }), $e->{cadenceMinutes}[-1]) : '');
     }
+    push @lines, _at_its_vps_report_lines($summary);
     push @lines, '';
+    return @lines;
+}
+
+# The "At its VPs" lines of the Event-Window Evidence section (v10 D-049): per LPAR, the minutes
+# of the past windows at its own width by what the pool was doing, and what that says set the
+# limit. The reading follows the largest count, ties read the more cautious way (others busy,
+# then the pool full by the LPAR alone, then spare); where the pool was not observed in as many
+# minutes as it was observed, what set the limit is not known. Describes; changes no figure.
+sub _at_its_vps_reading
+{
+    my ($at) = @_;
+    my $observed = sum0(map { $at->{$_} // 0 } qw(open contested alone));
+    return 'unknown' if (($at->{unknown} // 0) >= $observed);
+    my $state = 'contested';
+    foreach my $next (qw(alone open))                   # a later state wins only with a larger count
+    {
+        $state = $next if (($at->{$next} // 0) > ($at->{$state} // 0));
+    }
+    return $state;
+}
+
+sub _at_its_vps_report_lines
+{
+    my ($summary) = @_;
+    my %reading = (
+        open      => 'Mostly with spare pool capacity: its VPs set the limit; more VPs could have let it use that capacity.',
+        contested => 'Mostly with the pool full and other LPARs busy: more VPs alone would not have added capacity.',
+        alone     => "Mostly with the pool full by its own work: the pool's size, not its VPs, set the limit.",
+        unknown   => 'The pool was too often not observed: what set the limit is not known.',
+    );
+    my (@rows, $not_kept);
+    my $width = max(map { length } keys %{ $summary // {} }, 'LPAR');
+    foreach my $vm (sort keys %{ $summary // {} })
+    {
+        my ($pop) = grep { $summary->{$vm}{$_} } ('none', sort keys %{ $summary->{$vm} });
+        my $at = $summary->{$vm}{$pop}{atCeiling};
+        next unless (ref($at) eq 'HASH');
+        if ($at->{windowsNotKept})
+        {
+            $not_kept++;
+            next;
+        }
+        my $total = sum0(map { $at->{$_} // 0 } @AT_CEILING_STATES);
+        next unless ($total > 0);
+        push @rows, sprintf("  %-${width}s  %d min: spare %d, full with others busy %d, full by it alone %d, not observed %d.", $vm, $total,
+                            map { $at->{$_} // 0 } @AT_CEILING_STATES),
+                    sprintf("  %-${width}s  %s", '', $reading{ _at_its_vps_reading($at) });
+    }
+    my @lines = ('  At its VPs     : minutes of the past windows in which an LPAR consumed 95% or more of its VPs,',
+                 '                   by what the pool was doing (Key Terminology, At its VPs).');
+    push @lines, @rows ? @rows : ('                   No LPAR' . ($not_kept ? ' with these counts' : '') . ' reached its VPs in the past windows.');
+    push @lines, sprintf('                   %d LPAR(s) not counted: history of their windows was written before these counts were kept.', $not_kept)
+        if $not_kept;
     return @lines;
 }
 

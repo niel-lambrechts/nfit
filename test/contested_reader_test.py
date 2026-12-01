@@ -58,6 +58,12 @@ def load_forecast_reader():
     return ns if 'contested_history_read' in ns else None
 
 
+def ceiling_consts(source):
+    """The declarations event-window evidence needs for its minutes at the ceiling (v10 D-049)."""
+    return ''.join(re.search(pattern, source, re.S | re.M).group(1) + '\n'
+                   for pattern in (r'^(my %MEMBER_EXPOSURE_RULES = \(.*?^\);)', r'^(my @AT_CEILING_STATES = .*?;)$'))
+
+
 def perl_read(months, queries):
     """nfit-profile's reader on [(month, data)] for queries
     {vm, population, from, to, figures: [[share, percentile], ...]}: [{result, figures}]."""
@@ -276,13 +282,13 @@ class ContestedReaderTests(unittest.TestCase):
     def event(self, months, windows, vm='lpar', population='none'):
         with open(os.path.join(REPO, 'nfit-profile'), encoding='utf-8') as fh:
             source = fh.read()
-        names = PERL_SUBS + ('_contested_event_evidence',)
+        names = PERL_SUBS + ('_contested_event_evidence', '_at_ceiling_minutes')
         subs = ''.join(re.search(r'^(sub %s\s*\{.*?^\})' % name, source, re.S | re.M).group(1) + '\n' for name in names)
         consts = ''.join(re.search(r'^(my \$%s\s*=.*?;)' % name, source, re.M).group(1) + '\n'
                          for name in ('CONTESTED_BUSY_PROJECTION', 'CONTESTED_BUSY_READER', 'MEMBER_EXPOSURE_PROJECTION',
                                       'PEAK_UPLIFT_GATE_MIN_CLASSIFIED', 'PEAK_UPLIFT_GATE_MIN_DAY_CLASSIFIED',
                                       'CONTESTED_LEVEL_MIN_MINUTES', 'CONTESTED_LEVEL_MIN_DAYS'))
-        script = ('use strict; use warnings; use JSON; use Time::Piece; use List::Util qw(max min);\n' + consts + subs +
+        script = ('use strict; use warnings; use JSON; use Time::Piece; use List::Util qw(max min);\n' + ceiling_consts(source) + consts + subs +
                   'local $/; my $in = decode_json(<STDIN>); '
                   'print JSON->new->canonical->encode(_contested_event_evidence(@{$in}{qw(months vm population windows)}));')
         out = subprocess.run(['perl', '-e', script], capture_output=True, text=True, timeout=60,

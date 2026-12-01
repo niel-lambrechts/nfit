@@ -17,12 +17,13 @@ open my $fh, '<', $SRC or die "cannot read $SRC: $!\n";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $block ('my %MEMBER_EXPOSURE_RULES', 'my @MEMBER_EXPOSURE_COLUMNS', 'my %EVIDENCE_INTERVAL', 'my %BUSY_SHARE_RULES')
+for my $block ('my %MEMBER_EXPOSURE_RULES', 'my @MEMBER_EXPOSURE_COLUMNS', 'my %EVIDENCE_INTERVAL', 'my %BUSY_SHARE_RULES',
+               'my @AT_CEILING_STATES')
 {
     $src =~ /^(\Q$block\E\s*=.*?\);)/ms or die "could not extract $block\n";
     $code .= "$1\n";
 }
-for my $name (qw(_exposure_process_day _exposure_population_admits _exposure_tolerance _evidence_cadence _evidence_nearest
+for my $name (qw(_exposure_process_day _exposure_at_own_width _exposure_population_admits _exposure_tolerance _evidence_cadence _evidence_nearest
                  _evidence_cadence_of _evidence_count_text _protection_add_minute _protection_loss_minute _protection_borrow_minute
                  _busy_share_add_minute _pressure_add_minute _sampling_interval_survey _mixed_interval_text))
 {

@@ -301,7 +301,7 @@ class EventWindowTests(unittest.TestCase):
         2026-08-01T00:00:00Z unless given): per population the tracker's figures, and the summary."""
         with open(os.path.join(REPO, 'nfit-profile'), encoding='utf-8') as fh:
             source = fh.read()
-        names = C.PERL_SUBS + ('_contested_event_evidence', '_event_protection_trackers', '_pool_iso', '_contested_floor_for',
+        names = C.PERL_SUBS + ('_contested_event_evidence', '_at_ceiling_minutes', '_event_protection_trackers', '_pool_iso', '_contested_floor_for',
                                '_contested_level', '_protection_share_of', '_protection_bound', '_evidence_cadence_of', '_contested_level_on')
         subs = ''.join(re.search(r'^(sub %s\s*\{.*?^\})' % name, source, re.S | re.M).group(1) + '\n' for name in names)
         consts = ''.join(re.search(r'^(my [$%%@]%s\b[^;]*;)' % name, source, re.S | re.M).group(1) + '\n'
@@ -311,7 +311,7 @@ class EventWindowTests(unittest.TestCase):
                                       'DEFAULT_PERCENTILE', 'CONTESTED_LEVEL_RULE', 'contested_level_flag', 'CUT_PROTECTION_SHARE',
                                       'MEMBER_EXPOSURE_COLUMNS'))
         script = ('use strict; use warnings; use JSON; use Time::Piece; use List::Util qw(max min sum0); use Scalar::Util qw(looks_like_number);\n'
-                  + consts + subs + r"""
+                  + C.ceiling_consts(source) + consts + subs + r"""
             local $/; my $in = decode_json(<STDIN>);
             my ($trackers, $summary) = _event_protection_trackers($in->{months}, $in->{db}, { lpar => 1 }, $in->{asof}, $in->{windows},
                                                                   { none => [ 'G3-95W15' ] }, $in->{min});
