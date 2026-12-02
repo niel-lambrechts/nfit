@@ -72,9 +72,9 @@ class FigureCompare(unittest.TestCase):
         golden = _load_golden()
         old, new = golden.figure_rows(self.OLD), golden.figure_rows(self.NEW)
         self.assertEqual(set(old), {'a', 'b', 'c', 'd', 'gone'}, 'rows end at the first blank line')
-        self.assertEqual((old['a']['cycleEC'], old['a']['cycleVP'], old['a']['targetEC'], old['a']['targetVP']), (1.8, 3, 1.8, None))
-        self.assertEqual(old['a']['targetSource'], 'planning profile column')
-        self.assertEqual((new['a']['cycleEC'], new['a']['targetVP'], new['a']['targetSource']), (1.8, 3, 'Target EC'))
+        self.assertEqual((old['a']['cycleEC'], old['a']['cycleVP'], old['a']['targetEC'], old['a']['ownEC'], old['a']['ownVP']),
+                         (1.8, 3, None, 1.8, None), 'the old layout publishes no Target EC and no target VPs')
+        self.assertEqual((new['a']['cycleEC'], new['a']['targetVP'], new['a']['ownEC'], new['a']['ownVP']), (1.8, 3, 1.8, 3))
 
     def test_the_decision_is_read_from_the_figures(self):
         golden = _load_golden()
@@ -86,26 +86,63 @@ class FigureCompare(unittest.TestCase):
                                                   'action': 'First raise the maximum of pool 7', 'flags': ''}),
                          {'decision': 'mixed', 'modifiers': ['pool prerequisite']})
 
-    def test_material_changes_and_their_rules(self):
+    def test_only_a_rule_after_the_baseline_that_moves_the_quantity_explains_it(self):
         golden = _load_golden()
-        proposal = {'members': {'b': {'planningProfile': 'G3-95W15', 'profiles': {'G3-95W15': {
-            'contestedFloor': {'applied': True}, 'currentCycle': {'binding': ['POOL_SIZE']}}}}}}
-        f = golden.compare_figures(self.OLD, self.NEW, proposal)
+        since = {name: False for name, *_ in golden.RULES}
+        since['contested level floor (B3)'] = True
+        proposal = {'members': {
+            # b: the target EC rose and the review modifier appeared; a later rule that moves EC is at work.
+            'b': {'planningProfile': 'G3-95W15', 'profiles': {'G3-95W15': {
+                'contestedFloor': {'applied': True}, 'currentCycle': {'binding': ['POOL_SIZE']}}}},
+            # c: the cycle EC fell; only a rule present at the baseline is at work (context, no explanation).
+            'c': {'planningProfile': 'G3-95W15', 'profiles': {'G3-95W15': {'currentCycle': {'binding': ['POOL_SIZE']}}}}}}
+        f = golden.compare_figures(self.OLD, self.NEW, proposal, since)
         self.assertEqual((f['added'], f['missing'], f['historic']), (['new'], ['gone'], ['d']))
         self.assertEqual(f['unchanged'], 1, 'a: same figures and decision, wording aside')
+        self.assertEqual(f['targetBasis'], {'planning profile column': 3}, 'compared on the own-workload target on both sides')
+        self.assertEqual(f['roleTargets'], 0)
         by_vm = {m['vm']: m for m in f['material']}
         self.assertEqual(by_vm['b']['changes'], ['targetEC 1.0 -> 1.2', 'modifiers none -> review'])
-        self.assertEqual(by_vm['b']['rules'], ['contested level floor (B3)', 'pool maximum'], 'several rules where they interact')
+        self.assertTrue(by_vm['b']['explained'])
+        self.assertEqual((by_vm['b']['rules'], by_vm['b']['context']), (['contested level floor (B3)'], ['pool maximum']))
         self.assertEqual(by_vm['c']['changes'], ['cycleEC 1.2 -> 1.0', 'targetEC 1.2 -> 1.0', 'decision raise -> hold'],
                          'a raise becoming a hold is material')
-        self.assertEqual(by_vm['c']['rules'], [])
+        self.assertFalse(by_vm['c']['explained'], 'a rule unchanged since the baseline is context, not an explanation')
         self.assertEqual(f['targetVPUnverifiable'], 3, 'the old layout publishes no target VPs')
         out = _Out()
         self.assertEqual(golden.report_figures(out, f, 20), 1)
         text = '\n'.join(out.lines)
         self.assertIn('UNEXPLAINED c: cycleEC 1.2 -> 1.0', text)
+        self.assertIn('(context: pool maximum)', text)
         self.assertIn('baseline action: Raise.', text)
         self.assertIn('newly historic: d', text)
+
+    def test_a_rule_moves_only_its_own_quantity(self):
+        golden = _load_golden()
+        since = {name: True for name, *_ in golden.RULES}
+        member = {'planningProfile': 'P', 'profiles': {'P': {'vpGovernor': 'usual VP range maximum (4 VPs): ...'}}}
+        old = 'VM,Planning Profile,Current - ENT,Current - VCPU,NFIT - ENT,NFIT - VCPU,NFIT - Action,P\nx,P,1.00,4,1.00,4,Hold.,1.00\n'
+        new = 'VM,Planning Profile,Current EC,Current VP,Cycle EC,Cycle VP,Target EC,Target VP,Action,P EC,P VP\nx,P,1.00,4,1.20,4,1.20,4,Raise.,1.20,4\n'
+        f = golden.compare_figures(old, new, {'members': {'x': member}}, since)
+        self.assertFalse(f['material'][0]['explained'], 'the VP range rule does not explain an entitlement change')
+
+    def test_a_role_rule_does_not_explain_the_own_workload_target(self):
+        golden = _load_golden()
+        since = {name: True for name, *_ in golden.RULES}
+        member = {'planningProfile': 'P', 'role': {'type': 'haStandby'}, 'profiles': {'P': {}}}
+        old = 'VM,Planning Profile,Current - ENT,Current - VCPU,NFIT - ENT,NFIT - VCPU,NFIT - Action,P\nx,P,1.00,4,0.25,1,Reduce.,0.07\n'
+        new = ('VM,Planning Profile,Current EC,Current VP,Cycle EC,Cycle VP,Target EC,Target VP,Action,P EC,P VP\n'
+               'x,P,1.00,4,0.25,1,0.25,1,Reduce.,0.09,1\n')
+        f = golden.compare_figures(old, new, {'members': {'x': member}}, since)
+        self.assertEqual(f['roleTargets'], 1, 'the standby floor is published apart from the own-workload target')
+        self.assertEqual(f['material'][0]['changes'], ['targetEC 0.07 -> 0.09'])
+        self.assertFalse(f['material'][0]['explained'], "the standby's sizing does not move its own-workload target")
+
+    def test_rules_since_reads_git(self):
+        golden = _load_golden()
+        since = golden.rules_since('HEAD')
+        self.assertEqual(set(since), {name for name, *_ in golden.RULES})
+        self.assertTrue(all(v in (True, False, None) for v in since.values()))
 
 
 class ScratchCopies(unittest.TestCase):

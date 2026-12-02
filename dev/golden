@@ -601,9 +601,9 @@ def _number(text):
 
 
 def figure_rows(csv_text: str) -> dict:
-    """{LPAR: {quantity: value, 'targetSource', ...}} from a published CSV of any v10 layout (up to the first blank
-    line). Where the layout publishes no Target EC, the planning profile's own column stands for it (stated); a target
-    VP count that the layout does not publish is None (cannot be verified)."""
+    """{LPAR: {quantity: value, 'ownEC', 'ownVP', ...}} from a published CSV of any v10 layout (up to the first blank
+    line): the published figures under any of their titles, and the planning profile's own-workload target from its
+    own columns. A figure the layout does not publish is None (cannot be verified)."""
     import csv
     import io
     reader = csv.reader(io.StringIO(csv_text or ''))
@@ -623,19 +623,18 @@ def figure_rows(csv_text: str) -> dict:
         row = {q: cell(record, q) for q in FIGURE_COLUMNS}
         for q in ('installedEC', 'installedVP', 'cycleEC', 'cycleVP', 'targetEC', 'targetVP'):
             row[q] = _number(row[q])
-        row['targetSource'] = 'Target EC'
+        # The planning profile's own-workload target (its own column), beside the published Target EC, which a v10
+        # layout resolves for the row's role (a standby's floor, a VIOS pair): the two answer different questions.
         planning = row.get('planning') or ''
-        if row['targetEC'] is None and planning:
-            for name in (f'{planning} EC', planning):
-                if name in col and col[name] < len(record):
-                    row['targetEC'] = _number(record[col[name]])
-                    row['targetSource'] = 'planning profile column'
-                    break
-        if row['targetVP'] is None and planning:
-            for name in (f'{planning} VP', f'{planning}_rVCPU'):
-                if name in col and col[name] < len(record):
-                    row['targetVP'] = _number(record[col[name]])
-                    break
+        row['ownEC'] = row['ownVP'] = None
+        for name in (f'{planning} EC', planning):
+            if planning and name in col and col[name] < len(record):
+                row['ownEC'] = _number(record[col[name]])
+                break
+        for name in (f'{planning} VP', f'{planning}_rVCPU'):
+            if planning and name in col and col[name] < len(record):
+                row['ownVP'] = _number(record[col[name]])
+                break
         rows[vm] = row
     return rows
 
@@ -664,53 +663,96 @@ def planner_decision(row: dict) -> dict:
     return {'decision': decision, 'modifiers': modifiers}
 
 
-BINDING_RULES = {'POOL_SIZE': 'pool maximum', 'VP_LIMIT': 'VP step limit', 'RATIO_GUARD': 'staging guard (VP:EC ratio)',
-                 'PLATFORM_MINIMUM': 'PowerVM minimum per VP', 'TIER_FLOOR': 'tier floor', 'COARSE_EVIDENCE': 'coarse evidence hold'}
+# The rules a release may have changed, the quantities each can move, the evidence of it at work on a row (in the
+# current run's saved plan), and how to tell whether it came in or changed after the baseline: the first commit of
+# nfit-profile with its marker, or the commits that changed it. A rule present at the baseline and unchanged since
+# is context, never an explanation.
+def _profile(member):
+    return (member.get('profiles') or {}).get(member.get('planningProfile')) or {}
 
 
-def rules_at_work(member) -> list:
-    """The v10 rules the current run's saved plan shows at work on a row (several where they interact). Evidence of a
-    rule acting on the row, not proof that it caused the change: the reviewer weighs it."""
+def _cycle(member):
+    return _profile(member).get('currentCycle') or {}
+
+
+# moves: the published quantities a rule can change. 'target' rules act on the profile's own-workload target (and
+# so on the cycle pair that follows it); 'role' rules act on the role-resolved figures (the cycle pair and the
+# published Target EC/VP), never on the own-workload target; the current-cycle limits act on the cycle pair only.
+TARGET, CYCLE, CYCLE_EC, CYCLE_VP = {'targetEC', 'cycleEC'}, {'cycleEC', 'cycleVP'}, {'cycleEC'}, {'cycleVP'}
+ROLE = {'cycleEC', 'cycleVP', 'roleTargetEC', 'roleTargetVP'}
+RULES = (
+    ('contested level floor (B3)', TARGET, lambda m: bool((_profile(m).get('contestedFloor') or {}).get('applied')),
+     {'marker': 'ContestedLevelFloor'}),
+    ('pool-borrowing uplift withheld, no competition (D-052)', TARGET,
+     lambda m: bool((_profile(m).get('tierFloor') or {}).get('withheld')), {'marker': 'TierFloorWithheld', 'commits': ('a5e6236',)}),
+    ("tier's pool-borrowing floor", TARGET,
+     lambda m: (_profile(m).get('tierFloor') or {}).get('floor') is not None and not (_profile(m).get('tierFloor') or {}).get('withheld'),
+     {'marker': '_tier_guarantee_floor'}),
+    ('cut protection (B1)', TARGET, lambda m: (_profile(m).get('cutProtection') or {}).get('status') == 'bound'
+     or bool((_profile(m).get('cutProtection') or {}).get('cut')), {'marker': 'CutProtection'}),
+    ('PowerHA standby sizing (B13, A4-1)', ROLE,
+     lambda m: (m.get('role') or {}).get('type') in ('haStandby', 'haStandbyFixed', 'haHold'), {'commits': ('3331679', '52418e2')}),
+    ('standby policy (B13/B14)', ROLE, lambda m: isinstance(m.get('standbyPolicy'), dict), {'marker': 'standbyPolicy'}),
+    ('VIOS pair sizing (B17)', ROLE, lambda m: (m.get('role') or {}).get('type') == 'viosPair', {'commits': ('9ad9529',)}),
+    ('usual VP range advisory (B10)', {'targetVP', 'cycleVP'},
+     lambda m: bool(_profile(m).get('widthAboveRange')) or 'range' in str(_profile(m).get('vpGovernor') or ''),
+     {'commits': ('dfdd270',)}),
+    ('protected-level hold (B7)', CYCLE, lambda m: bool(_cycle(m).get('protectedLevelHold')), {'marker': 'ProtectedLevelHold'}),
+    ('staging guard (VP:EC ratio)', CYCLE_EC, lambda m: 'RATIO_GUARD' in (_cycle(m).get('binding') or []), {'commits': ('b7aebca',)}),
+    ('PowerVM minimum per VP', CYCLE_EC, lambda m: 'PLATFORM_MINIMUM' in (_cycle(m).get('binding') or []), {'commits': ('b7aebca',)}),
+    ('pool maximum', CYCLE, lambda m: 'POOL_SIZE' in (_cycle(m).get('binding') or []), {'marker': 'POOL_SIZE'}),
+    ('VP step limit', CYCLE_VP, lambda m: 'VP_LIMIT' in (_cycle(m).get('binding') or []), {'marker': 'VP_LIMIT'}),
+    ('coarse evidence hold', CYCLE_EC, lambda m: 'COARSE_EVIDENCE' in (_cycle(m).get('binding') or []), {'marker': 'COARSE_EVIDENCE'}),
+)
+
+
+def rules_since(baseline_commit):
+    """{rule: True (came in or changed after the baseline) | False (unchanged since) | None (cannot tell)}, from git."""
+    def git(*args):
+        r = subprocess.run(['git', '-C', str(REPO)] + list(args), capture_output=True, text=True)
+        return r.returncode, r.stdout.strip()
+
+    def after(commit):
+        code, _ = git('merge-base', '--is-ancestor', commit, baseline_commit)
+        return None if code not in (0, 1) else code == 1
+    out = {}
+    for name, _, _, since in RULES:
+        verdicts = []
+        if since.get('marker'):
+            code, first = git('log', '-S' + since['marker'], '--reverse', '--format=%H', '--', 'nfit-profile')
+            first = first.splitlines()[0] if code == 0 and first else None
+            verdicts.append(after(first) if first else None)
+        verdicts += [after(c) for c in since.get('commits', ())]
+        out[name] = True if any(v is True for v in verdicts) else None if any(v is None for v in verdicts) else False
+    return out
+
+
+def rules_at_work(member, since=None) -> list:
+    """[(rule, quantities it moves, came in or changed after the baseline)] at work on a row (current run's saved plan):
+    evidence of a rule acting on the row, not proof that it caused a change."""
     if not isinstance(member, dict):
         return []
-    rules = []
-    role = member.get('role') if isinstance(member.get('role'), dict) else {}
-    if role.get('type') == 'viosPair':
-        rules.append('VIOS pair sizing (B17)')
-    elif role.get('type') in ('haStandby', 'haStandbyFixed', 'haHold'):
-        rules.append(f"PowerHA role sizing ({role['type']}; B13)")
-    if isinstance(member.get('standbyPolicy'), dict):
-        rules.append('standby policy (B13/B14)')
-    profile = (member.get('profiles') or {}).get(member.get('planningProfile')) or {}
-    if (profile.get('contestedFloor') or {}).get('applied'):
-        rules.append('contested level floor (B3)')
-    tier = profile.get('tierFloor') or {}
-    if tier.get('withheld'):
-        rules.append('pool-borrowing uplift withheld, no competition (D-052)')
-    elif tier.get('floor') is not None:
-        rules.append("tier's pool-borrowing floor")
-    cut = profile.get('cutProtection') or {}
-    if cut.get('status') == 'bound' or cut.get('cut'):
-        rules.append('cut protection (B1)')
-    if profile.get('vpGovernor') or profile.get('widthAboveRange'):
-        rules.append('VP target governor or advisory range (B10)')
-    cycle = profile.get('currentCycle') or {}
-    rules += [BINDING_RULES.get(b, b.lower().replace('_', ' ')) for b in cycle.get('binding') or [] if b != 'VP_WIDTH']
-    if cycle.get('protectedLevelHold'):
-        rules.append('protected-level hold (B7)')
-    return rules
+    found = []
+    for name, moves, evidence, _ in RULES:
+        try:
+            if evidence(member):
+                found.append((name, moves, (since or {}).get(name)))
+        except (AttributeError, TypeError):
+            continue
+    return found
 
 
-def compare_figures(base_csv: str, current_csv: str, proposal) -> dict:
+def compare_figures(base_csv: str, current_csv: str, proposal, since=None) -> dict:
     """Row-by-row compare of what the planner is told. Material: a published EC/VP that differs at published
-    precision, or a changed decision or modifier. Each material row carries the rules at work on it (current run)."""
+    precision (the target on the same basis on both sides), or a changed decision or modifier. A material row is
+    explained when every quantity that changed (EC, VP) has a rule at work on it that moves that quantity and came in
+    or changed after the baseline; a decision follows its figures; a modifier change alone is not explained."""
     base, cur = figure_rows(base_csv), figure_rows(current_csv)
     members = (proposal or {}).get('members') or {}
     out = {'added': sorted(set(cur) - set(base)), 'missing': sorted(set(base) - set(cur)), 'historic': [], 'nonActionable': [],
-           'material': [], 'unchanged': 0, 'targetVPUnverifiable': 0, 'targetSources': {}}
+           'material': [], 'unchanged': 0, 'targetVPUnverifiable': 0, 'targetBasis': {}, 'roleTargets': 0}
     for vm in sorted(set(base) & set(cur)):
         b, c = base[vm], cur[vm]
-        out['targetSources'][b['targetSource']] = out['targetSources'].get(b['targetSource'], 0) + 1
         db, dc = planner_decision(b), planner_decision(c)
         if dc['decision'] == 'historic' and db['decision'] != 'historic':
             out['historic'].append(vm)
@@ -718,34 +760,56 @@ def compare_figures(base_csv: str, current_csv: str, proposal) -> dict:
         if dc['decision'] == 'not actionable' and db['decision'] != 'not actionable':
             out['nonActionable'].append(vm)
             continue
-        changes = []
+        # The target on one basis: the published Target EC/VP where both layouts publish it, else the planning
+        # profile's own-workload target on both sides (and the role-resolved Target EC counted apart).
+        same_basis = b['targetEC'] is not None and c['targetEC'] is not None
+        basis = 'Target EC' if same_basis else 'planning profile column'
+        out['targetBasis'][basis] = out['targetBasis'].get(basis, 0) + 1
+        pairs = {'cycleEC': (b['cycleEC'], c['cycleEC']), 'cycleVP': (b['cycleVP'], c['cycleVP']),
+                 'targetEC': (b['targetEC'], c['targetEC']) if same_basis else (b['ownEC'], c['ownEC']),
+                 'targetVP': (b['targetVP'], c['targetVP']) if same_basis else (b['ownVP'], c['ownVP'])}
+        if not same_basis and c['targetEC'] is not None and c['ownEC'] is not None and abs(c['targetEC'] - c['ownEC']) > EC_TOLERANCE:
+            out['roleTargets'] += 1
+        changes, moved = [], set()
         for q, tol in (('cycleEC', EC_TOLERANCE), ('cycleVP', 0.5), ('targetEC', EC_TOLERANCE), ('targetVP', 0.5)):
-            if b[q] is None and q == 'targetVP':
+            old, new = pairs[q]
+            if old is None and q == 'targetVP':
                 out['targetVPUnverifiable'] += 1
                 continue
-            if (b[q] is None) != (c[q] is None) or (b[q] is not None and abs(b[q] - c[q]) > tol):
-                changes.append(f'{q} {b[q]} -> {c[q]}')
+            if (old is None) != (new is None) or (old is not None and abs(old - new) > tol):
+                changes.append(f'{q} {old} -> {new}')
+                # On the published Target basis a role rule moves the target; on the own-workload basis it cannot.
+                moved.add(('roleT' + q[1:]) if (same_basis and q.startswith('target')) else q)
         if db['decision'] != dc['decision']:
             changes.append(f"decision {db['decision']} -> {dc['decision']}")
-        if db['modifiers'] != dc['modifiers']:
+        modifier_change = db['modifiers'] != dc['modifiers']
+        if modifier_change:
             changes.append(f"modifiers {', '.join(db['modifiers']) or 'none'} -> {', '.join(dc['modifiers']) or 'none'}")
         if not changes:
             out['unchanged'] += 1
             continue
-        out['material'].append({'vm': vm, 'changes': changes, 'rules': rules_at_work(members.get(vm)),
+        rules = rules_at_work(members.get(vm), since)
+        new_rules = [r for r in rules if r[2]]
+        # The published Target follows the own-workload target, so a rule that moves the one also moves the other.
+        moves_of = {r[0]: set(r[1]) | {'roleT' + q[1:] for q in r[1] if q.startswith('target')} for r in rules}
+        explained = bool(moved) and all(any(q in moves_of[r[0]] for r in new_rules) for q in moved)
+        out['material'].append({'vm': vm, 'changes': changes, 'explained': explained,
+                                'rules': [r[0] for r in new_rules if moves_of[r[0]] & moved],
+                                'context': [r[0] for r in rules if r[2] is not True],
                                 'baseAction': b.get('action') or '', 'action': c.get('action') or ''})
     return out
 
 
 def report_figures(out, f: dict, listed: int) -> int:
     """Prints the figure-level result; returns the number of unexplained material rows."""
-    explained = [m for m in f['material'] if m['rules']]
-    unexplained = [m for m in f['material'] if not m['rules']]
+    explained = [m for m in f['material'] if m['explained']]
+    unexplained = [m for m in f['material'] if not m['explained']]
     out.say(f"      figures: {f['unchanged']} row(s) unchanged, {len(f['material'])} with a material change "
-            f"({len(explained)} with a rule at work, {len(unexplained)} unexplained); added {len(f['added'])}, missing "
-            f"{len(f['missing'])}, newly historic {len(f['historic'])}, newly not actionable {len(f['nonActionable'])}")
-    out.say('      baseline target EC taken from: '
-            + (', '.join(f'{k} ({v})' for k, v in sorted(f['targetSources'].items())) or 'none')
+            f"({len(explained)} explained by a rule that came in or changed after the baseline, {len(unexplained)} unexplained); "
+            f"added {len(f['added'])}, missing {len(f['missing'])}, newly historic {len(f['historic'])}, "
+            f"newly not actionable {len(f['nonActionable'])}")
+    out.say('      target compared on: ' + (', '.join(f'{k} ({v})' for k, v in sorted(f['targetBasis'].items())) or 'none')
+            + f"; role-resolved Target EC newly published and different from the own-workload target: {f['roleTargets']}"
             + f"; target VPs the baseline does not publish (not verifiable): {f['targetVPUnverifiable']}")
     for label, names in (('added', f['added']), ('missing', f['missing']), ('newly historic', f['historic']),
                          ('newly not actionable', f['nonActionable'])):
@@ -756,15 +820,18 @@ def report_figures(out, f: dict, listed: int) -> int:
         for rule in m['rules']:
             counts[rule] = counts.get(rule, 0) + 1
     if counts:
-        out.say('      rules at work on changed rows (a row may count under several): '
+        out.say('      explaining rules (a row may count under several): '
                 + '; '.join(f'{rule} {n}' for rule, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))))
     shown = explained if listed <= 0 else explained[:listed]
     for m in shown:
-        out.say(f"        {m['vm']}: {'; '.join(m['changes'])} [{', '.join(m['rules'])}]")
+        out.say(f"        {m['vm']}: {'; '.join(m['changes'])} [{', '.join(m['rules'])}]"
+                + (f" (context: {', '.join(m['context'])})" if m['context'] else ''))
     if listed > 0 and len(explained) > listed:
-        out.say(f'        ... {len(explained) - listed} more row(s) with a rule at work (--listed 0 lists all)')
+        out.say(f'        ... {len(explained) - listed} more explained row(s) (--listed 0 lists all)')
     for m in unexplained:          # every unexplained row, whatever --listed says
-        out.say(f"        UNEXPLAINED {m['vm']}: {'; '.join(m['changes'])}")
+        out.say(f"        UNEXPLAINED {m['vm']}: {'; '.join(m['changes'])}"
+                + (f" [rules after the baseline: {', '.join(m['rules'])}]" if m['rules'] else '')
+                + (f" (context: {', '.join(m['context'])})" if m['context'] else ''))
         out.say(f"          baseline action: {m['baseAction']}")
         out.say(f"          current action : {m['action']}")
     return len(unexplained)
@@ -986,9 +1053,13 @@ def cmd_compare(a, out: RedactedOut) -> int:
             return 2
     wanted_runs = {x.strip() for x in a.runs.split(',')} if a.runs else None
     unexplained_total = 0
+    since = None
     if a.figures:
         baseline_verification(out, dest, meta, stage_dir,
                               sorted(s for s in meta['systems'] if wanted_systems is None or s in wanted_systems))
+        since = rules_since((meta.get('source') or {}).get('commit') or 'HEAD')
+        out.say('  Rules that came in or changed after the baseline (only these explain a change): '
+                + '; '.join(f"{name} {'yes' if v else 'no' if v is False else 'cannot tell'}" for name, v in since.items()))
     for system, sysmeta in sorted(meta['systems'].items()):
         if wanted_systems is not None and system not in wanted_systems:
             continue
@@ -1025,7 +1096,7 @@ def cmd_compare(a, out: RedactedOut) -> int:
             if a.figures:
                 base_csv_file = dest / 'results' / system / run / f'{run}.csv'
                 f = compare_figures(base_csv_file.read_text(encoding='utf-8') if base_csv_file.exists() else '',
-                                    res['outputs'].get('csv', ''), res.get('proposal'))
+                                    res['outputs'].get('csv', ''), res.get('proposal'), since)
                 out.say(f'  {system} {run:<13} figures ({timing}; saved plan '
                         f'{"read" if res.get("proposal") else "NOT FOUND: no rules can be named"})')
                 unexplained_total += report_figures(out, f, LISTED)
