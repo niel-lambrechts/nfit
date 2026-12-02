@@ -369,6 +369,90 @@ class WorkedCaseTests(unittest.TestCase):
         self.assertIn('no record: the floor did not exceed', A.worked_case_text(pool, None, adaptive, '', 'lp2', 'P'))
 
 
+class BootstrapCompareTests(unittest.TestCase):
+    """Worked case finding F1: bootstrap methods compared on stored history, with the occurrence as the unit."""
+
+    @staticmethod
+    def fake(months_def):
+        """candidates_of over a fixed table: month -> (occurrence, {(vm, profile): ({model: forecast}, actual, increment)})."""
+        def candidates_of(months, month, event, source, sources):
+            occ, pairs = months_def[month]
+            admitted, targets = {}, {}
+            for (vm, p), (cands, actual, inc) in pairs.items():
+                for m, v in cands.items():
+                    admitted.setdefault(m, {}).setdefault(vm, {})[p] = v
+                targets[(vm, p)] = {'target': actual + inc, 'observed': actual, 'hiddenIncrement': inc}
+            return {'target': {'occurrenceStart': occ[0], 'occurrenceEnd': occ[1], 'observationsUsable': occ[2]},
+                    'admitted': admitted, 'targets': targets}
+        return candidates_of
+
+    def test_the_three_methods_and_what_is_left_out(self):
+        pool = {'arima_event': 8.65, 'holt_event': 8.651, 'huber_event': 8.649, 'event_multiplier': 8.27}
+        table = {'2026-08': (('2026-09-24', '2026-09-30', True), {('a', 'P'): (pool, 8.4, 0.0),
+                                                                    ('b', 'P'): ({'holt_event': 3.0}, 3.1, 0.0)}),
+                 '2026-09': (('2026-10-24', '2026-10-31', True), {('a', 'P'): (pool, 8.9, 0.2)}),
+                 '2026-10': (('2026-11-24', '2026-11-30', False), {('a', 'P'): (pool, 0.0, 0.0)})}
+        result = A.compare_bootstrap_methods(dict.fromkeys(table), 'ev', 'src', ['src'], self.fake(table))
+        self.assertEqual(result['monthsScored'], ['2026-08', '2026-09'], 'an occurrence not yet observed is not scored')
+        self.assertEqual((len(result['cases']), result['withoutMultiplier'], result['notBootstrap']), (2, 1, 0))
+        case = result['cases'][0]
+        self.assertAlmostEqual(case['forecasts']['median of the pool'], (8.649 + 8.65) / 2)
+        self.assertAlmostEqual(case['forecasts']['equal weight per family'], (8.65 + 8.27) / 2, 'two families, equal weight')
+        self.assertEqual(case['forecasts']['event multiplier alone'], 8.27)
+        self.assertEqual((case['families'], case['candidates']), (2, 4))
+        self.assertTrue(result['cases'][1]['estimated'], 'an estimated target is told apart')
+        text = '\n'.join(A.bootstrap_compare_report(result, 0.95))
+        self.assertIn('2 cases', text)
+        self.assertIn('on 2 distinct occurrences', text)
+        self.assertIn('observed targets (1 cases, 1 occurrences)', text)
+        self.assertIn('too thin to tell the methods apart', text)
+
+    def test_a_pool_past_bootstrap_is_left_out(self):
+        pool = {'holt_event': 2.0, 'event_multiplier': 2.2}
+        table = {'2026-%02d' % m: (('2026-%02d-24' % (m + 1), '2026-%02d-28' % (m + 1), True), {('a', 'P'): (pool, 2.1, 0.0)})
+                 for m in range(1, 8)}
+        result = A.compare_bootstrap_methods(dict.fromkeys(table), 'ev', 'src', ['src'], self.fake(table), min_observations=5)
+        self.assertEqual((len(result['cases']), result['notBootstrap']), (5, 2), 'after five scored outcomes the pool is not in bootstrap')
+
+    def test_forecast_differences_need_no_outcome(self):
+        def pool_of(months, event, source, sources, timing=None):
+            month = max(months)
+            return {'forecastMonth': month, 'target': {'occurrenceStart': '2026-11-24', 'occurrenceEnd': '2026-11-30'},
+                    'pool': {'a': {'P': {'arima_event': {'forecast': 8.65}, 'holt_event': 8.651, 'event_multiplier': {'forecast': 8.27}}},
+                             'b': {'P': {'holt_event': 3.0}},
+                             'c': {'P': {'holt_event': 2.0, 'huber_event': 2.0, 'event_multiplier': 2.0}}}}
+        months = {'2026-09': {}, '2026-10': {'SeasonalEventSnapshots': {'ev': {'AdaptiveForecast': {'candidates': {'x': {}}}}}}}
+        result = A.forecast_differences(months, 'ev', 'src', ['src'], pool_of)
+        self.assertEqual(result['origins'], ['2026-10'], 'only a month storing candidates is an origin')
+        self.assertEqual(len(result['cases']), 2, 'b has no multiplier')
+        a = next(c for c in result['cases'] if c['pair'] == ('a', 'P'))['forecasts']
+        self.assertAlmostEqual(a['median of the pool'], 8.65)
+        self.assertAlmostEqual(a['equal weight per family'], (8.6505 + 8.27) / 2)
+        text = '\n'.join(A.forecast_differences_report(result))
+        self.assertIn('matched cases: 2', text)
+        self.assertIn('median of the pool against equal weight per family: same to the hundredth in 1 of 2 (50.0%)', text)
+        self.assertIn('differing by 0.10 cores or more: 1;', text)
+
+    def test_targets_without_definitions_and_the_staged_span(self):
+        strict = {'cases': [], 'withoutMultiplier': 0, 'notBootstrap': 0, 'monthsScored': ['2026-08', '2026-09'],
+                  'targetsWithheld': [('2026-09-24', '2026-09-30'), ('2026-10-25', '2026-10-31')]}
+        self.assertIn('0 comparable cases: the definitions of the historical targets could not be established (2 occurrences',
+                      '\n'.join(A.bootstrap_compare_report(strict, 0.95)))
+        text = '\n'.join(A.target_coverage_report(strict, ('2026-10-01', '2026-11-05')))
+        self.assertIn('no stated definitions: 2; inside the staged data: 1 (2026-10-25 to 2026-10-31)', text)
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, '.nfit.cache.data'), 'w') as fh:
+                fh.write('Timestamp,VMName,PhysC,RunQ\n2026-10-02 00:00:00,x,1,1\n2026-09-30 00:00:00,y,1,1\n')
+            self.assertEqual(A.staged_days(tmp), ('2026-09-30', '2026-10-02'))
+
+    def test_pinball_and_sign_test(self):
+        self.assertAlmostEqual(A._pinball(10.0, 8.0, 0.95), 1.9)
+        self.assertAlmostEqual(A._pinball(8.0, 10.0, 0.95), 0.1)
+        self.assertAlmostEqual(A._sign_test_p(6, 0), 2 / 64)
+        self.assertEqual(A._sign_test_p(2, 0), 0.5)
+        self.assertEqual(A._sign_test_p(0, 0), 1.0)
+
+
 class MatchedTests(unittest.TestCase):
 
     def test_models_are_compared_on_the_cases_both_were_scored_on(self):
