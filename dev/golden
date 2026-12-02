@@ -684,9 +684,12 @@ def _floor_at_supported_width(member):
         return False
     if floor.get('floor') is None or floor.get('withheld'):
         return False
+    # Without the range maximum the width the floor was assessed at before cannot be established.
+    if not isinstance(width.get('rangeMaximum'), (int, float)):
+        return False
     demand = floor.get('demand') if floor.get('demand') is not None else width.get('guaranteeDemand')
-    reach = min(x for x in (width.get('rangeMaximum'), width.get('poolSize')) if x is not None)
-    return demand is not None and demand > reach + 1e-9
+    reach = min(x for x in (width.get('rangeMaximum'), width.get('poolSize')) if isinstance(x, (int, float)))
+    return isinstance(demand, (int, float)) and demand > reach + 1e-9
 
 
 # moves: the published quantities a rule can change. 'target' rules act on the profile's own-workload target (and
@@ -694,6 +697,10 @@ def _floor_at_supported_width(member):
 # published Target EC/VP), never on the own-workload target; the current-cycle limits act on the cycle pair only.
 TARGET, CYCLE, CYCLE_EC, CYCLE_VP = {'targetEC', 'cycleEC'}, {'cycleEC', 'cycleVP'}, {'cycleEC'}, {'cycleVP'}
 ROLE = {'cycleEC', 'cycleVP', 'roleTargetEC', 'roleTargetVP'}
+# A directional token moves a quantity one way only, and names the own-workload target alone (never the
+# role-resolved Target): the floor at the supported width can only raise the entitlement the workload needs. The
+# current-cycle figure keeps its own explanation (the staging guard or another cycle limit).
+OWN_TARGET_EC_UP = {'targetEC+'}
 RULES = (
     ('contested level floor (B3)', TARGET, lambda m: bool((_profile(m).get('contestedFloor') or {}).get('applied')),
      {'marker': 'ContestedLevelFloor'}),
@@ -714,7 +721,7 @@ RULES = (
     # B10 also changed where the tier's pool-borrowing floor is evaluated: at the supported VP width rather than at the
     # usual range maximum. Where the guarantee demand exceeds the reach of the range maximum, the floor could not be
     # met at the old width and was not applied; at the supported width it can be, and it raises the entitlement.
-    ('pool-borrowing floor at the supported VP width (B10)', TARGET, _floor_at_supported_width, {'commits': ('dfdd270',)}),
+    ('pool-borrowing floor at the supported VP width (B10)', OWN_TARGET_EC_UP, _floor_at_supported_width, {'commits': ('dfdd270',)}),
     ('protected-level hold (B7)', CYCLE, lambda m: bool(_cycle(m).get('protectedLevelHold')), {'marker': 'ProtectedLevelHold'}),
     ('staging guard (VP:EC ratio)', CYCLE_EC, lambda m: 'RATIO_GUARD' in (_cycle(m).get('binding') or []), {'commits': ('b7aebca',)}),
     ('PowerVM minimum per VP', CYCLE_EC, lambda m: 'PLATFORM_MINIMUM' in (_cycle(m).get('binding') or []), {'commits': ('b7aebca',)}),
@@ -788,7 +795,7 @@ def compare_figures(base_csv: str, current_csv: str, proposal, since=None) -> di
                  'targetVP': (b['targetVP'], c['targetVP']) if same_basis else (b['ownVP'], c['ownVP'])}
         if not same_basis and c['targetEC'] is not None and c['ownEC'] is not None and abs(c['targetEC'] - c['ownEC']) > EC_TOLERANCE:
             out['roleTargets'] += 1
-        changes, moved = [], set()
+        changes, moved, direction = [], set(), {}
         for q, tol in (('cycleEC', EC_TOLERANCE), ('cycleVP', 0.5), ('targetEC', EC_TOLERANCE), ('targetVP', 0.5)):
             old, new = pairs[q]
             if old is None and q == 'targetVP':
@@ -797,7 +804,10 @@ def compare_figures(base_csv: str, current_csv: str, proposal, since=None) -> di
             if (old is None) != (new is None) or (old is not None and abs(old - new) > tol):
                 changes.append(f'{q} {old} -> {new}')
                 # On the published Target basis a role rule moves the target; on the own-workload basis it cannot.
-                moved.add(('roleT' + q[1:]) if (same_basis and q.startswith('target')) else q)
+                key = ('roleT' + q[1:]) if (same_basis and q.startswith('target')) else q
+                moved.add(key)
+                if old is not None and new is not None:
+                    direction[key] = '+' if new > old else '-'
         if db['decision'] != dc['decision']:
             changes.append(f"decision {db['decision']} -> {dc['decision']}")
         modifier_change = db['modifiers'] != dc['modifiers']
@@ -809,10 +819,14 @@ def compare_figures(base_csv: str, current_csv: str, proposal, since=None) -> di
         rules = rules_at_work(members.get(vm), since)
         new_rules = [r for r in rules if r[2]]
         # The published Target follows the own-workload target, so a rule that moves the one also moves the other.
-        moves_of = {r[0]: set(r[1]) | {'roleT' + q[1:] for q in r[1] if q.startswith('target')} for r in rules}
-        explained = bool(moved) and all(any(q in moves_of[r[0]] for r in new_rules) for q in moved)
+        moves_of = {r[0]: set(r[1]) | {'roleT' + q[1:] for q in r[1] if q.startswith('target') and q[-1] not in '+-'}
+                    for r in rules}
+
+        def covers(rule, q):
+            return q in moves_of[rule] or (q + direction.get(q, '?')) in moves_of[rule]
+        explained = bool(moved) and all(any(covers(r[0], q) for r in new_rules) for q in moved)
         out['material'].append({'vm': vm, 'changes': changes, 'explained': explained,
-                                'rules': [r[0] for r in new_rules if moves_of[r[0]] & moved],
+                                'rules': [r[0] for r in new_rules if any(covers(r[0], q) for q in moved)],
                                 'context': [r[0] for r in rules if r[2] is not True],
                                 'baseAction': b.get('action') or '', 'action': c.get('action') or ''})
     return out
@@ -1118,7 +1132,7 @@ def cmd_compare(a, out: RedactedOut) -> int:
             out.say(f'golden: system(s) not in baseline: {",".join(sorted(unknown))}')
             return 2
     wanted_runs = {x.strip() for x in a.runs.split(',')} if a.runs else None
-    unexplained_total = 0
+    unexplained_total, uncached_total, timed_runs = 0, 0.0, 0
     since = None
     if a.figures:
         baseline_verification(out, dest, meta, stage_dir,
@@ -1157,6 +1171,9 @@ def cmd_compare(a, out: RedactedOut) -> int:
                 out.say(f'  {system} {run:<13} FAILED: {res["error"]}')
                 continue
             seconds = res.get('seconds') or []
+            if seconds:
+                uncached_total += seconds[0]
+                timed_runs += 1
             timing = ('uncached %.0f s%s' % (seconds[0], ', cached %.0f s' % seconds[1] if len(seconds) > 1 else '')
                       if seconds else 'not timed')
             if a.figures:
@@ -1216,6 +1233,11 @@ def cmd_compare(a, out: RedactedOut) -> int:
                         out.say('      ' + line)
     if a.figures:
         out.say(f'Summary (figures): {unexplained_total} unexplained material row(s) to review before a new baseline is accepted.')
+        # The runtime gate: uncached elapsed time of the same runs. The baseline recorded no timings, so no percentage
+        # change is computed here.
+        out.say(f'Runtime (uncached, {timed_runs} run(s)): {uncached_total:.0f} s in total'
+                + (f', {uncached_total / timed_runs:.0f} s per run' if timed_runs else '')
+                + '; baseline timings not recorded in the baseline, change not computed.')
         return 1 if unexplained_total else 0
     out.say(f'Summary: {differences} system/run combination(s) differ.')
     if a.classify:
