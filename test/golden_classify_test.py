@@ -126,6 +126,29 @@ class FigureCompare(unittest.TestCase):
         f = golden.compare_figures(old, new, {'members': {'x': member}}, since)
         self.assertFalse(f['material'][0]['explained'], 'the VP range rule does not explain an entitlement change')
 
+    def test_the_floor_at_the_supported_width_explains_an_entitlement_rise(self):
+        golden = _load_golden()
+        since = {name: (name.endswith('(B10)')) for name, *_ in golden.RULES}
+        old = 'VM,Planning Profile,Current - ENT,Current - VCPU,NFIT - ENT,NFIT - VCPU,NFIT - Action,P\nx,P,1.00,5,0.33,5,Reduce.,0.33\n'
+        new = ('VM,Planning Profile,Current EC,Current VP,Cycle EC,Cycle VP,Target EC,Target VP,Action,P EC,P VP\n'
+               'x,P,1.00,5,0.61,4,0.60,3,Reduce.,0.60,3\n')
+
+        def member(demand):
+            return {'planningProfile': 'P', 'profiles': {'P': {
+                'vpGovernor': 'peak-throughput protection (above the usual VP range maximum of 2 VPs)',
+                'widthAboveRange': {'state': 'targetAboveUsualRange', 'rangeMaximum': 2, 'target': 3, 'poolSize': 120,
+                                    'guaranteeDemand': demand, 'capped': False},
+                'tierFloor': {'floor': 0.58, 'demand': demand, 'withheld': False},
+                'currentCycle': {'binding': ['RATIO_GUARD']}}}}
+        f = golden.compare_figures(old, new, {'members': {'x': member(2.03)}}, since)
+        m = f['material'][0]
+        self.assertEqual(m['changes'], ['cycleEC 0.33 -> 0.61', 'cycleVP 5.0 -> 4.0', 'targetEC 0.33 -> 0.6'])
+        self.assertTrue(m['explained'], 'the floor could not be met at 2 VPs (2.03 > 2.00) and is met at the supported width')
+        self.assertIn('pool-borrowing floor at the supported VP width (B10)', m['rules'])
+        self.assertIn("tier's pool-borrowing floor", m['context'])
+        f = golden.compare_figures(old, new, {'members': {'x': member(1.90)}}, since)
+        self.assertFalse(f['material'][0]['explained'], 'a floor feasible at the range maximum was not moved by B10')
+
     def test_a_role_rule_does_not_explain_the_own_workload_target(self):
         golden = _load_golden()
         since = {name: True for name, *_ in golden.RULES}
