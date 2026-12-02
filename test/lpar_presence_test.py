@@ -14,8 +14,9 @@
 #            - an LPAR sampled to within two days of the end is still present;
 #            - when its samples continue on the other frame of the cycle, the
 #              finalisation names that frame on the historic row, the frame it is
-#              on sizes it and says how many days of data it has, and each frame's
-#              footprint counts it once.
+#              on sizes it and states its first sampled day there and the calendar
+#              days to the analysis end (a gap in its samples there does not
+#              shorten them), and each frame's footprint counts it once.
 # USAGE    : python3 test/lpar_presence_test.py
 # ==============================================================================
 import csv
@@ -72,6 +73,17 @@ def move_samples(root, lpar, source, target, days_before_end):
     with open(states_dst, 'w') as fh:
         json.dump(states, fh)
     return cutoff
+
+
+def drop_days(root, serial, lpar, first_before_end, last_before_end):
+    """Removes one LPAR's samples on the days from first_before_end to last_before_end days before the end (a gap)."""
+    days = {time.strftime('%Y-%m-%d', time.gmtime(H.FIRST + (H.DAYS - d) * 86400)) for d in range(last_before_end, first_before_end + 1)}
+    path = os.path.join(root, 'stage', serial, '.nfit.cache.data')
+    with open(path) as fh:
+        lines = fh.read().splitlines()
+    with open(path, 'w') as fh:
+        fh.write('\n'.join([lines[0]] + [l for l in lines[1:] if not (l.split(',')[1:2] == [lpar] and l[:10] in days)]) + '\n')
+    return sorted(days)
 
 
 def rows_of(root, serial):
@@ -166,6 +178,7 @@ class LparMoveTests(unittest.TestCase):
         cls.root = tempfile.mkdtemp(prefix='presence-')
         _, cls.last = H.build(cls.root, True, P.SHARE)
         cls.arrived = move_samples(cls.root, 'app1', 'SYSHA1', 'SYSHA2', 11)
+        cls.gap = drop_days(cls.root, 'SYSHA2', 'app1', 7, 5)             # three days without samples after it arrived
         for serial in ('SYSHA1', 'SYSHA2'):
             run = P.analyse(cls.root, serial, cls.last)
             assert run.returncode == 0, run.stderr[-800:]
@@ -194,7 +207,9 @@ class LparMoveTests(unittest.TestCase):
         row = rows_of(self.root, 'SYSHA2')['app1']
         self.assertNotIn('Historic', row['Action'])
         day = time.strftime('%-d %b %Y', time.strptime(self.arrived, '%Y-%m-%d'))
-        self.assertTrue(row['Action'].endswith('On this frame since %s: sized on 11 days of data.' % day), row['Action'])
+        self.assertEqual(len(self.gap), 3)
+        self.assertTrue(row['Action'].endswith('First sampled on this frame on %s; 11 calendar days to the analysis end.' % day), row['Action'])
+        self.assertNotRegex(row['Action'], r'(?i)\bmoved\b')                              # the row claims no move
         self.assertRegex(row['Cycle EC'], r'^\d+\.\d\d$')
 
     def test_it_is_counted_once(self):

@@ -324,7 +324,7 @@ is_deeply([ map { ($_->{PoolId}, $_->{Status}, 0 + sprintf('%.2f', $_->{Proposed
 is($mv->{rows}{sa}{comments}, 'note', 'so the standby\'s row carries no pool alert');
 ok((grep { /x1: moved to frame FB/ } UUT::_cycle_finalise_lines('C1', $mv, {})), 'the finalisation block states the move');
 my $cf = UUT::_cycle_finalise_frame($plan{planM}, $reg_m, { FA => $reg_m, FB => $reg_b }, {}, $plan_of, 'C1', { x1 => { class => 'conflict', with => 'FB' } }, {});
-like($cf->{rows}{x1}{action}, qr/^Also sampled on frame FB over the same time: which frame holds this LPAR is unresolved, and it is counted on both\. No change\.$/, 'a conflict is stated on the row');
+like($cf->{rows}{x1}{action}, qr/^Also sampled on frame FB over the same time: which frame holds this LPAR is unresolved, and the totals of both frames may include it twice\. No change\.$/, 'a conflict is stated on the row');
 like($cf->{rows}{x1}{comments}, qr/\[ON_TWO_FRAMES\]/, 'and tagged');
 ok(!$cf->{delta}{ExclStandby}, 'it stays counted: nothing is dropped silently');
 my $cfp = UUT::_cycle_footprint_frame({ %{ $cf->{doc} }, frame => { sharedProcessors => { status => 'agreed', processors => 8, reporters => 1, values => { 8 => 1 } } } });
