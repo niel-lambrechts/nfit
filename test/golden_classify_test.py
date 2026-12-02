@@ -49,6 +49,65 @@ class _Out:
         self.lines.append(text)
 
 
+class FigureCompare(unittest.TestCase):
+    """--figures (v10 D2): what the planner is told, compared row by row whatever the layout."""
+
+    OLD = ('VM,TIER,Hint,Planning Profile,Pattern,Current - ENT,Current - VCPU,NFIT - ENT,NFIT - VCPU,NFIT - Action,VM_Comments,'
+           'G3-95W15,G3-95W15_rENT_Tactical,G3-95W15_rVCPU_Tactical\n'
+           'a,G3,,G3-95W15,G,2.00,4,1.80,3,Reduce.,,1.80,1.80,3\n'
+           'b,G3,,G3-95W15,G,1.00,2,1.00,2,No change.,,1.00,1.00,2\n'
+           'c,G3,,G3-95W15,G,1.00,2,1.20,2,Raise.,,1.20,1.20,2\n'
+           'd,G3,,G3-95W15,G,1.00,2,1.00,2,No change.,,1.00,1.00,2\n'
+           'gone,G3,,G3-95W15,G,1.00,2,1.00,2,No change.,,1.00,1.00,2\n'
+           '\nTotals,,,\n')
+    NEW = ('VM,Role,Tier,Hint,Pattern,Planning Profile,Current EC,Current VP,Cycle EC,Cycle VP,Target EC,Target VP,Action,Flags,'
+           'G3-95W15 EC,G3-95W15 VP\n'
+           'a,,G3,,G,G3-95W15,2.00,4,1.80,3,1.80,3,Reduce entitlement.,,1.80,3\n'
+           'b,,G3,,G,G3-95W15,1.00,2,1.00,2,1.20,2,Hold. Review VPs.,,1.20,2\n'
+           'c,,G3,,G,G3-95W15,1.00,2,1.00,2,1.00,2,Hold.,,1.00,2\n'
+           'd,,G3,,G,G3-95W15,1.00,2,1.00,2,1.00,2,Historic: moved.,[HISTORIC],1.00,2\n'
+           'new,,G3,,G,G3-95W15,1.00,2,1.00,2,1.00,2,Hold.,,1.00,2\n')
+
+    def test_layouts_are_read_as_figures(self):
+        golden = _load_golden()
+        old, new = golden.figure_rows(self.OLD), golden.figure_rows(self.NEW)
+        self.assertEqual(set(old), {'a', 'b', 'c', 'd', 'gone'}, 'rows end at the first blank line')
+        self.assertEqual((old['a']['cycleEC'], old['a']['cycleVP'], old['a']['targetEC'], old['a']['targetVP']), (1.8, 3, 1.8, None))
+        self.assertEqual(old['a']['targetSource'], 'planning profile column')
+        self.assertEqual((new['a']['cycleEC'], new['a']['targetVP'], new['a']['targetSource']), (1.8, 3, 'Target EC'))
+
+    def test_the_decision_is_read_from_the_figures(self):
+        golden = _load_golden()
+        rows = golden.figure_rows(self.NEW)
+        self.assertEqual(golden.planner_decision(rows['a'])['decision'], 'reduce')
+        self.assertEqual(golden.planner_decision(rows['b']), {'decision': 'hold', 'modifiers': ['review']})
+        self.assertEqual(golden.planner_decision(rows['d'])['decision'], 'historic')
+        self.assertEqual(golden.planner_decision({'cycleEC': 2.0, 'cycleVP': 2, 'installedEC': 1.0, 'installedVP': 4,
+                                                  'action': 'First raise the maximum of pool 7', 'flags': ''}),
+                         {'decision': 'mixed', 'modifiers': ['pool prerequisite']})
+
+    def test_material_changes_and_their_rules(self):
+        golden = _load_golden()
+        proposal = {'members': {'b': {'planningProfile': 'G3-95W15', 'profiles': {'G3-95W15': {
+            'contestedFloor': {'applied': True}, 'currentCycle': {'binding': ['POOL_SIZE']}}}}}}
+        f = golden.compare_figures(self.OLD, self.NEW, proposal)
+        self.assertEqual((f['added'], f['missing'], f['historic']), (['new'], ['gone'], ['d']))
+        self.assertEqual(f['unchanged'], 1, 'a: same figures and decision, wording aside')
+        by_vm = {m['vm']: m for m in f['material']}
+        self.assertEqual(by_vm['b']['changes'], ['targetEC 1.0 -> 1.2', 'modifiers none -> review'])
+        self.assertEqual(by_vm['b']['rules'], ['contested level floor (B3)', 'pool maximum'], 'several rules where they interact')
+        self.assertEqual(by_vm['c']['changes'], ['cycleEC 1.2 -> 1.0', 'targetEC 1.2 -> 1.0', 'decision raise -> hold'],
+                         'a raise becoming a hold is material')
+        self.assertEqual(by_vm['c']['rules'], [])
+        self.assertEqual(f['targetVPUnverifiable'], 3, 'the old layout publishes no target VPs')
+        out = _Out()
+        self.assertEqual(golden.report_figures(out, f, 20), 1)
+        text = '\n'.join(out.lines)
+        self.assertIn('UNEXPLAINED c: cycleEC 1.2 -> 1.0', text)
+        self.assertIn('baseline action: Raise.', text)
+        self.assertIn('newly historic: d', text)
+
+
 class ScratchCopies(unittest.TestCase):
     def test_configuration_copies_get_fresh_timestamps(self):
         golden = _load_golden()
