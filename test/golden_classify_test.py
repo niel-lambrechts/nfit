@@ -138,6 +138,18 @@ class FigureCompare(unittest.TestCase):
         self.assertEqual(f['material'][0]['changes'], ['targetEC 0.07 -> 0.09'])
         self.assertFalse(f['material'][0]['explained'], "the standby's sizing does not move its own-workload target")
 
+    def test_an_lpar_detail_block_under_either_title(self):
+        golden = _load_golden()
+        rule = '#' * 70
+        log = '\n'.join(['intro', rule, '# Rationale for VM: x', rule, 'x line 1', 'x line 2', rule,
+                         '# 5. LPAR Detail: y', rule, 'y line', ''])
+        block = golden.lpar_detail(log, 'x')
+        self.assertTrue(block.startswith(rule + '\n# Rationale for VM: x'))
+        self.assertIn('x line 2', block)
+        self.assertNotIn('y line', block)
+        self.assertIn('y line', golden.lpar_detail(log, 'y'))
+        self.assertEqual(golden.lpar_detail(log, 'z'), '')
+
     def test_rules_since_reads_git(self):
         golden = _load_golden()
         since = golden.rules_since('HEAD')
