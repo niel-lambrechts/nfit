@@ -378,7 +378,8 @@ class ParticipationTests(unittest.TestCase):
         got = resolve_all(pool, select, pairs=[('vmZ', P1)])
         self.assertIn(('vmN', P1, ('ok',), 0.0), calls)
         self.assertEqual(got['vmB'][P1]['resolved'], {'model': 'event_multiplier', 'mode': 'tournament', 'forecast': 1.4,
-                                                     'pi_lower': 1.2, 'pi_upper': 1.6, 'rationale': 'r'})
+                                                     'pi_lower': 1.2, 'pi_upper': 1.6, 'rationale': 'r',
+                                                     'basis': 'Tournament selection: event_multiplier (2 eligible forecasts)'})
         self.assertIn(('vmB', P1, tuple(sorted(pool['pool']['vmB'][P1])), 0.25), calls)
         self.assertEqual(got['vmZ'][P1]['resolved']['mode'], 'no eligible forecast')
         self.assertEqual(len(calls), len({(c[0], c[1]) for c in calls}))
