@@ -314,6 +314,61 @@ class CapacityPlanReportTests(unittest.TestCase):
         self.assertEqual(A.capacity_plan_report(None), ['  the adaptive run wrote no capacity plan'])
 
 
+class WorkedCaseTests(unittest.TestCase):
+    """Release gate 7: one LPAR's planning profile from the forecast's target to the published figures."""
+
+    def _fixture(self, tmp):
+        pool = {'quantity': 'peak demand of the occurrence', 'forecastMonth': '2026-10', 'dataEnds': '2026-10-31', 'targetBasis': 'event definition',
+                'target': {'occurrenceStart': '2026-11-24', 'occurrenceEnd': '2026-11-30', 'observed': False},
+                'models': {'m_a': {'status': 'participates', 'sourceEvent': 'me', 'origin': '2026-10-31'},
+                           'm_b': {'status': 'participates', 'sourceEvent': 'me', 'origin': '2026-10-31'},
+                           'm_c': {'status': 'withheld', 'reason': 'made on other profile definitions'}},
+                'pool': {'lp2': {'P': {'m_a': {'forecast': 3.0, 'pi_lower': 2.5, 'pi_upper': 3.5, 'data_end': '2026-10-30',
+                                               'target_start': '2026-11-24', 'target_date': '2026-11-30'},
+                                       'm_b': {'forecast': 4.0, 'pi_lower': 3.0, 'pi_upper': 5.0, 'data_end': '2026-10-31',
+                                               'target_start': '2026-11-24', 'target_date': '2026-11-30'}}},
+                         'lp1': {'P': {'m_a': 1.0}}}}
+        csv_path = os.path.join(tmp, 'sel.csv')
+        with open(csv_path, 'w', newline='') as fh:
+            w = csv.writer(fh)
+            w.writerow(['VM', 'P_Model', 'P_Mode', 'P_Forecast', 'P_MultiplierForecast'])
+            w.writerow(['lp2', 'ensemble_median', 'bootstrap', '4.0', '5.0'])
+
+        def member(pool_id, additional, source='selection'):
+            return {'planningProfile': 'P', 'poolId': pool_id,
+                    'capacityPlan': {'action': 'increase', 'additional': {'entitlement': additional}},
+                    'profiles': {'P': {'entitlement': 2.4, 'recommendedVPs': 4, 'currentCycle': {'entitlement': 2.4, 'VPs': 4},
+                                       'demandSource': {'source': source, 'mode': 'bootstrap', 'demand': 4.0, 'sourceModelDemand': 3.6},
+                                       'tierFloor': {'own': 2.0, 'demand': 4.0, 'floor': 2.5, 'budget': 0.4, 'gate': 'applied', 'withheld': False},
+                                       'cutProtection': {'status': 'noCompetition', 'target': 2.4, 'cut': False}}}}
+        adaptive = {'context': {'selection': {'status': 'used', 'storedIn': '2026-11', 'candidatesStoredIn': '2026-10'},
+                                'capacityPlan': {'pools': [{'pool': 5, 'verdict': 'fits', 'planned': 6.1, 'maximum': 8}]}},
+                    'members': {'lp1': member(5, 0.5), 'lp2': member(5, 0.4), 'lp3': member(0, 0.9, source='source model')}}
+        return pool, csv_path, adaptive
+
+    def test_the_case_is_chosen_and_its_arithmetic_stated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, csv_path, adaptive = self._fixture(tmp)
+            # lp1 has one candidate only and lp3 was not sized from the selection: lp2 is the case.
+            self.assertEqual(A._pick_worked_case(pool, adaptive), ('lp2', 'P'))
+            self.assertEqual(A._pick_worked_case(pool, adaptive, 'lp3'), ('lp3', 'P'))
+            plan = 'Seasonal Capacity Plan (event x, occurrence y)\n  Frame first: the planned entitlements (145.42)\n    exceed the shared processors by 25.42.\n  Pool changes'
+            text = A.worked_case_text(pool, csv_path, adaptive, plan, 'lp2', 'P')
+        self.assertIn('occurrence ahead  : 2026-11-24 to 2026-11-30 (event definition)', text)
+        self.assertIn('forecast   3.0000  interval [2.5000, 3.5000]', text)
+        self.assertIn('data ends 2026-10-30 (before 2026-11-24); names 2026-11-24 to 2026-11-30', text)
+        self.assertIn('m_c: made on other profile definitions', text)
+        self.assertIn("the pool's forecasts, ordered: 3.0000, 4.0000; median 3.5000", text)
+        self.assertIn("with this run's own multiplier forecast (5.0000): median 4.0000", text)
+        # Reachable implied by the floor: (4.0 - 2.5 x 0.6) / 0.4 = 6.25.
+        self.assertIn('(4.0 - 2.5 x (1 - 0.4)) / 0.4 = 6.2500', text)
+        self.assertIn('pool 5: {', text)
+        self.assertIn('Frame first: the planned entitlements (145.42) exceed the shared processors by 25.42.', text)
+        self.assertNotIn('Pool changes', text)
+        del adaptive['members']['lp2']['profiles']['P']['tierFloor']
+        self.assertIn('no record: the floor did not exceed', A.worked_case_text(pool, None, adaptive, '', 'lp2', 'P'))
+
+
 class MatchedTests(unittest.TestCase):
 
     def test_models_are_compared_on_the_cases_both_were_scored_on(self):

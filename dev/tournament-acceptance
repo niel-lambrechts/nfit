@@ -60,12 +60,18 @@
 #                latest bucket, from the two proposals: demand from the selection
 #                against the source model's, and the published entitlement, by
 #                selection mode; whether the planning profile and VIOS roles
-#                agree, and whether the adaptive run left history unchanged.
+#                agree, and whether the adaptive run left history unchanged;
+#              - with --worked-case, one LPAR's planning profile traced from the
+#                forecast's target to the published entitlement and VPs and the
+#                pool and frame checks (release gate 7), written through
+#                dev/nfit-redact to tmp/review-pack/7-worked-forecast-case.txt
+#                and audited.
 #            No LPAR, system or serial number is printed.
 # USAGE    : dev/tournament-acceptance --event NAME [--work DIR]
 #                [--candidate-sources A,B] [--scope all|latest]
 #                [--previous-forecast FILE | --previous-ledger FILE]
 #                [--no-seasonal-run] [--no-sizing] [--keep]
+#                [--worked-case [vm_PSEUDONYM]]
 # ==============================================================================
 import argparse
 import ast
@@ -836,6 +842,145 @@ def sizing_report(adaptive, predictive):
     return lines
 
 
+def _pick_worked_case(pool, adaptive, asked_vm=None):
+    """(LPAR, planning profile) of the worked case: the LPAR asked for, else the first (by name) whose planning
+    profile was sized from the selection with at least two candidates in the pool, preferring one whose entitlement
+    rises for the event, then one in a user-defined pool."""
+    members = (adaptive or {}).get('members') or {}
+    if asked_vm is not None:
+        member = members.get(asked_vm)
+        return (asked_vm, member.get('planningProfile')) if member else (None, None)
+    ranked = []
+    for vm in sorted(members):
+        m = members[vm] or {}
+        p = m.get('planningProfile')
+        ds = (((m.get('profiles') or {}).get(p) or {}).get('demandSource') or {})
+        if ds.get('source') != 'selection' or len(((pool.get('pool') or {}).get(vm) or {}).get(p) or {}) < 2:
+            continue
+        cp = m.get('capacityPlan') or {}
+        changes = ((cp.get('additional') or {}).get('entitlement') or 0) > 0
+        ranked.append((0 if changes else 1, 0 if str(m.get('poolId')) not in ('0', 'None', '') else 1, vm, p))
+    ranked.sort()
+    return (ranked[0][2], ranked[0][3]) if ranked else (None, None)
+
+
+def worked_case_text(pool, selection_csv, adaptive, plan_text, vm, profile):
+    """Release gate 7: one LPAR's planning profile from the forecast's target to the published figures, as plain
+    text with the names as they are (the caller redacts it). Each step states its figures so that the arithmetic can
+    be checked by hand. plan_text: the run's rationale from the Seasonal Capacity Plan heading on."""
+    j = lambda obj: json.dumps(obj, indent=2, sort_keys=True, default=str)
+    member = ((adaptive or {}).get('members') or {}).get(vm) or {}
+    prof = (member.get('profiles') or {}).get(profile) or {}
+    ctx = (adaptive or {}).get('context') or {}
+    sel = ctx.get('selection') or {}
+    target = pool.get('target') or {}
+    lines = [f'Worked forecast case (release gate 7): {vm}, planning profile {profile}', '',
+             '1. What is forecast, and for which occurrence',
+             f"  quantity          : {pool.get('quantity')} (the profile's demand for one named occurrence)",
+             f"  occurrence ahead  : {target.get('occurrenceStart')} to {target.get('occurrenceEnd')} ({pool.get('targetBasis') or 'basis not stated'})",
+             f"  candidates stored : {pool.get('forecastMonth')}; latest data end among them {pool.get('dataEnds')}",
+             f"  selection used    : {sel.get('status')}; stored in {sel.get('storedIn')}, candidates of {sel.get('candidatesStoredIn')}", '',
+             '2. The candidates for this LPAR and profile (each frozen at its data end, before the occurrence)']
+    start = target.get('occurrenceStart') or ''
+    values = []
+    for model, value in sorted((((pool.get('pool') or {}).get(vm) or {}).get(profile) or {}).items()):
+        own = value if isinstance(value, dict) else {'forecast': value}
+        row = (pool.get('models') or {}).get(model) or {}
+        forecast = number(own.get('forecast'))
+        if forecast is not None:
+            values.append(forecast)
+        origin = str(own.get('data_end') or row.get('origin') or '')[:10]
+        r4 = lambda v: f'{number(v):.4f}' if number(v) is not None else '-'
+        lines.append(f"  {model:<22} forecast {r4(forecast):>8}  interval "
+                     f"[{r4(own.get('pi_lower'))}, {r4(own.get('pi_upper'))}]  stored under {row.get('sourceEvent')}; data ends {origin} "
+                     f"({'before' if origin and start and origin < start else 'NOT before'} {start}); "
+                     f"names {str(own.get('target_start') or '')[:10]} to {str(own.get('target_date') or '')[:10]}")
+    withheld = sorted((m, r.get('reason')) for m, r in (pool.get('models') or {}).items() if r.get('status') != 'participates')
+    if withheld:
+        lines.append('  models not in the pool for any pair:')
+        lines += [f'    {m}: {why}' for m, why in withheld]
+    lines += ['', '3. The selection']
+    chosen = {}
+    if selection_csv is not None:
+        with open(selection_csv, newline='') as fh:
+            for r in csv.DictReader(fh):
+                if vm in (r.get('VM'), r.get('VMName'), r.get('vm')):
+                    chosen = {k[len(profile) + 1:]: v for k, v in r.items() if k and k.startswith(profile + '_')}
+                    break
+    lines.append('  as selected: ' + (', '.join(f'{k} {v}' for k, v in sorted(chosen.items()) if v not in (None, '')) or 'no row'))
+    if values:
+        lines.append(f"  the pool's forecasts, ordered: {', '.join(f'{v:.4f}' for v in sorted(values))}; median {statistics.median(values):.4f}")
+        live = number(chosen.get('MultiplierForecast'))
+        if live is not None and 'event_multiplier' not in ((pool.get('pool') or {}).get(vm) or {}).get(profile, {}):
+            with_live = sorted(values + [live])
+            lines.append(f"  with this run's own multiplier forecast ({live:.4f}): median {statistics.median(with_live):.4f}")
+    lines += ['', '4. Into the sizing chain (the adaptive run, sized through its source event)',
+              '  demand source:', *('    ' + s for s in j(prof.get('demandSource') or {}).splitlines())]
+    tf = prof.get('tierFloor') or {}
+    lines.append(f"  tier guarantee (Entitlement >= (Demand - Budget x Reachable) / (1 - Budget)); LPAR tier {member.get('tier')}:")
+    lines += ['    ' + s for s in j(tf).splitlines()] if tf else \
+        ['    no record: the floor did not exceed the profile\'s own demand (the guarantee did not bind)']
+    budget, demand, floor = (number(tf.get(k)) for k in ('budget', 'demand', 'floor'))
+    if budget is not None and demand is not None and floor is not None and 0 < budget < 1:
+        lines.append(f'    reachable implied by the floor: ({demand} - {floor} x (1 - {budget})) / {budget} = '
+                     f'{(demand - floor * (1 - budget)) / budget:.4f}')
+    cut = prof.get('cutProtection') or {}
+    lines += ['  pool competition (event-window evidence):',
+              *('    ' + s for s in j({k: cut.get(k) for k in ('status', 'evidence', 'eventWindows', 'tier', 'share', 'pool', 'target',
+                                                         'adjusted', 'bound', 'cut', 'population')}).splitlines()),
+              f"  target: entitlement {prof.get('entitlement')}, VPs {prof.get('recommendedVPs')}; this cycle: "
+              f"{j((prof.get('currentCycle') or {})).replace(chr(10), ' ')}", '',
+              '5. The Seasonal Capacity Plan and the pool and frame checks',
+              *('  ' + s for s in j(member.get('capacityPlan') or {}).splitlines())]
+    pool_id = member.get('poolId')
+    for entry in ((ctx.get('capacityPlan') or {}).get('pools') or []):
+        if str(entry.get('pool')) == str(pool_id):
+            lines.append(f"  pool {pool_id}: " + j({k: entry.get(k) for k in ('maximum', 'planned', 'reliedOn', 'requirement', 'verdict', 'requiredMaximum')}).replace('\n', ' '))
+    if str(pool_id) in ('0', 'None', ''):
+        lines.append(f'  pool {pool_id}: the default pool, read with the frame')
+    frame = re.findall(r'^  Frame(?: first)?:.*?(?=\n  \S|\n\n|\Z)', plan_text or '', re.M | re.S)
+    lines.append('  ' + ' '.join(frame[0].split()) if frame else '  frame: no line found in the Seasonal Capacity Plan')
+    lines.append('  event-window plan: ' + j(member.get('eventWindow') or {}).replace('\n', ' '))
+    return '\n'.join(lines) + '\n'
+
+
+def write_worked_case(pool, selection_csv, adaptive, output, event, asked):
+    """Writes the worked case, through dev/nfit-redact, to tmp/review-pack/7-worked-forecast-case.txt and audits it.
+    Returns one line for the report (no names)."""
+    loader = importlib.machinery.SourceFileLoader('nfit_worked_case_redact', str(REPO / 'dev' / 'nfit-redact'))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    secret = Path(os.environ.get('NFIT_REDACT_SECRET_FILE') or REPO / '.private' / 'redact.secret').expanduser()
+    if not secret.is_file():
+        return 'not written: the redaction secret was not found'
+    redactor = module.Redactor({}, module.load_or_create_secret(secret))
+    asked_vm = None
+    if asked != 'auto':
+        asked_vm = next((vm for vm in ((adaptive or {}).get('members') or {}) if redactor.pseudonym(vm, 'vm') == asked), None)
+        if asked_vm is None:
+            return f'not written: {asked} is not an LPAR of the adaptive run'
+    vm, profile = _pick_worked_case(pool, adaptive, asked_vm)
+    if vm is None:
+        return 'not written: no LPAR whose planning profile was sized from a selection with two or more candidates'
+    heading = f'Seasonal Capacity Plan (event {event},'
+    logs = [p for p in sorted(Path(output).glob('*.log'), key=lambda p: p.stat().st_mtime) if heading in p.read_text(errors='replace')]
+    log_text = logs[-1].read_text(errors='replace') if logs else ''
+    text = worked_case_text(pool, selection_csv, adaptive, log_text[log_text.find(heading):] if logs else '', vm, profile)
+    redacted = subprocess.run([sys.executable, str(REPO / 'dev' / 'nfit-redact')], input=text, capture_output=True, text=True)
+    if redacted.returncode != 0 or not redacted.stdout.strip():
+        return 'not written: dev/nfit-redact gave no output'
+    target = REPO / 'tmp' / 'review-pack' / '7-worked-forecast-case.txt'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(redacted.stdout)
+    audit = subprocess.run([sys.executable, str(REPO / 'dev' / 'nfit-redact'), '--audit', str(target)], capture_output=True, text=True)
+    hits = re.search(r'total hits:\s*(\d+)', audit.stdout)
+    if audit.returncode != 0 or not hits or int(hits.group(1)):
+        target.unlink()
+        return 'not written: the audit found a confidential term (the file was removed)'
+    return f'written: tmp/review-pack/7-worked-forecast-case.txt ({redactor.pseudonym(vm, "vm")}, {profile}); audit clean'
+
+
 def _lpars(n):
     return '%d LPAR%s' % (n, '' if n == 1 else 's')
 
@@ -947,9 +1092,14 @@ def main():
     ap.add_argument('--keep', action='store_true', help='keep the working copy')
     ap.add_argument('--screen-sensitivity', action='store_true',
                     help='at the end, run the current nfit-forecast again with the raw-maximum screen of inferred censoring at 99%% and 97%%')
+    ap.add_argument('--worked-case', nargs='?', const='auto', metavar='vm_PSEUDONYM',
+                    help='after the sizing, write the worked forecast case (release gate 7) of one LPAR, redacted, to tmp/review-pack/'
+                         '7-worked-forecast-case.txt; without a pseudonym the tool chooses one')
     ap.add_argument('--backfill-ceiling-evidence', action='store_true',
                     help='first add the ceiling evidence to the stored occurrences of the copy, measured (v10 D-049)')
     a = ap.parse_args()
+    if a.worked_case and a.no_sizing:
+        sys.exit('tournament-acceptance: --worked-case needs the sizing; leave out --no-sizing')
     if a.previous_forecast and a.previous_ledger:
         sys.exit('tournament-acceptance: give --previous-forecast or --previous-ledger, not both')
     if a.previous_forecast and not Path(a.previous_forecast).is_file():
@@ -1227,6 +1377,9 @@ def main():
             print('  history after the adaptive run: ' + ('unchanged' if unchanged else 'CHANGED (it should not have)'))
             print('\n6. Seasonal Capacity Plan of the adaptive run (totals only; no LPAR names)')
             print('\n'.join(capacity_plan_report(adaptive)))
+            if a.worked_case:
+                print('\n7. Worked forecast case (release gate 7)')
+                print('  ' + write_worked_case(pool, selection_csv, adaptive, app / 'output', a.event, a.worked_case))
             sizing_ok = unchanged and adaptive is not None
 
         if a.screen_sensitivity:
