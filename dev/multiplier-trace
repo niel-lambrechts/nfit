@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/multiplier-trace
+# PURPOSE  : The two event-multiplier forecasts of one LPAR and profile for one
+#            occurrence, side by side (worked case finding F2, 2 December):
+#              - the candidate stored for the tournament, as nfit-forecast's
+#                backfill makes it at its origin (the data end it states);
+#              - this run's own multiplier forecast, as the live path makes it
+#                at the data end of the history it reads.
+#            For each: the data end, the occurrence and how far ahead it lies,
+#            every past occurrence used (its start, end, value, the baseline as
+#            of it and the ratio), the recency weights, the multiplier, the
+#            projected baseline and the forecast. Then the first component that
+#            differs, and the difference split into its baseline and multiplier
+#            parts: F_s - F_l = (B_s - B_l) x M_s + B_l x (M_s - M_l).
+#            The stored candidate in history is shown beside the recomputed one.
+#            Read-only: nfit-forecast's own functions are run in this process on
+#            the kept work tree's stage and history, with the profile and
+#            seasonality files of this repository (as dev/tournament-acceptance
+#            gives its working copy); the history is checked unchanged.
+#            Written through dev/nfit-redact to tmp/review-pack/
+#            8-multiplier-trace.txt and audited; removed on any hit.
+# USAGE    : dev/multiplier-trace --vm vm_PSEUDONYM --profile NAME
+#                [--event NAME] [--work DIR] [--origin YYYY-MM-DD] [--stored-forecast F]
+#            Needs the nfit-forecast venv's python (numpy, pandas, statsmodels).
+# ==============================================================================
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import os
+import re
+import subprocess
+import sys
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+FORECAST = Path(os.environ.get('NFIT_FORECAST') or (REPO.parent / 'nfit-forecast' / 'nfit-forecast'))
+TARGET = REPO / 'tmp' / 'review-pack' / '8-multiplier-trace.txt'
+
+
+def fingerprint(root):
+    """One hash of the names and bytes below a folder ('' when it does not exist)."""
+    root = Path(root)
+    if not root.exists():
+        return ''
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob('*') if p.is_file()):
+        digest.update(str(path.relative_to(root)).encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def load_module(path, name):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def first_difference(stored, live, tolerance=1e-9):
+    """The first component, in the order the forecast is built, in which the two sides differ; None when none does.
+    Each side: {'dataEnd', 'target', 'daysAhead', 'occurrences': [{'start', 'end', 'value', 'baseline', 'ratio'}],
+    'multiplier', 'baseline', 'forecast'}."""
+    def close(a, b):
+        return a is None and b is None or (a is not None and b is not None and abs(a - b) <= tolerance * max(1.0, abs(a), abs(b)))
+    if stored['dataEnd'] != live['dataEnd']:
+        return 'data end'
+    if stored['target'] != live['target'] or stored['daysAhead'] != live['daysAhead']:
+        return 'occurrence ahead'
+    s_occ = [(o['start'], o['end']) for o in stored['occurrences']]
+    l_occ = [(o['start'], o['end']) for o in live['occurrences']]
+    if s_occ != l_occ:
+        return 'past occurrences used'
+    for s, l in zip(stored['occurrences'], live['occurrences']):
+        if not close(s['value'], l['value']):
+            return f"value of the occurrence of {s['start']}"
+        if not close(s['baseline'], l['baseline']):
+            return f"baseline as of the occurrence of {s['start']}"
+    if not close(stored['multiplier'], live['multiplier']):
+        return 'multiplier (recency weights)'
+    if not close(stored['baseline'], live['baseline']):
+        return 'projected baseline'
+    if not close(stored['forecast'], live['forecast']):
+        return 'forecast'
+    return None
+
+
+def differences(stored, live, tolerance=1e-9):
+    """Every component in which the two sides differ, in the order the forecast is built."""
+    out = []
+    order = [('data end', lambda s, l: s['dataEnd'] != l['dataEnd']),
+             ('occurrence ahead', lambda s, l: s['target'] != l['target'] or s['daysAhead'] != l['daysAhead']),
+             ('past occurrences used', lambda s, l: [(o['start'], o['end']) for o in s['occurrences']] != [(o['start'], o['end']) for o in l['occurrences']]),
+             ('multiplier', lambda s, l: abs(s['multiplier'] - l['multiplier']) > tolerance * max(1.0, abs(s['multiplier']))),
+             ('projected baseline', lambda s, l: abs(s['baseline'] - l['baseline']) > tolerance * max(1.0, abs(s['baseline']))),
+             ('forecast', lambda s, l: abs(s['forecast'] - l['forecast']) > tolerance * max(1.0, abs(s['forecast'])))]
+    for label, differs in order:
+        if differs(stored, live):
+            out.append(label)
+    return out
+
+
+def reconcile(stored, live):
+    """The difference of the two forecasts split into a baseline part and a multiplier part (exact:
+    F_s - F_l = (B_s - B_l) x M_s + B_l x (M_s - M_l))."""
+    b_s, b_l, m_s, m_l = stored['baseline'], live['baseline'], stored['multiplier'], live['multiplier']
+    return {'difference': stored['forecast'] - live['forecast'], 'baselinePart': (b_s - b_l) * m_s,
+            'multiplierPart': b_l * (m_s - m_l)}
+
+
+def side_text(title, side):
+    lines = [title,
+             f"  data end              : {side['dataEnd']}",
+             f"  occurrence ahead      : {side['target'][0]} to {side['target'][1]}; baseline projected {side['daysAhead']} days",
+             f"  recency reference     : {side['reference']} (half-life {side['halfLife']} days)",
+             f"  past occurrences      : {len(side['occurrences'])} used"]
+    for o in side['occurrences']:
+        lines.append(f"    {o['start']}{' to ' + o['end'] if o['end'] else ''}: value {o['value']:.4f} / baseline as of it {o['baseline']:.4f} = ratio "
+                     f"{o['ratio']:.4f}; weight {o['weight']:.4f}")
+    for o in side.get('leftOut', []):
+        lines.append(f"    {o['start']}{' to ' + o['end'] if o['end'] else ''}: left out ({o['why']})")
+    lines += [f"  multiplier            : {side['multiplier']:.6f} (effective n {side['effectiveN']:.2f})",
+              f"  projected baseline    : {side['baseline']:.6f} (current {side['current']:.6f}, slope {side['slope']})",
+              f"  forecast              : {side['baseline']:.6f} x {side['multiplier']:.6f} = {side['forecast']:.6f}"]
+    return lines
+
+
+def build_side(F, app, raw_history, df_daily, vm, profile, event_config, cutoff=None, reference=None):
+    """One side, made with nfit-forecast's own functions as the backfill (cutoff given) or the live path makes it."""
+    import pandas as pd
+    source_event = event_config.get('source_event', app.args.apply_seasonality)
+    timing = app.seasonality_config.get(source_event, event_config)
+    half_life = int(event_config.get('multiplier_half_life_days', 365))
+    daily = df_daily if cutoff is None else app.get_blinded_history_slice(df_daily, cutoff)
+    series = daily[(vm, profile)].dropna() if (vm, profile) in daily.columns else pd.Series(dtype=float)
+    data_end = pd.Timestamp(cutoff).strftime('%Y-%m-%d') if cutoff is not None else pd.Timestamp(series.index.max()).strftime('%Y-%m-%d')
+    start, end = F.next_occurrence_after(timing, data_end)
+    days = (pd.Timestamp(end) - pd.Timestamp(data_end)).days if end else None
+    lookup = (app._build_occurrence_peak_lookup(source_event, raw_history, cutoff_date=cutoff, quantity='profile')
+              if cutoff is not None else app._build_occurrence_peak_lookup(source_event, raw_history, quantity='profile'))
+    used, left = [], []
+    for occ in lookup.get((vm, profile), []):
+        base = app._baseline_as_of(series, pd.Timestamp(occ['occurrence_start']))
+        if base is None:
+            left.append({'start': str(occ['occurrence_start'])[:10], 'end': str(occ.get('occurrence_end') or '')[:10],
+                         'why': 'fewer than 14 days before it'})
+            continue
+        used.append({'start': str(occ['occurrence_start'])[:10], 'end': str(occ.get('occurrence_end') or '')[:10],
+                     'value': float(occ['peak_value']), 'baseline': float(base), 'ratio': float(occ['peak_value']) / float(base), 'occ': occ})
+    ref = pd.Timestamp(cutoff) if cutoff is not None else (reference or pd.Timestamp.today().normalize())
+    wm, eff_n, _ = app._compute_recency_weighted_multiplier([u['occ'] for u in used], [u['ratio'] for u in used], ref, half_life)
+    import numpy as np
+    lam = np.log(2.0) / max(half_life, 1)
+    raw = [float(np.exp(-lam * max(0.0, (ref - pd.Timestamp(u['occ']['occurrence_start'])).total_seconds() / 86400.0))) for u in used]
+    for u, w in zip(used, raw):
+        u['weight'] = w / sum(raw) if sum(raw) else float('nan')
+        u.pop('occ')
+    trend = app._forecast_baseline_trend(series, days)
+    if trend.get('forecast') is None or not used:
+        raise SystemExit(f"multiplier-trace: no multiplier forecast at {data_end} "
+                         f"({'no usable past occurrence' if not used else 'the baseline cannot be projected'})")
+    return {'dataEnd': data_end, 'target': (start, end), 'daysAhead': days, 'reference': ref.strftime('%Y-%m-%d'), 'halfLife': half_life,
+            'occurrences': used, 'leftOut': left, 'multiplier': float(wm), 'effectiveN': float(eff_n),
+            'baseline': float(trend['forecast']), 'current': float(trend['current']), 'slope': trend.get('slope'),
+            'forecast': float(trend['forecast']) * float(wm)}
+
+
+def stored_candidate(raw_history, event, vm, profile):
+    """(month, block meta, candidate) of the newest stored event_multiplier candidate of the pair, else (None, None, None)."""
+    for month in sorted(raw_history, reverse=True):
+        snap = ((raw_history[month] or {}).get('SeasonalEventSnapshots') or {}).get(event) or {}
+        block = snap.get('AdaptiveForecast') or {}
+        cand = (((block.get('candidates') or {}).get('event_multiplier') or {}).get(vm) or {}).get(profile)
+        if isinstance(cand, dict):
+            return month, block.get('_meta') or {}, cand
+    return None, None, None
+
+
+def main():
+    ap = argparse.ArgumentParser(description='The stored and live event-multiplier forecasts of one LPAR and profile, side by side (read-only).')
+    ap.add_argument('--vm', required=True, help='the LPAR, by its pseudonym (vm_xxxxxx)')
+    ap.add_argument('--profile', required=True)
+    ap.add_argument('--event', default='month-end-adaptive')
+    ap.add_argument('--work', default=str(REPO / '.private' / 'history-check-prod'), help='the kept work tree')
+    ap.add_argument('--origin', help="the stored candidate's data end (YYYY-MM-DD), where the kept history holds no candidate that "
+                                     "states one (a working copy's backfill may have made it)")
+    ap.add_argument('--stored-forecast', type=float, help='the stored forecast to check the recomputation against, where the kept '
+                                                         'history does not hold it')
+    a = ap.parse_args()
+
+    work = Path(a.work).resolve()
+    stage = next(iter(sorted((work / 'case' / 'stage').glob('*'))), None) if (work / 'case' / 'stage').is_dir() else None
+    if stage is None or not (work / 'case' / 'history' / stage.name).is_dir():
+        sys.exit('multiplier-trace: no kept work tree with history')
+    history = work / 'case' / 'history' / stage.name
+    secret = Path(os.environ.get('NFIT_REDACT_SECRET_FILE') or REPO / '.private' / 'redact.secret').expanduser()
+    if not secret.is_file():
+        sys.exit('multiplier-trace: the redaction secret was not found')
+    R = load_module(REPO / 'dev' / 'nfit-redact', 'nfit_multiplier_trace_redact')
+    redactor = R.Redactor({}, R.load_or_create_secret(secret))
+    held = fingerprint(history)
+
+    F = load_module(FORECAST, 'nfit_multiplier_trace_forecast')
+    captured = {}
+    F.NFitForecast.run = lambda self: captured.setdefault('app', self)
+    argv = sys.argv
+    sys.argv = ['nfit-forecast', '--nmondir', str(stage), '--seasonal-event', a.event, '--tournament']
+    try:
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            F.main()
+            app = captured['app']
+            app.script_dir = str(REPO)          # this repository's profile and seasonality files
+            app.seasonality_config = app._load_seasonality_config()
+            app.event_config = app.seasonality_config.get(a.event, {})
+            app._load_profile_config()
+            _, df_daily, _, _, _, raw_history = app.load_full_history_as_dataframe()
+    finally:
+        sys.argv = argv
+    event_config = app.seasonality_config.get(a.event, {})
+    names = {str(c[0]) for c in df_daily.columns}
+    vm = next((n for n in sorted(names) if redactor.pseudonym(n, 'vm') == a.vm), None)
+    if vm is None:
+        sys.exit(f'multiplier-trace: {a.vm} has no daily profile values in this history')
+
+    month, meta, cand = stored_candidate(raw_history, a.event, vm, a.profile)
+    origin = a.origin or (cand or {}).get('data_end')
+    if not origin:
+        sys.exit(f'multiplier-trace: the kept history holds no event_multiplier candidate of {a.vm} {a.profile} that states its '
+                 'data end; give --origin (and --stored-forecast)')
+    expected = a.stored_forecast if a.stored_forecast is not None else (cand or {}).get('forecast')
+    import pandas as pd
+    stored = build_side(F, app, raw_history, df_daily, vm, a.profile, event_config, cutoff=pd.to_datetime(origin))
+    live = build_side(F, app, raw_history, df_daily, vm, a.profile, event_config)
+    first = first_difference(stored, live)
+    parts = reconcile(stored, live)
+
+    lines = [f'Event-multiplier forecasts of {vm}, profile {a.profile}, event {a.event} (worked case finding F2)', '',
+             'Stored candidate',
+             (f"  in the kept history: month {month}; generated {meta.get('generated_on')}; model version {meta.get('model_version')}; "
+              f"forecast {cand.get('forecast')}; data end {cand.get('data_end')}; occurrence {cand.get('target_start')} to "
+              f"{cand.get('target_date')}; confidence {cand.get('confidence_label')}") if cand else
+             '  in the kept history: none (the run that stored it worked on a copy)',
+             f"  origin used: {origin}{' (given)' if a.origin else ''}; forecast checked against: {expected if expected is not None else 'nothing'}", '']
+    lines += side_text('A. Recomputed as the backfill makes it (at the stored data end)', stored) + ['']
+    lines += side_text("B. Recomputed as this run's live path makes it (at the history's data end)", live) + ['']
+    lines += ['Reconciliation',
+              f"  stored candidate reproduced: {'not checked' if expected is None else 'yes' if abs(stored['forecast'] - float(expected)) < 5e-5 else 'NO'}",
+              f"  first component that differs: {first or 'none'}",
+              f"  components that differ, in order: {', '.join(differences(stored, live)) or 'none'}",
+              f"  A - B = {parts['difference']:+.6f} = baseline part {parts['baselinePart']:+.6f} + multiplier part {parts['multiplierPart']:+.6f}"]
+    text = '\n'.join(lines) + '\n'
+
+    if fingerprint(history) != held:
+        sys.exit('multiplier-trace: the history CHANGED while it was read (it should not have); nothing written')
+    redacted = subprocess.run([sys.executable, str(REPO / 'dev' / 'nfit-redact')], input=text, capture_output=True, text=True)
+    if redacted.returncode != 0 or not redacted.stdout.strip():
+        sys.exit('multiplier-trace: dev/nfit-redact gave no output')
+    TARGET.parent.mkdir(parents=True, exist_ok=True)
+    TARGET.write_text(redacted.stdout)
+    audit = subprocess.run([sys.executable, str(REPO / 'dev' / 'nfit-redact'), '--audit', str(TARGET)], capture_output=True, text=True)
+    hits = re.search(r'total hits:\s*(\d+)', audit.stdout)
+    if audit.returncode != 0 or not hits or int(hits.group(1)):
+        TARGET.unlink()
+        sys.exit('multiplier-trace: the audit found a confidential term; the file was removed')
+    print(f'written: {TARGET.relative_to(REPO)}; first difference: {first or "none"}; history unchanged; audit clean')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
