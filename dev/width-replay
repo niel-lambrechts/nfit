@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/width-replay
+# PURPOSE  : Research (no sizing figure changes; read-only). For one LPAR of a
+#            staged system, counts the staged samples at or above candidate VP
+#            widths, so that a proposed VP reduction can be judged on how often
+#            and for how long the LPAR used that much, not on a percentile
+#            alone. For each candidate width W it reports the minutes at or
+#            above 90% of W ("approaching") and at or above W, the days and the
+#            longest unbroken episode, in all hours and in the profile hours,
+#            with what coincided in those minutes: the run queue, PhysB where
+#            staged, and the consumption of the LPAR's pool and of the frame.
+#            Also: the minutes above an entitlement (borrowing), the sampling
+#            interval, the gaps and the configuration states of the LPAR.
+#
+#            What it cannot show: bursts inside a sample, whether pool capacity
+#            will be there, or application latency after a reduction.
+# USAGE    : dev/width-replay --system sys_xxxxxx --vm vm_xxxxxx --widths 9,10,11,14
+#                             [--ec 6.00] [--hours online|all] [--no-weekends]
+#                             [--stage DIR] [--out FILE]
+# OUTPUT   : text (pseudonyms, counts and figures only), audited with
+#            dev/nfit-redact before the tool reports success.
+# ==============================================================================
+import argparse
+import csv
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+APPROACH = 0.90     # "approaching" a width: at or above this share of it
+ONLINE = (8 * 60, 17 * 60)   # nfit -online: 08:00 up to 17:00 of the sample's time
+
+
+def load_module(path: Path, name: str):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def number(cell):
+    try:
+        return float(cell)
+    except (TypeError, ValueError):
+        return None
+
+
+def percentile(values, p):
+    """Nearest-rank percentile of a sorted list."""
+    if not values:
+        return None
+    rank = max(1, int(-(-p / 100.0 * len(values) // 1)))
+    return values[min(rank, len(values)) - 1]
+
+
+class Tally:
+    """Samples at or above a level: count, days, longest unbroken episode, and what coincided."""
+
+    def __init__(self, level):
+        self.level, self.samples, self.days = level, 0, set()
+        self.longest, self._run, self._last = 0, 0, None
+        self.runq, self.busy_share, self.pool, self.frame = [], [], [], []
+
+    def add(self, when, step, physc, runq, physb, pool_sum, frame_sum):
+        if physc < self.level - 1e-9:
+            self._run, self._last = 0, None
+            return
+        self.samples += 1
+        self.days.add(when.date())
+        unbroken = self._last is not None and (when - self._last).total_seconds() <= 1.5 * step
+        self._run = self._run + 1 if unbroken else 1
+        self._last = when
+        self.longest = max(self.longest, self._run)
+        if runq is not None:
+            self.runq.append(runq)
+        if physb is not None and physc > 0:
+            self.busy_share.append(physb / physc)
+        self.pool.append(pool_sum)
+        self.frame.append(frame_sum)
+
+    def line(self, label, step_minutes):
+        def mid_max(values, fmt='%.2f'):
+            return 'not staged' if not values else (fmt + ' / ' + fmt) % (statistics.median(values), max(values))
+        if not self.samples:
+            return f'    {label:<34}: none'
+        return (f'    {label:<34}: {self.samples * step_minutes:.0f} min on {len(self.days)} day(s); longest episode '
+                f'{self.longest * step_minutes:.0f} min; run queue median/max {mid_max(self.runq)}; '
+                f'PhysB/PhysC median/max {mid_max(self.busy_share)}; pool PhysC median/max {mid_max(self.pool)}; '
+                f'frame PhysC median/max {mid_max(self.frame)}')
+
+
+def replay(rows, target, pool_of, widths, ec, hours, no_weekends):
+    """rows: iterable of (timestamp text, vm, PhysC, RunQ, PhysB) in timestamp order. Returns the result dict."""
+    levels = {}
+    for w in widths:
+        levels[('approach', w)] = APPROACH * w
+        levels[('at', w)] = float(w)
+    if ec is not None:
+        levels[('ec', ec)] = float(ec)
+    tallies = {scope: {k: Tally(v) for k, v in levels.items()} for scope in ('all', 'profile')}
+    stamps, values, profile_values = [], [], []
+    group_ts, group = None, []
+    target_pool = pool_of.get(target)
+
+    def flush():
+        mine = next((g for g in group if g[0] == target), None)
+        if mine is None or mine[1] is None:
+            return
+        when = dt.datetime.strptime(group_ts[:19], '%Y-%m-%d %H:%M:%S')
+        stamps.append(when)
+        frame_sum = sum(g[1] for g in group if g[1] is not None)
+        pool_sum = sum(g[1] for g in group if g[1] is not None and pool_of.get(g[0]) == target_pool)
+        values.append(mine[1])
+        minute = when.hour * 60 + when.minute
+        in_profile = (hours == 'all' or ONLINE[0] <= minute < ONLINE[1]) and not (no_weekends and when.weekday() >= 5)
+        if in_profile:
+            profile_values.append(mine[1])
+        pending.append((when, mine, pool_sum, frame_sum, in_profile))
+
+    pending = []
+    for ts, vm, physc, runq, physb in rows:
+        if ts != group_ts:
+            if group_ts is not None:
+                flush()
+            group_ts, group = ts, []
+        group.append((vm, physc, runq, physb))
+    if group_ts is not None:
+        flush()
+    deltas = sorted((b - a).total_seconds() for a, b in zip(stamps, stamps[1:]) if b > a)
+    step = statistics.median(deltas) if deltas else 60.0
+    for when, mine, pool_sum, frame_sum, in_profile in pending:
+        for scope in (('all', 'profile') if in_profile else ('all',)):
+            for tally in tallies[scope].values():
+                tally.add(when, step, mine[1], mine[2], mine[3], pool_sum, frame_sum)
+    gaps = [d for d in deltas if d > 2 * step]
+    return {'samples': len(stamps), 'first': stamps[0] if stamps else None, 'last': stamps[-1] if stamps else None,
+            'step': step, 'other_steps': sum(1 for d in deltas if abs(d - step) > 0.5 * step and d <= 2 * step),
+            'gaps': len(gaps), 'gap_minutes': sum(gaps) / 60.0, 'longest_gap': (max(gaps) / 60.0) if gaps else 0.0,
+            'values': sorted(values), 'profile_values': sorted(profile_values), 'tallies': tallies}
+
+
+def report(result, a, states_lines, pool_note):
+    step_minutes = result['step'] / 60.0
+    out = [f'Width replay: {a.vm} on {a.system}; candidate widths {a.widths}; profile hours: {a.hours}'
+           + (', weekends excluded' if a.no_weekends else ''),
+           f'  Samples       : {result["samples"]} from {result["first"]:%Y-%m-%d} to {result["last"]:%Y-%m-%d}; '
+           f'sampling interval {result["step"]:.0f} s (median); {result["other_steps"]} step(s) at another interval',
+           f'  Gaps          : {result["gaps"]} gap(s) longer than twice the interval, {result["gap_minutes"]:.0f} min in all, '
+           f'longest {result["longest_gap"]:.0f} min',
+           '  Configuration : ' + ('; '.join(states_lines) or 'no state recorded'),
+           f'  Pool and frame: {pool_note}']
+    for scope, label in (('all', 'All hours'), ('profile', 'Profile hours')):
+        values = result['values'] if scope == 'all' else result['profile_values']
+        if not values:
+            out.append(f'  {label}: no samples')
+            continue
+        out.append(f'  {label}: {len(values) * step_minutes / 60.0:.0f} h sampled; PhysC P50 {percentile(values, 50):.2f}, '
+                   f'P95 {percentile(values, 95):.2f}, P99 {percentile(values, 99):.2f}, P99.9 {percentile(values, 99.9):.2f}, '
+                   f'max {values[-1]:.2f}')
+        for (kind, level), tally in result['tallies'][scope].items():
+            name = (f'approaching {level} VPs (>= {APPROACH * level:.2f})' if kind == 'approach'
+                    else f'at or above {level} VPs' if kind == 'at' else f'above entitlement {level:.2f}')
+            out.append(tally.line(name, step_minutes))
+    out.append('  Limits: a sample is an average over its interval, so shorter bursts are not seen; consumption at the installed '
+               'width does not show the response time after a reduction; pool and frame sums are of the LPARs staged for '
+               'this frame, by each LPAR\'s latest recorded pool.')
+    return '\n'.join(out) + '\n'
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Samples at or above candidate VP widths for one LPAR (read-only).')
+    ap.add_argument('--system', required=True, help='sys_ pseudonym of the staged system')
+    ap.add_argument('--vm', required=True, help='vm_ pseudonym of the LPAR')
+    ap.add_argument('--widths', required=True, help='candidate VP widths, e.g. 9,10,11,14')
+    ap.add_argument('--ec', type=float, help='an entitlement: minutes above it are counted')
+    ap.add_argument('--hours', choices=('online', 'all'), default='all', help="profile hours ('online': 08:00-17:00)")
+    ap.add_argument('--no-weekends', action='store_true')
+    ap.add_argument('--stage', default=str(REPO / 'stage'))
+    ap.add_argument('--out', help='output file (default: tmp/width-replay/<system>-<vm>.txt)')
+    a = ap.parse_args()
+    widths = sorted({int(w) for w in a.widths.split(',') if w.strip()})
+
+    R = load_module(REPO / 'dev' / 'nfit-redact', 'nfit_width_replay_redact')
+    secret_file = REPO / '.private' / 'redact.secret'
+    if not secret_file.is_file():
+        sys.exit('width-replay: the redaction secret was not found')
+    redactor = R.Redactor({}, R.load_or_create_secret(secret_file))
+    stage = Path(a.stage)
+    system = next((p for p in sorted(stage.iterdir()) if p.is_dir() and redactor.pseudonym(p.name, 'sys') == a.system), None) \
+        if stage.is_dir() else None
+    if system is None:
+        sys.exit('width-replay: no staged system with that pseudonym')
+    states = json.loads((system / '.nfit.cache.states').read_text(encoding='utf-8'))
+    target = next((vm for vm in sorted(states) if redactor.pseudonym(vm, 'vm') == a.vm), None)
+    if target is None:
+        sys.exit('width-replay: no LPAR with that pseudonym on the system')
+
+    def latest(vm):
+        spans = states.get(vm) or []
+        return (max(spans, key=lambda s: s.get('end_epoch') or 0).get('metadata') or {}) if spans else {}
+    pool_of = {vm: latest(vm).get('pool_id') for vm in states}
+    states_lines = []
+    for span in sorted(states.get(target) or [], key=lambda s: s.get('start_epoch') or 0):
+        m = span.get('metadata') or {}
+        day = lambda e: dt.datetime.utcfromtimestamp(e).strftime('%Y-%m-%d') if e else '?'
+        states_lines.append(f'{day(span.get("start_epoch"))} to {day(span.get("end_epoch"))}: EC {m.get("entitlement")}, '
+                            f'{m.get("virtual_cpus")} VPs, SMT {m.get("smt")}, {"capped" if str(m.get("capped")) in ("1", "True", "true") else "uncapped"}, '
+                            f'pool {m.get("pool_id")} (maximum {m.get("pool_cpu")})')
+    members = sum(1 for vm, pool in pool_of.items() if pool == pool_of.get(target))
+    pool_note = (f'pool {pool_of.get(target)} with {members} staged LPAR(s) by latest state, frame with {len(states)}; sums are PhysC of '
+                 'the LPARs sampled at the same timestamp (consumption, not spare capacity)')
+
+    def rows():
+        with open(system / '.nfit.cache.data', encoding='utf-8', newline='') as fh:
+            reader = csv.reader(fh)
+            header = next(reader)
+            at = {name: header.index(name) for name in ('Timestamp', 'VMName', 'PhysC', 'RunQ')}
+            busy = header.index('PhysB') if 'PhysB' in header else None
+            for row in reader:
+                if len(row) <= at['RunQ']:
+                    continue
+                yield (row[at['Timestamp']], row[at['VMName']], number(row[at['PhysC']]), number(row[at['RunQ']]),
+                       number(row[busy]) if busy is not None and len(row) > busy else None)
+
+    result = replay(rows(), target, pool_of, widths, a.ec, a.hours, a.no_weekends)
+    if not result['samples']:
+        sys.exit('width-replay: the LPAR has no samples')
+    text = report(result, a, states_lines, pool_note)
+    out = Path(a.out) if a.out else REPO / 'tmp' / 'width-replay' / f'{a.system}-{a.vm}.txt'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding='utf-8')
+    audit = subprocess.run([str(REPO / 'dev' / 'nfit-redact'), '--audit', str(out)], capture_output=True, text=True)
+    if audit.returncode != 0:
+        out.unlink()
+        sys.exit('width-replay: the redaction audit found identifiers; nothing was kept\n' + audit.stdout[-400:])
+    print(f'written: {out} (redaction audit clean)')
+
+
+if __name__ == '__main__':
+    main()
