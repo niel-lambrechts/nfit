@@ -113,9 +113,12 @@ class VpTargetTest(unittest.TestCase):
 
     def test_a_genuine_block_still_holds(self):
         p = self.sized('nearfull')
-        self.assertEqual((p['recommendedVPs'], p['currentCycle']['VPs']), (7, 8))  # the peak needs 7; the 8 installed are kept this cycle
+        # Peak-throughput protection asks for 7 VPs (92% of the 7.60-core peak). The LPAR held 7.60 cores for thirty
+        # minutes every day: recurring served work, which takes no retention factor, asks for the 8 installed.
+        self.assertEqual((p['recommendedVPs'], p['currentCycle']['VPs']), (8, 8))
+        self.assertEqual((p['episodeWitness']['vps'], p['episodeWitness']['raisedTarget'], p['episodeWitness']['withoutWitness']['VPs']), (8, True, 7))
         record = self.members['nearfull']['profiles']['G3-95W15']['widthAboveRange']
-        self.assertEqual((record['state'], record['target'], record['reductionSafety']), ('targetAboveUsualRange', 7, 'BLOCK'))
+        self.assertEqual((record['state'], record['target'], record['reductionSafety']), ('targetAboveUsualRange', 8, 'BLOCK'))
         # and the hold names its real cause: the peak is near what the LPAR can reach today
         self.assertRegex(record['reductionSafetyReasons'], r'credible peak is 9\d% of current reachable capacity \(BLOCK at 90%\)')
         self.assertNotIn('strategic guarantee invariant failed', record['reductionSafetyReasons'])

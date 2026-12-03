@@ -21,7 +21,7 @@ close $fh;
 
 my $code = '';
 for my $name (qw(_episode_class _episode_admits _episode_new _episode_add _episode_expected _episode_result _episode_above
-                 _episode_evidence_before_sizing _episode_for))
+                 _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -31,7 +31,7 @@ my ($width) = $src =~ /^(our %WIDTH_EVIDENCE_RULE = \(.*?\);)/ms or die "WIDTH_E
 
 my $harness = qq{
 package UUT;
-use List::Util qw(min max);
+use List::Util qw(min max sum0 uniq);
 use JSON::PP;
 $rule
 $width
@@ -135,24 +135,50 @@ sub accumulate
             printf {$out} "%s %02d:%02d:05,lpar-a,%.2f,1\n", $date, int($m / 60), $m % 60, 0.3 if ($m == 600);      # an earlier reading of the same minute
             printf {$out} "%s %02d:%02d:35,lpar-a,%.2f,1\n", $date, int($m / 60), $m % 60, $a;
             printf {$out} "%s %02d:%02d:20,lpar-b,%.2f,1\n", $date, int($m / 60), $m % 60, 0.2;
+            # lpar-d: eight minutes at 6.5 from 11:00 on two days (online hours); twenty at 3.2 from 20:00 on two days (batch hours).
+            my $dv = (($d == 3 || $d == 10) && $m >= 660 && $m < 668) ? 6.5 : (($d == 4 || $d == 11) && $m >= 1200 && $m < 1220) ? 3.2 : 0.3;
+            printf {$out} "%s %02d:%02d:40,lpar-d,%.2f,1\n", $date, int($m / 60), $m % 60, $dv;
+            # lpar-e: 9.6 from 10:00 for twenty minutes on two days, but for one reading of 0.5 at 10:10.
+            my $ev = (($d == 2 || $d == 9) && $m >= 600 && $m < 620) ? ($m == 610 ? 0.5 : 9.6) : 0.4;
+            printf {$out} "%s %02d:%02d:45,lpar-e,%.2f,1\n", $date, int($m / 60), $m % 60, $ev;
         }
     }
     close $out;
     $UUT::STATES = { map { $_ => [ { start_epoch => $day0 * 86400, end_epoch => ($day0 + 40) * 86400 - 1,
-                                     metadata => { capped => ($_ eq 'lpar-c' ? 1 : 0), virtual_cpus => 20 } } ] } qw(lpar-a lpar-b lpar-c) };
+                                     metadata => { capped => ($_ eq 'lpar-c' ? 1 : 0), virtual_cpus => 20 } } ] } qw(lpar-a lpar-b lpar-c lpar-d lpar-e) };
     $UUT::SYSTEM_CPU_CADENCE = 60;
     my ($from, $to) = (Stamp->new($day0 * 86400), Stamp->new(($day0 + 39) * 86400));
-    my $seconds = UUT::_episode_evidence_before_sizing($dir, $from, $to, [qw(lpar-a lpar-b lpar-c)], [ 'none|0', 'online|1', 'batch|0' ]);
+    my $seconds = UUT::_episode_evidence_before_sizing($dir, $from, $to, [qw(lpar-a lpar-b lpar-c lpar-d lpar-e)], { 'none|0' => [ 5, 15 ], 'online|1' => [15], 'batch|0' => [15] });
     ok(defined $seconds, 'the pass ran');
     my $a = UUT::_episode_for('lpar-a', '-p 95 -w 15 -online -no-weekends');
     is_deeply([ $a->{status}, $a->{level}, $a->{vps}, $a->{stateDays} ], [ 'assessed', 9.6, 10, 40 ], 'the witness of the online profile: the last reading of each minute');
     cmp_ok($a->{coverage}, '>=', 0.99, 'every online weekday minute was sampled');
     is(UUT::_episode_for('lpar-a', '-p 95 -w 15')->{vps}, 10, 'the same in all hours');
     ok(!defined UUT::_episode_for('lpar-a', '-p 95 -batch')->{vps}, 'no episode in the batch hours');
+    is_deeply([ map { UUT::_episode_minutes_for($_) } 1, 2, 3, 4, undef ], [ 5, 10, 15, 30, 15 ], 'P and tier 1: 5 minutes; tier 2: 10; tier 3: 15; tier 4: 30');
+    is_deeply([ map { UUT::_episode_tier_of_profile($_) } qw(P-99W1 G1-99W5 O2-98W10 B3-95W15 G4-90W15 Custom) ], [ 1, 1, 2, 3, 4, 3 ], 'the tier of a profile, from its name');
+    is_deeply(UUT::_episode_needs([ { name => 'P-99W1', flags => '-p 99.75 -w 1' }, { name => 'G3-95W15', flags => '-p 95 -w 15' },
+                                    { name => 'O3-95W15', flags => '-p 95 -online -no-weekends' }, { name => 'O2-98W10', flags => '-p 98 -online -no-weekends' },
+                                    { name => 'B4-90W15', flags => '-p 90 -batch' } ]),
+              { 'none|0' => [ 5, 15 ], 'online|1' => [ 10, 15 ], 'batch|0' => [30] }, 'only the calendars and lengths in use are followed');
+    ok(!defined UUT::_episode_for('lpar-a', '-p 90 -w 15', 4), 'a length the pass was not asked for gives no witness');
+    # A reading at or below one core does not reach the accumulators: it must still end the episode and count as sampled.
+    my $e15 = UUT::_episode_for('lpar-e', '-p 95 -w 15', 3);
+    ok($e15->{status} eq 'assessed' && !defined $e15->{vps}, 'twenty minutes with one low reading in the middle are not fifteen consecutive minutes');
+    is(UUT::_episode_for('lpar-e', '-p 99 -w 5', 1)->{vps}, 10, 'the nine minutes on either side of it are a five-minute episode');
+    cmp_ok($e15->{coverage}, '>=', 0.99, 'the low readings count towards the coverage');
+    is($e15->{sampledMinutes}, 40 * 1440, 'every minute of the forty days was sampled');
+    is(UUT::_episode_for('lpar-b', '-p 95 -w 15', 3)->{sampledMinutes}, 40 * 1440, 'as for an LPAR that never rose above one core');
+    is_deeply([ @{ UUT::_episode_for('lpar-a', '-p 99 -w 5', 1) }{qw(minutes level vps)} ], [ 5, 9.6, 10 ], 'tier 1: the 5-minute level of the same readings');
+    is_deeply([ @{ UUT::_episode_for('lpar-d', '-p 99 -w 5', 1) }{qw(minutes vps)} ], [ 5, 7 ], 'eight minutes on two days set the width of a tier 1 profile');
+    is(UUT::_episode_for('lpar-d', '-p 95 -w 15', 3)->{vps}, 4, 'a tier 3 profile over all hours is set by the twenty-minute episode, not the eight-minute one');
+    is(UUT::_episode_for('lpar-d', '-p 95 -w 15 -batch', 3)->{vps}, 4, 'a batch profile is judged on its own hours: twenty minutes from 20:00 on two days');
+    ok(!defined UUT::_episode_for('lpar-d', '-p 95 -w 15 -online -no-weekends', 3)->{vps}, 'which an online profile does not see');
+    cmp_ok(UUT::_episode_for('lpar-d', '-p 95 -w 15 -batch', 3)->{coverage}, '>=', 0.99, 'the coverage of a calendar is counted from every reading, low ones included');
     ok(!defined UUT::_episode_for('lpar-b', '-p 95 -w 15')->{vps}, 'a quiet LPAR has no witness');
     ok(!defined UUT::_episode_for('lpar-c', '-p 95 -w 15'), 'a capped LPAR is not followed');
     $UUT::SYSTEM_CPU_CADENCE = 300;
-    ok(!defined UUT::_episode_evidence_before_sizing($dir, $from, $to, [qw(lpar-a)], ['none|0']), 'five-minute samples are not assessed');
+    ok(!defined UUT::_episode_evidence_before_sizing($dir, $from, $to, [qw(lpar-a)], { 'none|0' => [15] }), 'five-minute samples are not assessed');
     is($UUT::EPISODE_WIDTH{''}{status}, 'cadence', 'and the reason is kept');
 }
 

@@ -504,6 +504,29 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
     check('borrowing inside the tier limit holds nothing', $r, Ent => 0.40, VP => 2, Status => 'APPLY', Binding => []);
     cmp_ok(abs($r->{Episode}{Share} - 0.3875), '<', 0.001, '0.62 processors are 39% of the room');
     unlike(UUT::_current_cycle_action_text($r, 1.00, 2, 0), qr/conditional|kept at/, 'and the action adds nothing');
+    # 8.00 on 19 VPs whose VP reduction is held for workload pressure; without the witness 5.80 on 7 VPs, this cycle
+    # 5.80 on 19. The witness: 10.14 cores, target 11 VPs, floor 1.73. At 19 VPs the level borrows 49% of the room,
+    # inside the tier limit, but the further cut is not taken on unsupported borrowing while the pressure block stands.
+    %ep = (level => 10.14, budget => 0.60, pool => 43, pressure_block => 1, reference => { TargetEnt => 5.80, TargetVP => 7, StepVP => 19, FloorOwn => 1.73 });
+    my %pressured = (target_ent => 1.73, target_vp => 11, step_vp => 19, current_ent => 8.00, current_vp => 19, tier_floor => $floor->(6.51), floor_own => 1.73);
+    $r = pair(%pressured, episode => \%ep);
+    check('under a workload-pressure block the cut the witness brings is kept back', $r, Ent => 5.80, VP => 19, Binding => ['EPISODE_BORROWING']);
+    ok($r->{Episode}{PressureBlock} && $r->{Episode}{Without} == 1.73, 'the record says why');
+    like(UUT::_current_cycle_action_text($r, 8.00, 19, 5),
+         qr/Entitlement kept at 5\.80 this cycle: the VP reduction is held for workload pressure, and this LPAR held 10\.14 cores \(recurring served work\); 1\.73 on 19 VPs would borrow 8\.41 processors there, and that borrowing is not established\./,
+         'and the action states it once');
+    # The same LPAR without the pressure block: the pair meets its tier limit and the cut goes ahead.
+    $r = pair(%pressured, episode => { %ep, pressure_block => 0 });
+    check('without the block the cut within the tier limit proceeds', $r, Ent => 1.73, VP => 19, Binding => []);
+    cmp_ok(abs($r->{Episode}{Share} - 0.487), '<', 0.001, '8.41 processors are 49% of the room at 19 VPs');
+    # The ordinary cut is preserved under the block: only what the witness added is kept back.
+    isnt(pair(%pressured, episode => \%ep)->{Ent}, 8.00, 'the cut to 5.80 that stood without the witness is not undone');
+    is_deeply(UUT::_profile_episode_terms({ EpisodeWitnessBinding => 1, DispatchBudgetFraction => 0.60, EpisodeReference => { TargetEnt => 5.80 } }, { pool_cpu => 43 },
+                  { EpisodeWitness => { level => 10.14 }, ReductionSafetyState => 'BLOCK', ReductionSafetyReasons => 'material RunQ/workload pressure is present' })->{pressure_block},
+              1, 'the block is read from the reduction-safety state of the sizing');
+    is(UUT::_profile_episode_terms({ EpisodeWitnessBinding => 1, DispatchBudgetFraction => 0.60, EpisodeReference => { TargetEnt => 5.80 } }, { pool_cpu => 43 },
+           { EpisodeWitness => { level => 10.14 }, ReductionSafetyState => 'BLOCK', ReductionSafetyReasons => 'credible peak is 79% of current reachable capacity' })->{pressure_block},
+       0, 'a block for another reason is not a pressure block');
     # A quiet wide LPAR: no witness, no terms, the reduction as before.
     $r = pair(target_ent => 0.17, target_vp => 1, step_vp => 4, current_ent => 4.00, current_vp => 8, tier_floor => $floor->(0.20), episode => undef);
     ok(!exists $r->{Episode} && $r->{VP} == 4, 'a quiet wide LPAR is reduced as before');
@@ -511,7 +534,7 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
     my %dbg = (EpisodeWitnessBinding => 1, DispatchBudgetFraction => 0.60, EpisodeReference => { TargetEnt => 4.40, TargetVP => 5, StepVP => 10 });
     my %explain = (EpisodeWitness => { level => 9.53, vps => 10 });
     is_deeply(UUT::_profile_episode_terms(\%dbg, { pool_cpu => 70 }, \%explain),
-              { level => 9.53, budget => 0.60, pool => 70, reference => $dbg{EpisodeReference} }, 'the terms of the check');
+              { level => 9.53, budget => 0.60, pool => 70, pressure_block => 0, reference => $dbg{EpisodeReference} }, 'the terms of the check');
     is(UUT::_profile_episode_terms({ %dbg, EpisodeWitnessBinding => 0 }, { pool_cpu => 70 }, \%explain), undef, 'none where the witness did not raise the target');
 }
 
