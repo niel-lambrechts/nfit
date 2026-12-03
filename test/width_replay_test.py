@@ -35,43 +35,58 @@ def _rows():
         physc = 9.5 if dt.time(9, 0) <= when.time() < dt.time(9, 5) else 11.0 if when.time() == dt.time(12, 0) else 2.0
         ts = when.strftime('%Y-%m-%d %H:%M:%S')
         yield (ts, 'a', physc, physc * 4, physc * 0.8)
-        yield (ts, 'b', 1.0, 1.0, None)
+        yield ((when + dt.timedelta(seconds=20)).strftime('%Y-%m-%d %H:%M:%S'), 'b', 1.0, 1.0, None)   # another second of the minute
         yield (ts, 'c', 3.0, 1.0, None)
 
 
 class WidthReplay(unittest.TestCase):
-    def test_minutes_days_and_episodes_at_each_width(self):
+    def test_minutes_above_a_width_and_at_its_boundary_are_counted_apart(self):
         tool = _load()
         r = tool.replay(_rows(), 'a', {'a': 9, 'b': 9, 'c': 0}, [10, 11], 6.0, 'online', True)
-        self.assertEqual((r['samples'], r['step'], r['gaps'], r['gap_minutes']), (570, 60.0, 1, 31.0))
+        self.assertEqual((r['minutes'], r['gaps'], r['gap_minutes']), (570, 1, 31.0))
         t = r['tallies']['all']
-        self.assertEqual((t[('approach', 10)].samples, t[('approach', 10)].longest), (6, 5), '9.5 for five minutes and 11.0 once')
-        self.assertEqual((t[('at', 10)].samples, t[('at', 11)].samples, t[('approach', 11)].samples), (1, 1, 1))
-        self.assertEqual(t[('ec', 6.0)].samples, 6, 'minutes above the entitlement')
-        self.assertEqual(len(t[('approach', 10)].days), 1)
-        self.assertEqual(max(t[('approach', 10)].pool), 12.0, 'the pool sum is of the LPARs of the same pool at that minute')
-        self.assertEqual(max(t[('approach', 10)].frame), 15.0)
-        self.assertAlmostEqual(max(t[('approach', 10)].busy_share), 0.8)
-        self.assertEqual(max(t[('approach', 10)].runq), 44.0)
+        self.assertEqual((t[('above', 10)].minutes, t[('above', 10)].longest), (1, 1), '11.0 once is above 10 VPs')
+        self.assertEqual((t[('boundary', 10)].minutes, t[('boundary', 10)].longest), (5, 5), '9.5 for five minutes is at the boundary')
+        self.assertEqual((t[('above', 11)].minutes, t[('boundary', 11)].minutes), (0, 1), '11.0 is at the boundary of 11, not above it')
+        self.assertAlmostEqual(t[('above', 10)].core_minutes, 1.0)
+        self.assertEqual(t[('ec', 6.0)].minutes, 6, 'minutes above the entitlement')
+        self.assertAlmostEqual(t[('ec', 6.0)].core_minutes, 5 * 3.5 + 5.0)
+        self.assertEqual(sorted(e[0] for e in t[('ec', 6.0)].episodes), [1, 5], 'two episodes, of 5 minutes and of 1')
+        self.assertEqual(max(t[('boundary', 10)].pool), 10.5, 'the pool sum takes the LPARs of the pool in the same minute')
+        self.assertEqual(max(t[('boundary', 10)].frame), 13.5)
+        self.assertEqual(set(t[('boundary', 10)].coverage), {2})
+        self.assertAlmostEqual(max(t[('boundary', 10)].busy_share), 0.8)
         self.assertEqual(len(r['profile_values']), 510, '08:00 up to 17:00 less the gap')
-        self.assertEqual(r['tallies']['profile'][('approach', 10)].samples, 6)
+        self.assertEqual(r['tallies']['profile'][('boundary', 10)].minutes, 5)
 
     def test_weekends_and_hours_outside_the_profile_are_left_out(self):
         tool = _load()
         saturday = [(ts.replace('2026-10-05', '2026-10-03'), vm, c, q, b) for ts, vm, c, q, b in _rows()]
         r = tool.replay(saturday, 'a', {'a': 9}, [10], None, 'online', True)
-        self.assertEqual((len(r['profile_values']), r['tallies']['profile'][('approach', 10)].samples), (0, 0))
-        self.assertEqual(r['tallies']['all'][('approach', 10)].samples, 6)
+        self.assertEqual((len(r['profile_values']), r['tallies']['profile'][('boundary', 10)].minutes), (0, 0))
+        self.assertEqual(r['tallies']['all'][('boundary', 10)].minutes, 5)
+
+    def test_one_reading_per_lpar_per_minute(self):
+        tool = _load()
+        rows = [('2026-10-05 09:00:05', 'a', 2.0, 1.0, None), ('2026-10-05 09:00:35', 'a', 12.0, 1.0, None),
+                ('2026-10-05 09:00:50', 'b', 1.0, 1.0, None), ('2026-10-05 09:01:05', 'a', 2.0, 1.0, None)]
+        r = tool.replay(rows, 'a', {'a': 9, 'b': 9}, [10], None, 'all', False)
+        self.assertEqual((r['minutes'], r['tallies']['all'][('above', 10)].minutes), (2, 1), 'the last reading of the minute stands')
+        self.assertEqual(r['tallies']['all'][('above', 10)].pool, [13.0])
 
     def test_the_report_names_only_what_it_was_given(self):
         tool = _load()
         r = tool.replay(_rows(), 'a', {'a': 9, 'b': 9, 'c': 0}, [10], 6.0, 'online', True)
         a = argparse.Namespace(vm='vm_aaaaaa', system='sys_bbbbbb', widths='10', hours='online', no_weekends=True)
-        text = tool.report(r, a, ['2026-10-01 to 2026-10-31: EC 6.0, 20 VPs'], 'pool 9 with 2 staged LPAR(s)')
-        self.assertIn('approaching 10 VPs (>= 9.00)', text)
-        self.assertIn('6 min on 1 day(s); longest episode 5 min', text)
-        self.assertIn('1 gap(s) longer than twice the interval, 31 min in all', text)
-        self.assertIn('above entitlement 6.00', text)
+        text = tool.report(r, a, ['2026-10-01 to 2026-10-31: EC 6.0, 20 VPs'], 'pool 9 with 2 staged LPAR(s)', ['data 10 bytes'])
+        self.assertIn('Effective dates: 2026-10-05 to 2026-10-05; 570 sampled minute(s)', text)
+        self.assertIn('Capture        : data 10 bytes', text)
+        self.assertIn('above 10 VPs (> 10.00)', text)
+        self.assertIn('at the boundary of 10 VPs (9.00-10.00)', text)
+        self.assertIn('5 min on 1 day(s); longest episode 5 min', text)
+        self.assertIn('episodes >= 5 min: 1 on 1 day(s); >= 10 min: 0 on 0 day(s)', text)
+        self.assertIn('core-minutes above it', text)
+        self.assertIn('partial consumption', text)
 
 
 if __name__ == '__main__':
