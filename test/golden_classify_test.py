@@ -270,6 +270,22 @@ class FigureCompare(unittest.TestCase):
         plain = {'planningProfile': 'P', 'profiles': {'P': {'currentCycle': {'binding': []}}}}
         self.assertFalse(golden.compare_figures(old, new, {'members': {'x': plain}}, since)['material'][0]['explained'])
 
+    def test_a_lower_entitlement_is_the_witness_s_only_where_the_plan_shows_it(self):
+        golden = _load_golden()
+        since = self._since(golden, 'recurring served work', 'entitlement at the wider target')
+        old = self.OLD_HEAD + 'x,P,6.00,20,1.90,10,Reduce.,1.90\n'
+        new = self.NEW_HEAD + 'x,P,6.00,20,0.43,10,0.43,10,Reduce.,0.43,10\n'
+
+        def member(without):
+            return {'planningProfile': 'P', 'profiles': {'P': {'entitlement': 0.43, 'recommendedVPs': 10, 'currentCycle': {'binding': []},
+                    'episodeWitness': {'raisedTarget': True, 'withoutWitness': {'entitlement': without, 'VPs': 5}}}}}
+        m = golden.compare_figures(old, new, {'members': {'x': member(1.90)}}, since)['material'][0]
+        self.assertTrue(m['explained'], m)
+        self.assertIn('entitlement at the wider target of recurring served work', m['rules'])
+        m = golden.compare_figures(old, new, {'members': {'x': member(0.43)}}, since)['material'][0]
+        self.assertEqual((m['explained'], m['uncovered']), (False, ['cycleEC', 'targetEC']),
+                         'without the witness the entitlement was the same: the fall has another cause')
+
     def test_runs_are_kept_and_read_back_and_historic_rows_checked(self):
         golden = _load_golden()
         with tempfile.TemporaryDirectory() as tmp:
