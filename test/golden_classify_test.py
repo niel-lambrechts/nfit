@@ -258,6 +258,18 @@ class FigureCompare(unittest.TestCase):
         m = golden.compare_figures(old, held, {'members': {'x': member}}, since)['material'][0]
         self.assertFalse(m['explained'], 'an entitlement that does not rise this cycle does not wait for the pool')
 
+    def test_a_vios_pair_explains_the_review_it_states_or_withdraws(self):
+        golden = _load_golden()
+        since = self._since(golden, 'VIOS pair sizing')
+        old = self.OLD_HEAD + 'x,P,6.00,8,7.85,8,Raise entitlement 6.00 to 7.85. Review a VP increase to 9 (combined VIOS width).,3.30\n'
+        new = self.NEW_HEAD + 'x,P,6.00,8,4.55,6,4.55,5,Reduce entitlement 6.00 to 4.55 and VPs 8 to 6.,3.30,4\n'
+        member = {'planningProfile': 'P', 'role': {'type': 'viosPair'}, 'profiles': {'P': {'currentCycle': {'binding': []}}}}
+        m = golden.compare_figures(old, new, {'members': {'x': member}}, since)['material'][0]
+        self.assertIn('modifiers review -> none', m['changes'])
+        self.assertTrue(m['explained'], m)
+        plain = {'planningProfile': 'P', 'profiles': {'P': {'currentCycle': {'binding': []}}}}
+        self.assertFalse(golden.compare_figures(old, new, {'members': {'x': plain}}, since)['material'][0]['explained'])
+
     def test_runs_are_kept_and_read_back_and_historic_rows_checked(self):
         golden = _load_golden()
         with tempfile.TemporaryDirectory() as tmp:

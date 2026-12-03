@@ -102,5 +102,24 @@ class Assess(unittest.TestCase):
         self.assertEqual(impact.tier_floor(None, 0.60, 9), 0.0)
 
 
+class Resolved(unittest.TestCase):
+    def test_the_rows_the_sizer_resolved(self):
+        impact = _load('width-impact')
+        members = {'a': {'planningProfile': 'P', 'installedEntitlement': 6.0, 'installedVPs': 20, 'profiles': {'P': {
+            'entitlement': 0.93, 'recommendedVPs': 10,
+            'episodeWitness': {'status': 'assessed', 'level': 9.53, 'vps': 10, 'raisedTarget': True, 'aboveTarget': {'minutes': 39, 'days': 4},
+                               'withoutWitness': {'entitlement': 4.40, 'VPs': 5}},
+            'currentCycle': {'entitlement': 4.40, 'VPs': 10, 'binding': ['EPISODE_BORROWING'],
+                             'episodeBorrowing': {'borrowed': 5.13, 'share': 0.916, 'budget': 0.6, 'without': 0.93, 'targetBorrowed': 8.6, 'targetShare': 0.948}}}}},
+                   'q': {'planningProfile': 'P', 'installedEntitlement': 4.0, 'installedVPs': 8, 'profiles': {'P': {
+                       'entitlement': 0.2, 'recommendedVPs': 1, 'episodeWitness': {'status': 'assessed', 'raisedTarget': False}, 'currentCycle': {}}}}}
+        text = impact.resolved(members, lambda vm: 'vm_' + vm * 6)
+        self.assertIn('Rows with a witness assessed: 2; insufficient coverage: 0; VP targets raised: 1; entitlement targets lower than without the witness: 1; '
+                      'cuts kept back this cycle: 1; targets conditional on borrowing: 1', text)
+        self.assertIn('vm_aaaaaa     6.00/20 |     4.40/5 ->    0.93/10 |    4.40/10 | level 9.53', text)
+        self.assertIn('CUT KEPT BACK from 0.93; target conditional; left above target 39 min on 4 d', text)
+        self.assertNotIn('vm_qqqqqq', text)
+
+
 if __name__ == '__main__':
     unittest.main()
