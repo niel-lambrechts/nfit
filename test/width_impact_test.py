@@ -102,6 +102,39 @@ class Assess(unittest.TestCase):
         self.assertEqual(impact.tier_floor(None, 0.60, 9), 0.0)
 
 
+class Policy(unittest.TestCase):
+    def test_durations_are_compared_by_class_tier_and_calendar(self):
+        impact, tool = _load('width-impact'), _load('width-replay')
+        self.assertEqual((impact.profile_family('O3-95W15'), impact.profile_family('P-99W1'), impact.profile_family('B1-99W5')),
+                         (('O', '3'), ('P', ''), ('B', '1')))
+        member = {'planningProfile': 'O3-95W15', 'installedEntitlement': 6.0, 'installedVPs': 20,
+                  'profiles': {'O3-95W15': {'entitlement': 4.40, 'recommendedVPs': 5, 'guarantee': {'demand': 4.74, 'budget': 0.60, 'withheld': False},
+                                            'tierFloor': {'own': 0.92, 'floor': 4.35, 'withheld': False},
+                                            'currentCycle': {'entitlement': 4.40, 'VPs': 10, 'binding': []}}}}
+        # Eight minutes at 12.0 and twenty at 9.6 on two days each; forty at 6.5 on two days.
+        minutes, values = [], []
+        for d in range(40):
+            for i in range(1440):
+                minutes.append((100 + d) * 1440 + i)
+                values.append(12.0 if d in (3, 17) and 600 <= i < 608 else 9.6 if d in (4, 18) and 600 <= i < 620
+                              else 6.5 if d in (5, 19) and 600 <= i < 640 else 1.0)
+        state = {'start_epoch': 100 * 86400, 'end_epoch': 140 * 86400}
+        by_duration = {n: {'vm_aaaaaa': impact.assess(member, (minutes, values), state, lambda m: True, tool, n, 2)} for n in impact.SENSITIVITY}
+        self.assertEqual([by_duration[n]['vm_aaaaaa']['witness'] for n in (5, 15, 30)], [12, 10, 7])
+        r15 = by_duration[15]['vm_aaaaaa']
+        self.assertEqual((r15['proposedTarget'], r15['held'], r15['proposedCycle']), ((0.92, 10), True, (4.40, 10)),
+                         'the cut the witness brings is kept back at the pair of this cycle')
+        self.assertAlmostEqual(r15['coreMinutesLeft'], 16 * 2.0, places=3)
+        text = impact.policy_report('sys_aaaaaa', 'decay-states', by_duration, {'vm_aaaaaa': ('O', '3', 'online 08:00-17:00, weekdays')},
+                                    {'vm_aaaaaa': 'default tier 3'}, set(), 2, 3.0)
+        self.assertIn('O     3    online 08:00-17:00, weekdays', text)
+        self.assertIn('(too few rows to judge)', text)
+        self.assertIn('15 min: level 9.60 -> 10 VPs; target 0.92/10, cycle 4.40/10 (cut kept back); left 16 (2 d; 8; 32)', text)
+        self.assertIn(' 5 min: level 12.00 -> 12 VPs', text)
+        self.assertIn('30 min: level 6.50 -> 7 VPs', text)
+        self.assertNotIn('WARNING', text)
+
+
 class Resolved(unittest.TestCase):
     def test_the_rows_the_sizer_resolved(self):
         impact = _load('width-impact')
