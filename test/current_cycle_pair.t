@@ -20,7 +20,7 @@ close $fh;
 
 my $code = '';
 for my $name (qw(_resolve_current_cycle_pair _ceil_ratio _current_cycle_action_text _cycle_entitlement_parts_text _coarse_note_text _coarse_review_text
-                 _coarse_review_advisories _coarse_review_action _current_cycle_pair_from_results _profile_tier_floor _profile_floor_own _tier_guarantee_floor))
+                 _coarse_review_advisories _coarse_review_action _current_cycle_pair_from_results _profile_tier_floor _profile_floor_own _profile_episode_terms _tier_guarantee_floor))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -467,6 +467,52 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
     ok((grep { $_ eq 'POOL_SIZE' } @{ $r->{Binding} }) && !(grep { $_ eq 'CYCLE_WIDTH' } @{ $r->{Binding} }), 'the pool maximum keeps its own limit');
     is(UUT::_profile_floor_own({ TargetWidthFloorOwn => '0.7540' }), 0.754, 'the record of the sizing is read');
     is(UUT::_profile_floor_own({}), undef, 'no record where the floor at the target width did not raise the target');
+}
+
+# Recurring served work raised the VP target (review of 3 December): the further entitlement cut it brings is checked
+# against the sustained level at the pair of this cycle, not at the target.
+{
+    my $floor = sub { my ($demand) = @_; return UUT::_profile_tier_floor({ GuaranteeDemand => $demand, DispatchBudgetFraction => 0.60 }, { pool_cpu => 70 }); };
+    # 6.00 on 20 VPs; without the witness 4.40 on 5 VPs, this cycle 4.40 on 10. The witness: 9.53 cores, target 10 VPs,
+    # and the floor at 10 VPs gives 0.93.
+    my %ep = (level => 9.53, budget => 0.60, pool => 70, reference => { TargetEnt => 4.40, TargetVP => 5, StepVP => 10, FloorOwn => 0.92 });
+    $r = pair(target_ent => 0.93, target_vp => 10, step_vp => 10, current_ent => 6.00, current_vp => 20, tier_floor => $floor->(4.7439), floor_own => 0.92, episode => \%ep);
+    check('the 20 -> 10 VP reduction stands and the cut the witness brought is kept back', $r, Ent => 4.40, VP => 10, Status => 'STAGED', Binding => ['EPISODE_BORROWING']);
+    isnt($r->{Ent}, 6.00, 'the installed entitlement is not restored: the cut to 4.40 was supported without the witness');
+    is_deeply([ @{ $r->{Episode} }{qw(Without WithoutBorrowed Retained)} ], [ 0.93, 8.60, 4.40 ], 'what was kept back and why');
+    cmp_ok(abs($r->{Episode}{WithoutShare} - 0.948), '<', 0.001, '8.60 processors are 95% of the room above 0.93 on 10 VPs');
+    my $text = UUT::_current_cycle_action_text($r, 6.00, 20, 9);
+    like($text, qr/Reduce entitlement 6\.00 to 4\.40 and VPs 20 to 10\./, 'the action sets the pair');
+    like($text, qr/Entitlement kept at 4\.40 this cycle: this LPAR held 9\.53 cores \(recurring served work\); 0\.93 on 10 VPs would borrow 8\.60 processors there, 95% of the room above the entitlement \(tier limit 60%\), and that borrowing is not established\./,
+         'and says in one sentence what was kept back');
+    like($text, qr/The 0\.93 target is conditional: at 9\.53 cores it borrows 8\.60 processors, 95% of the room above it/, 'the lower target is shown as conditional');
+    # 6.00 on 20 VPs; without the witness 8.60 on 9 VPs, this cycle 6.00 on 19 (the rise is not due at 19 VPs). The
+    # witness: 12.06 cores, target 13 VPs, floor 2.60. This cycle keeps 19 VPs: the staging guard gives 5.41, and at
+    # 19 VPs the sustained level borrows 49% of the room, so nothing is kept back though the target pair is at 91%.
+    %ep = (level => 12.06, budget => 0.60, pool => 70, reference => { TargetEnt => 8.60, TargetVP => 9, StepVP => 19, FloorOwn => 0.754 });
+    $r = pair(target_ent => 2.60, target_vp => 13, step_vp => 19, current_ent => 6.00, current_vp => 20, tier_floor => $floor->(8.8228), floor_own => 0.754, episode => \%ep);
+    check('the cycle pair is judged at its own 19 VPs', $r, Ent => 5.41, VP => 19, Binding => ['RATIO_GUARD']);
+    cmp_ok(abs($r->{Episode}{Share} - 0.489), '<', 0.001, 'at 5.41 on 19 VPs the level borrows 49% of the room');
+    is_deeply([ $r->{Episode}{Borrowed}, $r->{Episode}{TargetBorrowed} ], [ 6.65, 9.46 ], 'the borrowing at the cycle pair and at the target pair, apart');
+    cmp_ok(abs($r->{Episode}{TargetShare} - 0.910), '<', 0.001, 'at the 2.60 / 13 target it is 91%');
+    like(UUT::_current_cycle_action_text($r, 6.00, 20, 9), qr/The 2\.60 target is conditional: at 12\.06 cores it borrows 9\.46 processors, 91% of the room above it/,
+         'the target is shown as conditional although this cycle is not held');
+    # 1.00 on 2 VPs; without the witness 0.90 on 1 VP. The witness keeps 2 VPs (1.02 cores); the floor at 2 VPs gives
+    # 0.40, and the level borrows 39% of the room: inside the tier limit, so the cut stands without pool observations.
+    %ep = (level => 1.02, budget => 0.60, pool => 25, reference => { TargetEnt => 0.90, TargetVP => 1, StepVP => 1, FloorOwn => 0.39 });
+    $r = pair(target_ent => 0.40, target_vp => 2, step_vp => 2, current_ent => 1.00, current_vp => 2, tier_floor => $floor->(0.94), floor_own => 0.39, episode => \%ep);
+    check('borrowing inside the tier limit holds nothing', $r, Ent => 0.40, VP => 2, Status => 'APPLY', Binding => []);
+    cmp_ok(abs($r->{Episode}{Share} - 0.3875), '<', 0.001, '0.62 processors are 39% of the room');
+    unlike(UUT::_current_cycle_action_text($r, 1.00, 2, 0), qr/conditional|kept at/, 'and the action adds nothing');
+    # A quiet wide LPAR: no witness, no terms, the reduction as before.
+    $r = pair(target_ent => 0.17, target_vp => 1, step_vp => 4, current_ent => 4.00, current_vp => 8, tier_floor => $floor->(0.20), episode => undef);
+    ok(!exists $r->{Episode} && $r->{VP} == 4, 'a quiet wide LPAR is reduced as before');
+    # The terms are given only where the witness raised the target and the sizing without it was recorded.
+    my %dbg = (EpisodeWitnessBinding => 1, DispatchBudgetFraction => 0.60, EpisodeReference => { TargetEnt => 4.40, TargetVP => 5, StepVP => 10 });
+    my %explain = (EpisodeWitness => { level => 9.53, vps => 10 });
+    is_deeply(UUT::_profile_episode_terms(\%dbg, { pool_cpu => 70 }, \%explain),
+              { level => 9.53, budget => 0.60, pool => 70, reference => $dbg{EpisodeReference} }, 'the terms of the check');
+    is(UUT::_profile_episode_terms({ %dbg, EpisodeWitnessBinding => 0 }, { pool_cpu => 70 }, \%explain), undef, 'none where the witness did not raise the target');
 }
 
 done_testing();
