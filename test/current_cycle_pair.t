@@ -527,6 +527,17 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
     is(UUT::_profile_episode_terms({ EpisodeWitnessBinding => 1, DispatchBudgetFraction => 0.60, EpisodeReference => { TargetEnt => 5.80 } }, { pool_cpu => 43 },
            { EpisodeWitness => { level => 10.14 }, ReductionSafetyState => 'BLOCK', ReductionSafetyReasons => 'credible peak is 79% of current reachable capacity' })->{pressure_block},
        0, 'a block for another reason is not a pressure block');
+    # 0.80 on 4 VPs, VPs kept this cycle; the witness (1.565 cores) keeps a 2-VP target and the entitlement goes to
+    # 0.31. At 4 VPs the level borrows 34% of the room; at the 2-VP target the same borrowing is 74%. The entitlement
+    # is not held (this cycle is inside the tier limit), and the action says what a later VP reduction must reassess.
+    %ep = (level => 1.565, budget => 0.60, pool => 25, reference => { TargetEnt => 0.80, TargetVP => 1, StepVP => 4, FloorOwn => 0.31 });
+    $r = pair(target_ent => 0.31, target_vp => 2, step_vp => 4, current_ent => 0.80, current_vp => 4, tier_floor => $floor->(0.60), floor_own => 0.31, episode => \%ep);
+    check('the cycle inside the tier limit is not held', $r, Ent => 0.31, VP => 4, Binding => []);
+    cmp_ok(abs($r->{Episode}{Share} - 0.340), '<', 0.001, '34% of the room at 4 VPs');
+    cmp_ok(abs($r->{Episode}{TargetShare} - 0.743), '<', 0.001, '74% at the 2-VP target');
+    like(UUT::_current_cycle_action_text($r, 0.80, 4, 0),
+         qr/On the target of 2 VPs the 1\.5[67] cores this LPAR held would borrow 74% of the room above the entitlement \(34% on 4 VPs now; tier limit 60%\): reassess the borrowing before reducing VPs further\./,
+         'a later VP-only reduction is flagged for reassessment at the narrower width');
     # A quiet wide LPAR: no witness, no terms, the reduction as before.
     $r = pair(target_ent => 0.17, target_vp => 1, step_vp => 4, current_ent => 4.00, current_vp => 8, tier_floor => $floor->(0.20), episode => undef);
     ok(!exists $r->{Episode} && $r->{VP} == 4, 'a quiet wide LPAR is reduced as before');
