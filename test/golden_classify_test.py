@@ -103,15 +103,17 @@ class FigureCompare(unittest.TestCase):
         self.assertEqual(f['roleTargets'], 0)
         by_vm = {m['vm']: m for m in f['material']}
         self.assertEqual(by_vm['b']['changes'], ['targetEC 1.0 -> 1.2', 'modifiers none -> review'])
-        self.assertTrue(by_vm['b']['explained'])
+        self.assertFalse(by_vm['b']['explained'], 'the rule on the row moves the target, not the review newly reported')
+        self.assertEqual(by_vm['b']['uncovered'], ['review+'])
         self.assertEqual((by_vm['b']['rules'], by_vm['b']['context']), (['contested level floor (B3)'], ['pool maximum']))
         self.assertEqual(by_vm['c']['changes'], ['cycleEC 1.2 -> 1.0', 'targetEC 1.2 -> 1.0', 'decision raise -> hold'],
                          'a raise becoming a hold is material')
         self.assertFalse(by_vm['c']['explained'], 'a rule unchanged since the baseline is context, not an explanation')
         self.assertEqual(f['targetVPUnverifiable'], 3, 'the old layout publishes no target VPs')
         out = _Out()
-        self.assertEqual(golden.report_figures(out, f, 20), 1)
+        self.assertEqual(golden.report_figures(out, f, 20), 2)
         text = '\n'.join(out.lines)
+        self.assertIn('UNEXPLAINED b: targetEC 1.0 -> 1.2; modifiers none -> review [not covered: review+]', text)
         self.assertIn('UNEXPLAINED c: cycleEC 1.2 -> 1.0', text)
         self.assertIn('(context: pool maximum)', text)
         self.assertIn('baseline action: Raise.', text)
@@ -158,6 +160,115 @@ class FigureCompare(unittest.TestCase):
         m = golden.compare_figures(down, new, member(2.03), since)['material'][0]
         self.assertIn('targetEC 0.7 -> 0.6', m['changes'])
         self.assertFalse(m['explained'], 'an own-workload target decrease is not explained by the floor')
+
+    OLD_HEAD = 'VM,Planning Profile,Current - ENT,Current - VCPU,NFIT - ENT,NFIT - VCPU,NFIT - Action,P\n'
+    NEW_HEAD = 'VM,Planning Profile,Current EC,Current VP,Cycle EC,Cycle VP,Target EC,Target VP,Action,P EC,P VP\n'
+    RULE = '#' * 70
+
+    def _logs(self, base_lines, cur_lines):
+        """A baseline and a current rationale with one LPAR x on planning profile P."""
+        base = '\n'.join([self.RULE, '# Rationale for VM: x', self.RULE, 'Profile Processed    : Q (other)', 'other profile',
+                          'Profile Processed    : P (planning)'] + base_lines + [''])
+        cur = '\n'.join([self.RULE, '# 5. LPAR Detail: x', self.RULE] + cur_lines + [''])
+        return base, cur
+
+    def _since(self, golden, *prefixes):
+        return {name: any(name.startswith(p) for p in prefixes) for name, *_ in golden.RULES}
+
+    def test_the_baseline_rationale_is_evidence_for_a_floor_that_was_infeasible(self):
+        golden = _load_golden()
+        old = self.OLD_HEAD + 'x,P,6.00,20,1.00,20,Reduce.,0.75\n'
+        new = self.NEW_HEAD + 'x,P,6.00,20,8.60,19,8.60,9,Raise.,8.60,9\n'
+        base, cur = self._logs(['  - Tier Guarantee Floor (dispatch budget)             : N/A cores',
+                                '      Basis                                           : INFEASIBLE WIDTH: applicable demand 8.82',
+                                '  - Recommended VCPUs (rVCPU)                          : 2 virtual processors',
+                                '  - VP reduction safety                                : BLOCK',
+                                '    Evidence                                            : strategic guarantee invariant failed; more'], [])
+        member = {'planningProfile': 'P', 'profiles': {'P': {'recommendedVPs': 9, 'tierFloor': {'floor': 8.56, 'withheld': False},
+                                                             'currentCycle': {'binding': []}}}}
+        since = self._since(golden, 'usual VP range', 'pool-borrowing floor at the supported')
+        m = golden.compare_figures(old, new, {'members': {'x': member}}, since, base, cur)['material'][0]
+        self.assertTrue(m['explained'], m)
+        self.assertTrue(m['follows'], 'this cycle sets the target itself, with no cycle limit: it follows the target')
+        self.assertEqual(m['rules'], ['usual VP range advisory (B10)', 'pool-borrowing floor at the supported VP width (B10)'])
+        # Without the baseline's record the saved plan alone does not show it.
+        m = golden.compare_figures(old, new, {'members': {'x': member}}, since)['material'][0]
+        self.assertEqual((m['explained'], m['uncovered']), (False, ['cycleEC', 'cycleVP', 'targetEC']))
+        # A cycle EC that is not the target needs its own rule.
+        staged = self.NEW_HEAD + 'x,P,6.00,20,5.41,19,8.60,9,Reduce.,8.60,9\n'
+        m = golden.compare_figures(old, staged, {'members': {'x': member}}, since, base, cur)['material'][0]
+        self.assertEqual(m['uncovered'], ['cycleEC'])
+
+    def test_the_removed_maxcpu_limits_explain_only_their_own_changes(self):
+        golden = _load_golden()
+        since = self._since(golden, 'MaxCPU sanity', 'micro-partition VP width', 'floor iterated')
+        # The sanity limit: the baseline cut 3.18 to 3.00; the target and this cycle rise, with a VP to carry it.
+        base, cur = self._logs(['  - Limited by MaxCPU Sanity Check?                    : True'], [])
+        old = self.OLD_HEAD + 'x,P,2.00,2,3.00,3,Raise.,3.00\n'
+        new = self.NEW_HEAD + 'x,P,2.00,2,3.18,4,3.18,7,Raise.,3.18,7\n'
+        member = {'planningProfile': 'P', 'profiles': {'P': {'currentCycle': {'binding': ['VP_WIDTH']}}}}
+        m = golden.compare_figures(old, new, {'members': {'x': member}}, since, base, cur)['material'][0]
+        self.assertEqual((m['explained'], m['rules']), (True, ['MaxCPU sanity limit removed from the target (F14)']))
+        lower = self.NEW_HEAD + 'x,P,2.00,2,2.90,3,2.90,7,Raise.,2.90,7\n'
+        self.assertFalse(golden.compare_figures(old, lower, {'members': {'x': member}}, since, base, cur)['material'][0]['explained'],
+                         'removing a limit cannot lower the target')
+        # The micro-partition width: a review of 2 VPs newly reported where the baseline held the range at MaxCPU 1.
+        base, cur = self._logs(['  - LPAR MaxCPU (from VM config)                       : 1.00 cores',
+                                '      * Virtual Processor Range (from rENT_P=0.14 cores): min 1 VPs, max 1 VPs'], [])
+        old = self.OLD_HEAD + 'x,P,0.50,1,0.14,1,Reduce entitlement 0.50 to 0.14.,0.14\n'
+        new = self.NEW_HEAD + 'x,P,0.50,1,0.14,1,0.14,2,Reduce entitlement 0.50 to 0.14. Review a VP increase to 2 (run-queue dispatch width).,0.14,2\n'
+        member = {'planningProfile': 'P', 'profiles': {'P': {'currentCycle': {'binding': [], 'reviewVPs': 2}}}}
+        m = golden.compare_figures(old, new, {'members': {'x': member}}, since, base, cur)['material'][0]
+        self.assertEqual((m['changes'], m['explained']), (['modifiers none -> review'], True))
+        wide = {'planningProfile': 'P', 'profiles': {'P': {'currentCycle': {'binding': [], 'reviewVPs': 4}}}}
+        self.assertFalse(golden.compare_figures(old, new, {'members': {'x': wide}}, since, base, cur)['material'][0]['explained'],
+                         'a review beyond the micro-partition width is not that rule')
+        # The iteration: the baseline began at 1 VP (MaxCPU 1) and carried 0.75 to 2 VPs; the run begins at 2.
+        base, cur = self._logs(['  - LPAR MaxCPU (from VM config)                       : 1.00 cores',
+                                '      Entitlement / VP pair (before -> after)         : Ent 0.2232 / 1 VPs -> Ent 0.7500 / 2 VPs'],
+                               ['      Entitlement / VP pair (before -> after) : Ent 0.2232 / 2 VPs -> Ent 0.5500 / 2 VPs'])
+        old = self.OLD_HEAD + 'x,P,0.80,1,0.75,1,Reduce.,0.75\n'
+        new = self.NEW_HEAD + 'x,P,0.80,1,0.72,1,0.55,2,Reduce.,0.55,2\n'
+        member = {'planningProfile': 'P', 'profiles': {'P': {'currentCycle': {'binding': ['TIER_FLOOR']}}}}
+        since["cut limited by the tier's pool-borrowing limit at this cycle's VPs (step 3b)"] = True
+        m = golden.compare_figures(old, new, {'members': {'x': member}}, since, base, cur)['material'][0]
+        self.assertEqual((m['explained'], m['rules']), (True, ['floor iterated from the width no longer held at MaxCPU (F14)',
+                                                               "cut limited by the tier's pool-borrowing limit at this cycle's VPs (step 3b)"]))
+
+    def test_the_width_reference_and_the_pool_prerequisite(self):
+        golden = _load_golden()
+        since = self._since(golden, 'dispatch width reference', 'pool raised before')
+        base, cur = self._logs([], ['  - Dispatch width reference               : raised 0.1290 -> 0.7500 cores'])
+        old = self.OLD_HEAD + 'x,P,0.83,1,0.13,1,Reduce.,0.13\n'
+        new = self.NEW_HEAD + 'x,P,0.83,1,0.75,1,0.75,2,Reduce.,0.75,2\n'
+        member = {'planningProfile': 'P', 'profiles': {'P': {'currentCycle': {'binding': []}}}}
+        m = golden.compare_figures(old, new, {'members': {'x': member}}, since, base, cur)['material'][0]
+        self.assertEqual((m['explained'], m['follows']), (True, True))
+        other = self.NEW_HEAD + 'x,P,0.83,1,0.60,1,0.60,2,Reduce.,0.60,2\n'
+        self.assertFalse(golden.compare_figures(old, other, {'members': {'x': member}}, since, base, cur)['material'][0]['explained'],
+                         'the target is not the figure the reference raised to')
+        # The pool prerequisite: explained where the member's entitlement rises this cycle behind the pool increase.
+        first = 'First raise the maximum of pool 9 from 12 to at least 14 processing units (check licensing). Raise entitlement 1.00 to 2.10.'
+        old = self.OLD_HEAD + 'x,P,1.00,3,2.10,3,Raise entitlement 1.00 to 2.10.,2.10\n'
+        new = self.NEW_HEAD + f'x,P,1.00,3,2.10,3,2.10,3,{first},2.10,3\n'
+        member = {'planningProfile': 'P', 'published': {'action': first}, 'profiles': {'P': {'currentCycle': {'binding': []}}}}
+        m = golden.compare_figures(old, new, {'members': {'x': member}}, since)['material'][0]
+        self.assertEqual((m['changes'], m['explained']), (['modifiers none -> pool prerequisite'], True))
+        held = self.NEW_HEAD + f'x,P,1.00,3,1.00,3,2.10,3,{first},2.10,3\n'
+        m = golden.compare_figures(old, held, {'members': {'x': member}}, since)['material'][0]
+        self.assertFalse(m['explained'], 'an entitlement that does not rise this cycle does not wait for the pool')
+
+    def test_runs_are_kept_and_read_back_and_historic_rows_checked(self):
+        golden = _load_golden()
+        with tempfile.TemporaryDirectory() as tmp:
+            keep = Path(tmp) / 'c1'
+            res = {'outputs': {'csv': 'VM\nx\n', 'log': 'rationale\n'}, 'seconds': [12.5], 'proposal': {'members': {'x': {}}}}
+            golden.keep_run(keep, 'frame', 'windowed', res)
+            self.assertEqual(golden.kept_run(keep, 'frame', 'windowed'), res)
+            self.assertIsNone(golden.kept_run(keep, 'frame', 'forensic'))
+        proposal = {'members': {'gone': {'lastSampled': '2026-09-12'}, 'here': {'lastSampled': '2026-10-31'}, 'unknown': {}}}
+        self.assertEqual(golden.historic_check(['gone', 'here', 'unknown'], proposal, '2026-10-31'),
+                         {'confirmed': 1, 'unconfirmed': ['here', 'unknown']})
 
     def test_a_role_rule_does_not_explain_the_own_workload_target(self):
         golden = _load_golden()
