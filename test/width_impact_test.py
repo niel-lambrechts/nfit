@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# Unit tests for dev/width-impact: the recurring-episode witness of a planning
+# row, from the minutes of its current configuration state in its profile
+# hours, and the proposed pair it leads to (an estimate for the impact study).
+# ==============================================================================
+import importlib.machinery
+import importlib.util
+import os
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load(name):
+    path = os.path.abspath(os.path.join(HERE, '..', 'dev', name))
+    loader = importlib.machinery.SourceFileLoader(name.replace('-', '_'), path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def _series(days, episodes):
+    """Minute readings at 1.0 for `days` days from day 100; episodes: {day offset: (level, minutes)} from 10:00."""
+    minutes, values = [], []
+    for d in range(days):
+        level, length = episodes.get(d, (1.0, 0))
+        for i in range(1440):
+            minutes.append((100 + d) * 1440 + i)
+            values.append(level if 600 <= i < 600 + length else 1.0)
+    return minutes, values
+
+
+def _state(days):
+    return {'start_epoch': 100 * 86400, 'end_epoch': (100 + days) * 86400}
+
+
+class Calendar(unittest.TestCase):
+    def test_the_profile_hours_are_those_of_nfit(self):
+        impact = _load('width-impact')
+        keep, label = impact.profile_calendar('-p 95 -w 15 -online --filter-above-perc 20 -no-weekends')
+        thursday, saturday = 0, 2 * 1440          # 1 January 1970 was a Thursday
+        self.assertEqual([keep(thursday + m) for m in (479, 480, 1019, 1020)], [False, True, True, False])
+        self.assertFalse(keep(saturday + 600))
+        self.assertEqual(label, 'online 08:00-17:00, weekdays')
+        keep, label = impact.profile_calendar('-p 95 -w 15 -batch --decay medium')
+        self.assertEqual([keep(m) for m in (0, 359, 360, 1079, 1080)], [True, True, False, False, True])
+        keep, label = impact.profile_calendar('-p 95 -w 15 --decay medium')
+        self.assertTrue(keep(saturday + 600))
+        self.assertEqual(label, 'all hours')
+
+
+class Assess(unittest.TestCase):
+    def setUp(self):
+        self.impact, self.tool = _load('width-impact'), _load('width-replay')
+        self.keep = lambda minute: True
+
+    def test_a_recurring_episode_raises_an_undersized_target_and_keeps_the_cut(self):
+        # 6.00 on 20 VPs, target 5 VPs, this cycle 10: 20 minutes at 9.6 on two days, and at 12.0 on one day only.
+        member = {'planningProfile': 'P', 'installedEntitlement': 6.0, 'installedVPs': 20,
+                  'profiles': {'P': {'entitlement': 4.40, 'recommendedVPs': 5, 'currentCycle': {'entitlement': 4.40, 'VPs': 10, 'binding': []}}}}
+        series = _series(40, {3: (9.6, 20), 17: (9.6, 20), 30: (12.0, 20)})
+        r = self.impact.assess(member, series, _state(40), self.keep, self.tool, 15, 2)
+        self.assertEqual((r['status'], r['witness']), ('assessed', 10), 'the single day at 12.0 does not set the width')
+        self.assertAlmostEqual(r['level'][15], 9.6, places=4)
+        self.assertEqual((r['proposedTarget'], r['proposedCycle']), ((4.40, 10), (4.40, 10)), '20 -> 10 this cycle still stands')
+        self.assertEqual((r['wasAboveTarget'][0], r['left']), (60, (20, 1, 20)), 'what is left above 10 VPs is the one-day episode')
+        self.assertEqual(r['width'][30], 1, 'no 30-minute episode: the 30-minute sensitivity gives no witness above the base')
+
+    def test_the_entitlement_is_recalculated_at_the_wider_target_not_sized_on_the_episode(self):
+        member = {'planningProfile': 'P', 'installedEntitlement': 6.0, 'installedVPs': 20,
+                  'profiles': {'P': {'entitlement': 8.60, 'recommendedVPs': 9, 'guarantee': {'demand': 8.8228, 'budget': 0.60, 'withheld': False},
+                                     'tierFloor': {'own': 0.754, 'floor': 8.5569, 'withheld': False},
+                                     'currentCycle': {'entitlement': 6.00, 'VPs': 19, 'binding': ['CYCLE_WIDTH'], 'cycleWidth': {'own': 0.75}}}}}
+        series = _series(40, {3: (12.1, 20), 17: (12.4, 20)})
+        r = self.impact.assess(member, series, _state(40), self.keep, self.tool, 15, 2)
+        self.assertEqual(r['witness'], 13)
+        self.assertEqual(r['proposedTarget'], (2.60, 13), 'the floor at 13 VPs on the protected demand: (8.8228 - 7.8) / 0.4, in steps of 0.05')
+        self.assertEqual(r['proposedCycle'], (2.60, 19), 'before the staging guard')
+        self.assertAlmostEqual(r['borrowAtDemand'], 8.8228 - 2.60, places=4)
+        self.assertAlmostEqual(r['borrowAtEpisode'], 12.1 - 2.60, places=3)
+
+    def test_coverage_decides_whether_a_row_is_assessed(self):
+        member = {'planningProfile': 'P', 'installedEntitlement': 6.0, 'installedVPs': 20,
+                  'profiles': {'P': {'entitlement': 4.40, 'recommendedVPs': 5, 'currentCycle': {'entitlement': 4.40, 'VPs': 10}}}}
+        r = self.impact.assess(member, _series(10, {3: (9.6, 20), 5: (9.6, 20)}), _state(10), self.keep, self.tool, 15, 2)
+        self.assertEqual(r['status'], 'insufficient coverage', 'ten days in the current state are too few')
+        quiet = self.impact.assess(member, _series(40, {}), _state(40), self.keep, self.tool, 15, 2)
+        self.assertEqual((quiet['status'], quiet['witness'], quiet['proposedTarget'], quiet['proposedCycle']),
+                         ('assessed', 1, (4.40, 5), (4.40, 10)), 'an assessed window with no qualifying episode changes nothing')
+        self.assertEqual(self.impact.assess(member, None, _state(40), self.keep, self.tool, 15, 2)['status'], 'no samples')
+        text = self.impact.render('sys_aaaaaa', 'decay-states', {'vm_bbbbbb': quiet, 'vm_cccccc': r}, 15, 2, 1.0)
+        self.assertIn('assessed 1; insufficient coverage 1', text)
+        self.assertIn('VP targets that rise: 0 of 1 assessed', text)
+        self.assertIn('vm_cccccc (10 d, 100%)', text)
+
+    def test_the_tier_floor_at_a_reach(self):
+        impact = self.impact
+        self.assertAlmostEqual(impact.tier_floor(8.8228, 0.60, 9), 8.557, places=3)
+        self.assertEqual(impact.tier_floor(8.8228, 0.60, 19), 0.0)
+        self.assertEqual(impact.tier_floor(None, 0.60, 9), 0.0)
+
+
+if __name__ == '__main__':
+    unittest.main()

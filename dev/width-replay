@@ -209,18 +209,136 @@ def report(result, a, states_lines, pool_note, capture_lines=()):
     return '\n'.join(out) + '\n'
 
 
+SWEEP_MINUTES, SWEEP_DAYS = (5, 15, 30), (1, 2, 3)   # sustained for N consecutive minutes, on at least K days
+
+
+def sustained_levels(minutes, values, lengths, keep=None):
+    """{N: {day: highest level held for N consecutive sampled minutes that day}}. minutes: ascending minute numbers
+    (minutes since the epoch); a missing minute, a change of day or a minute outside keep(minute) breaks a run."""
+    from collections import deque
+    out = {n: {} for n in lengths}
+    for n in lengths:
+        window, start, previous = deque(), 0, None            # window: indices with ascending values (sliding minimum)
+        for i, (minute, value) in enumerate(zip(minutes, values)):
+            day = minute // 1440
+            if (previous is None or minute != previous + 1 or day != previous // 1440 or (keep is not None and not keep(minute))):
+                window.clear()
+                start = i
+            previous = minute
+            if keep is not None and not keep(minute):
+                previous = None
+                continue
+            while window and values[window[-1]] >= value:
+                window.pop()
+            window.append(i)
+            while window[0] <= i - n:
+                window.popleft()
+            if i - start + 1 >= n:
+                level = values[window[0]]
+                if level > out[n].get(day, 0.0):
+                    out[n][day] = level
+    return out
+
+
+def level_on_days(daily, days):
+    """The level reached on at least `days` days: the days-th largest daily value (0 where fewer days have one)."""
+    ranked = sorted(daily.values(), reverse=True)
+    return ranked[days - 1] if len(ranked) >= days else 0.0
+
+
+def cache_rows(data_path):
+    """(timestamp, LPAR, PhysC, RunQ, PhysB) of a staged data file, header-aware."""
+    with open(data_path, encoding='utf-8', newline='') as fh:
+        reader = csv.reader(fh)
+        header = next(reader)
+        at = {name: header.index(name) for name in ('Timestamp', 'VMName', 'PhysC', 'RunQ')}
+        busy = header.index('PhysB') if 'PhysB' in header else None
+        for row in reader:
+            if len(row) <= at['RunQ']:
+                continue
+            yield (row[at['Timestamp']], row[at['VMName']], number(row[at['PhysC']]), number(row[at['RunQ']]),
+                   number(row[busy]) if busy is not None and len(row) > busy else None)
+
+
+def frame_series(rows, wanted):
+    """{LPAR: (minute numbers, PhysC)} for the LPARs wanted: one reading per LPAR per minute (its last)."""
+    from array import array
+    epoch = dt.datetime(1970, 1, 1)
+    series = {}
+
+    def flush(ts, group):
+        minute = int((dt.datetime.strptime(ts, '%Y-%m-%d %H:%M') - epoch).total_seconds() // 60)
+        for vm, physc in group.items():
+            if physc is None or vm not in wanted:
+                continue
+            m, v = series.setdefault(vm, (array('I'), array('f')))
+            m.append(minute)
+            v.append(physc)
+    group_ts, group = None, {}
+    for ts, vm, physc, _, _ in rows:
+        ts = ts[:16]
+        if ts != group_ts:
+            if group_ts is not None:
+                flush(group_ts, group)
+            group_ts, group = ts, {}
+        group[vm] = physc
+    if group_ts is not None:
+        flush(group_ts, group)
+    return series
+
+
+def sweep(rows, states_latest, min_vps):
+    """Every LPAR of the frame with at least min_vps installed: its sustained levels, in all hours and in online
+    weekday hours. rows as for replay (one reading per LPAR per minute, the last)."""
+    wanted = {vm for vm, meta in states_latest.items() if (number(meta.get('virtual_cpus')) or 0) >= min_vps}
+    series = frame_series(rows, wanted)
+
+    def online(minute):
+        return 480 <= minute % 1440 < 1020 and ((minute // 1440) + 3) % 7 < 5      # 1 January 1970 was a Thursday
+    out = {}
+    for vm, (minutes, values) in series.items():
+        ordered = sorted(values)
+        row = {'minutes': len(values), 'days': len({m // 1440 for m in minutes}), 'max': ordered[-1], 'p9975': percentile(ordered, 99.75)}
+        for scope, keep in (('all', None), ('online', online)):
+            levels = sustained_levels(minutes, values, SWEEP_MINUTES, keep)
+            row[scope] = {(n, k): level_on_days(levels[n], k) for n in SWEEP_MINUTES for k in SWEEP_DAYS}
+        out[vm] = row
+    return out
+
+
+def sweep_report(result, states_latest, alias, a, capture_lines):
+    head = ' '.join(f'{n}m/{k}d' for n in SWEEP_MINUTES for k in SWEEP_DAYS)
+    out = [f'Width sweep: {a.system}; LPARs with at least {a.min_vps} VPs installed; one reading per LPAR per minute',
+           '  Level held for N consecutive sampled minutes on at least K days (cores); a whole VP count at or above a level',
+           '  is not exceeded by such an episode. P99.75 is of all sampled minutes (the peak profile also filters and decays).']
+    out += [f'  Capture: {line}' for line in capture_lines]
+    out.append(f'  {"LPAR":<10} {"EC":>5} {"VPs":>3} {"days":>4} {"max":>6} {"P99.75":>6}  scope   {head}')
+    for vm in sorted(result, key=lambda v: (-(number(states_latest[v].get("virtual_cpus")) or 0), alias(v))):
+        row, meta = result[vm], states_latest[vm]
+        for scope in ('all', 'online'):
+            cells = ' '.join(f'{row[scope][(n, k)]:>{len(f"{n}m/{k}d")}.1f}' for n in SWEEP_MINUTES for k in SWEEP_DAYS)
+            lead = (f'  {alias(vm):<10} {number(meta.get("entitlement")) or 0:>5.2f} {int(number(meta.get("virtual_cpus")) or 0):>3} '
+                    f'{row["days"]:>4} {row["max"]:>6.2f} {row["p9975"]:>6.2f}') if scope == 'all' else '  ' + ' ' * 39
+            out.append(f'{lead}  {scope:<6}  {cells}')
+    return '\n'.join(out) + '\n'
+
+
 def main():
     ap = argparse.ArgumentParser(description='Samples at or above candidate VP widths for one LPAR (read-only).')
     ap.add_argument('--system', required=True, help='sys_ pseudonym of the staged system')
-    ap.add_argument('--vm', required=True, help='vm_ pseudonym of the LPAR')
-    ap.add_argument('--widths', required=True, help='candidate VP widths, e.g. 9,10,11,14')
+    ap.add_argument('--vm', help='vm_ pseudonym of the LPAR')
+    ap.add_argument('--widths', help='candidate VP widths, e.g. 9,10,11,14')
+    ap.add_argument('--sweep', action='store_true', help='every LPAR of the frame: sustained levels by episode length and days')
+    ap.add_argument('--min-vps', type=int, default=4, help='with --sweep: LPARs with at least this many VPs installed (default 4)')
     ap.add_argument('--ec', type=float, help='an entitlement: minutes above it are counted')
     ap.add_argument('--hours', choices=('online', 'all'), default='all', help="profile hours ('online': 08:00-17:00)")
     ap.add_argument('--no-weekends', action='store_true')
     ap.add_argument('--stage', default=str(REPO / 'stage'))
     ap.add_argument('--out', help='output file (default: tmp/width-replay/<system>-<vm>.txt)')
     a = ap.parse_args()
-    widths = sorted({int(w) for w in a.widths.split(',') if w.strip()})
+    if not a.sweep and not (a.vm and a.widths):
+        sys.exit('width-replay: give --vm and --widths, or --sweep')
+    widths = sorted({int(w) for w in (a.widths or '').split(',') if w.strip()})
 
     R = load_module(REPO / 'dev' / 'nfit-redact', 'nfit_width_replay_redact')
     secret_file = REPO / '.private' / 'redact.secret'
@@ -234,7 +352,7 @@ def main():
         sys.exit('width-replay: no staged system with that pseudonym')
     states = json.loads((system / '.nfit.cache.states').read_text(encoding='utf-8'))
     target = next((vm for vm in sorted(states) if redactor.pseudonym(vm, 'vm') == a.vm), None)
-    if target is None:
+    if target is None and not a.sweep:
         sys.exit('width-replay: no LPAR with that pseudonym on the system')
 
     def latest(vm):
@@ -265,17 +383,20 @@ def main():
         capture_lines.append('manifest ' + ('; '.join(f'{k} {v}' for k, v in sorted(kept.items())) or 'has none of the expected keys'))
 
     def rows():
-        with open(system / '.nfit.cache.data', encoding='utf-8', newline='') as fh:
-            reader = csv.reader(fh)
-            header = next(reader)
-            at = {name: header.index(name) for name in ('Timestamp', 'VMName', 'PhysC', 'RunQ')}
-            busy = header.index('PhysB') if 'PhysB' in header else None
-            for row in reader:
-                if len(row) <= at['RunQ']:
-                    continue
-                yield (row[at['Timestamp']], row[at['VMName']], number(row[at['PhysC']]), number(row[at['RunQ']]),
-                       number(row[busy]) if busy is not None and len(row) > busy else None)
+        return cache_rows(system / '.nfit.cache.data')
 
+    if a.sweep:
+        latest_of = {vm: latest(vm) for vm in states}
+        text = sweep_report(sweep(rows(), latest_of, a.min_vps), latest_of, lambda vm: redactor.pseudonym(vm, 'vm'), a, capture_lines)
+        out = Path(a.out) if a.out else REPO / 'tmp' / 'width-replay' / f'{a.system}-sweep.txt'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding='utf-8')
+        audit = subprocess.run([str(REPO / 'dev' / 'nfit-redact'), '--audit', str(out)], capture_output=True, text=True)
+        if audit.returncode != 0:
+            out.unlink()
+            sys.exit('width-replay: the redaction audit found identifiers; nothing was kept\n' + audit.stdout[-400:])
+        print(f'written: {out} (redaction audit clean)')
+        return
     result = replay(rows(), target, pool_of, widths, a.ec, a.hours, a.no_weekends)
     if not result['minutes']:
         sys.exit('width-replay: the LPAR has no samples')

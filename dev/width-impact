@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/width-impact
+# PURPOSE  : Research (read-only; no sizing figure is changed). The impact of a
+#            candidate rule before it is implemented: recurring served work as
+#            a lower bound of the VP target. For every matched planning row of
+#            a kept figure compare (dev/golden compare --figures keeps each
+#            run's saved plan), it derives the witness from the row's own
+#            evidence: the staged minutes of the LPAR's current configuration
+#            state, in the hours of its planning profile. Witness: the level
+#            held for N consecutive sampled minutes on at least K distinct days
+#            (candidate 15 minutes on 2 days; 5 and 30 minutes shown for
+#            sensitivity), at full precision, rounded up to whole VPs. No
+#            retention factor is applied to it: it is served work.
+#
+#            Proposed pair (an estimate; the sizer's own run is the figure of
+#            record): VP target = the larger of the current target and the
+#            witness; the cycle keeps at least the target; the entitlement is
+#            NOT sized on the episode: the tier's pool-borrowing floor is
+#            recalculated at the resulting width from the existing protected
+#            demand, never below the figure the sizing had before that floor,
+#            and the cycle's entitlement follows the cycle's VPs. The staging
+#            guard and role rules are not applied here.
+# USAGE    : dev/width-impact --baseline NAME [--compare ID|latest] [--runs decay-states]
+#                             [--systems sys_a,sys_b] [--minutes 15] [--days 2] [--out FILE]
+# OUTPUT   : tmp/width-impact/<compare>-<run>.txt (pseudonyms and figures only), audited.
+# ==============================================================================
+import argparse
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import math
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+SENSITIVITY = (5, 15, 30)
+MIN_STATE_DAYS, MIN_COVERAGE = 28, 0.90      # as %WIDTH_EVIDENCE_RULE (minStateDays, minCoverage) of nfit-profile
+EPOCH = dt.datetime(1970, 1, 1)
+
+
+def load_module(path: Path, name: str):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def profile_calendar(flags: str):
+    """keep(minute) for a profile's nfit flags: -online 08:00-17:00, -batch 18:00-06:00, -no-weekends (as nfit)."""
+    online, batch = bool(re.search(r'(?<![\w-])-online\b', flags)), bool(re.search(r'(?<![\w-])-batch\b', flags))
+    weekdays = bool(re.search(r'(?<![\w-])-no-weekends\b', flags))
+
+    def keep(minute):
+        of_day = minute % 1440
+        if online and not 480 <= of_day < 1020:
+            return False
+        if batch and not (of_day >= 1080 or of_day < 360):
+            return False
+        return not (weekdays and ((minute // 1440) + 3) % 7 >= 5)       # 1 January 1970 was a Thursday
+    label = ('online 08:00-17:00' if online else 'batch 18:00-06:00' if batch else 'all hours') + (', weekdays' if weekdays else '')
+    return keep, label
+
+
+def read_profiles(path: Path) -> dict:
+    """{profile: nfit_flags} from etc/nfit.profiles.cfg."""
+    out, name = {}, None
+    for line in path.read_text(encoding='utf-8').splitlines():
+        m = re.match(r'^\[(.+)\]\s*$', line)
+        if m:
+            name = m.group(1)
+        elif name and line.strip().startswith('nfit_flags'):
+            out[name] = line.split('=', 1)[1]
+    return out
+
+
+def tier_floor(demand, budget, reach):
+    """The entitlement the tier's pool-borrowing rule needs at a reach: reliance (demand - EC) / (reach - EC) <= budget."""
+    if demand is None or budget is None or budget >= 1 or demand <= budget * reach:
+        return 0.0
+    return min(demand, (demand - budget * reach) / (1.0 - budget))
+
+
+def up(value, step):
+    return math.ceil(value / step - 1e-9) * step
+
+
+def exposure_above(minutes, values, width, keep=None):
+    """(minutes above the width, days, longest unbroken episode) among the minutes kept."""
+    count, days, longest, run, previous = 0, set(), 0, 0, None
+    for minute, value in zip(minutes, values):
+        if (keep is not None and not keep(minute)) or value <= width + 1e-9:
+            run, previous = 0, None
+            continue
+        run = run + 1 if previous is not None and minute == previous + 1 else 1
+        previous = minute
+        count += 1
+        days.add(minute // 1440)
+        longest = max(longest, run)
+    return count, len(days), longest
+
+
+def assess(member, series, state, keep, tool, minutes_rule, days_rule, pool_user_size=None):
+    """One planning row: the witness, the current and the proposed pair, and what the proposal leaves exposed."""
+    profile = (member.get('profiles') or {}).get(member.get('planningProfile')) or {}
+    cycle = profile.get('currentCycle') or {}
+    row = {'installed': (member.get('installedEntitlement'), member.get('installedVPs')),
+           'target': (profile.get('entitlement'), profile.get('recommendedVPs')), 'cycle': (cycle.get('entitlement'), cycle.get('VPs'))}
+    if series is None or not len(series[0]):
+        return dict(row, status='no samples')
+    start, end = (state.get('start_epoch') or 0) // 60, (state.get('end_epoch') or 0) // 60
+    picked = [(m, v) for m, v in zip(*series) if start <= m <= end]
+    minutes, values = [p[0] for p in picked], [p[1] for p in picked]
+    in_profile = [m for m in minutes if keep(m)]
+    span_days = len({m // 1440 for m in minutes})
+    expected = sum(1 for m in range(max(start, minutes[0] if minutes else start), (minutes[-1] if minutes else start) + 1) if keep(m))
+    coverage = (len(in_profile) / expected) if expected else 0.0
+    row.update(stateDays=span_days, coverage=coverage, profileMinutes=len(in_profile))
+    if span_days < MIN_STATE_DAYS or coverage < MIN_COVERAGE:
+        return dict(row, status='insufficient coverage')
+    levels = tool.sustained_levels(minutes, values, SENSITIVITY, keep)
+    level = {n: tool.level_on_days(levels[n], days_rule) for n in SENSITIVITY}
+    everywhere = tool.level_on_days(tool.sustained_levels(minutes, values, (minutes_rule,))[minutes_rule], days_rule)
+    width = {n: (math.ceil(level[n] - 1e-6) if level[n] > 0 else 0) for n in SENSITIVITY}
+    row.update(level=level, width=width, allHoursLevel=everywhere, allHoursWidth=math.ceil(everywhere - 1e-6) if everywhere > 0 else 0)
+    target_ec, target_vp = row['target']
+    cycle_ec, cycle_vp = row['cycle']
+    if None in (target_ec, target_vp, cycle_ec, cycle_vp, row['installed'][0], row['installed'][1]) or member.get('capped'):
+        return dict(row, status='not sized here (capped, or a figure is missing)')
+    witness = width[minutes_rule]
+    new_target_vp = max(int(target_vp), witness)
+    new_cycle_vp = max(int(cycle_vp), new_target_vp)
+    guarantee, floor = profile.get('guarantee') or {}, profile.get('tierFloor') or {}
+    demand, budget = guarantee.get('demand'), guarantee.get('budget')
+    own = (cycle.get('cycleWidth') or {}).get('own') if (cycle.get('cycleWidth') or {}).get('own') is not None else floor.get('own')
+    floor_applies = floor.get('floor') is not None and not floor.get('withheld') and not guarantee.get('withheld') and own is not None
+
+    def reach(vps):
+        return min(vps, pool_user_size) if pool_user_size else vps
+    new_target_ec = target_ec
+    if new_target_vp > target_vp and floor_applies:
+        new_target_ec = min(target_ec, max(up(own, 0.01), up(tier_floor(demand, budget, reach(new_target_vp)), 0.05), 0.05 * new_target_vp))
+    installed_ec = row['installed'][0]
+    if new_target_ec > installed_ec + 0.005:
+        base = own if (floor_applies and own is not None) else new_target_ec
+        new_cycle_ec = new_target_ec if new_cycle_vp <= new_target_vp else min(new_target_ec, max(installed_ec, up(base, 0.01), up(tier_floor(demand, budget, reach(new_cycle_vp)), 0.01)))
+    else:
+        new_cycle_ec = min(installed_ec, max(new_target_ec, up(tier_floor(demand, budget, reach(new_cycle_vp)), 0.01) if demand is not None and not guarantee.get('withheld') else 0))
+    row.update(status='assessed', witness=witness, proposedTarget=(round(new_target_ec, 2), new_target_vp),
+               proposedCycle=(round(new_cycle_ec, 2), new_cycle_vp), demand=demand, budget=budget, own=own,
+               borrowAtDemand=max(0.0, (demand or 0) - new_target_ec), borrowAtEpisode=max(0.0, level[minutes_rule] - new_target_ec),
+               left=exposure_above(minutes, values, new_target_vp, keep), leftAll=exposure_above(minutes, values, new_target_vp),
+               leftCycle=exposure_above(minutes, values, new_cycle_vp, keep),
+               wasAboveTarget=exposure_above(minutes, values, int(target_vp), keep), wasAboveCycle=exposure_above(minutes, values, int(cycle_vp), keep))
+    return row
+
+
+def pair(p):
+    return '-' if p is None or p[0] is None or p[1] is None else f'{p[0]:.2f}/{int(p[1])}'
+
+
+def render(system_alias, run, rows, minutes_rule, days_rule, seconds):
+    assessed = {vm: r for vm, r in rows.items() if r['status'] == 'assessed'}
+    moved_target = {vm: r for vm, r in assessed.items() if r['proposedTarget'][1] > r['target'][1]}
+    moved_cycle = {vm: r for vm, r in assessed.items() if r['proposedCycle'][1] > r['cycle'][1]}
+    lower_ec = {vm: r for vm, r in assessed.items() if r['proposedTarget'][0] < r['target'][0] - 0.005}
+    statuses = {}
+    for r in rows.values():
+        statuses[r['status']] = statuses.get(r['status'], 0) + 1
+    out = [f'Width impact: {system_alias}, {run}; witness = level held {minutes_rule} consecutive minutes on at least {days_rule} days, '
+           'in the planning profile hours of the current configuration state',
+           '  Rows: ' + '; '.join(f'{k} {v}' for k, v in sorted(statuses.items())),
+           f'  VP targets that rise: {len(moved_target)} of {len(assessed)} assessed; cycle VPs that rise: {len(moved_cycle)}; '
+           f'entitlement targets that fall (floor recalculated at the wider target): {len(lower_ec)}',
+           f'  Sensitivity of the targets that rise: with 5 minutes {sum(1 for r in assessed.values() if r["width"][5] > r["target"][1])}, '
+           f'15 minutes {sum(1 for r in assessed.values() if r["width"][15] > r["target"][1])}, '
+           f'30 minutes {sum(1 for r in assessed.values() if r["width"][30] > r["target"][1])}',
+           f'  Reading and assessing took {seconds:.0f} s for this frame (a separate pass over the staged samples).',
+           '  Pairs are EC/VPs. left = minutes above the proposed target in profile hours (days; longest episode); all = the same in all hours.',
+           f'  {"LPAR":<10} {"installed":>10} {"cycle now":>10} {"target now":>10} | {"L5":>6} {"L15":>6} {"L30":>6} W5/15/30 | '
+           f'{"cycle new":>10} {"target new":>10} | above old target -> left (all hours)']
+    for vm in sorted(moved_target, key=lambda v: (-moved_target[v]['installed'][1], v)):
+        r = moved_target[vm]
+        w = r['width']
+        out.append(f'  {vm:<10} {pair(r["installed"]):>10} {pair(r["cycle"]):>10} {pair(r["target"]):>10} | '
+                   f'{r["level"][5]:>6.2f} {r["level"][15]:>6.2f} {r["level"][30]:>6.2f} {w[5]}/{w[15]}/{w[30]:<4} | '
+                   f'{pair(r["proposedCycle"]):>10} {pair(r["proposedTarget"]):>10} | '
+                   f'{r["wasAboveTarget"][0]} min ({r["wasAboveTarget"][1]} d; {r["wasAboveTarget"][2]}) -> '
+                   f'{r["left"][0]} min ({r["left"][1]} d; {r["left"][2]}) (all: {r["leftAll"][0]} min, {r["leftAll"][1]} d; {r["leftAll"][2]})'
+                   + (f'; all-hours witness {r["allHoursWidth"]} VPs is above the new target' if r['allHoursWidth'] > r['proposedTarget'][1] else ''))
+    if lower_ec:
+        out.append('  Entitlement targets that fall. Borrowing is from the pool; its availability is NOT measured in this cache:')
+        for vm in sorted(lower_ec, key=lambda v: lower_ec[v]['proposedTarget'][0] - lower_ec[v]['target'][0]):
+            r = lower_ec[vm]
+            out.append(f'  {vm:<10} target {pair(r["target"])} -> {pair(r["proposedTarget"])}; cycle {pair(r["cycle"])} -> {pair(r["proposedCycle"])}; '
+                       f'binding: tier floor at {r["proposedTarget"][1]} VPs on protected demand {r["demand"]:.2f} (budget {100 * r["budget"]:.0f}%), '
+                       f'own figure {r["own"]:.2f}; borrowed at the protected demand {r["borrowAtDemand"]:.2f}, at the measured episode {r["borrowAtEpisode"]:.2f}')
+    quiet = sorted((vm for vm, r in assessed.items() if r['installed'][1] >= 6 and r['proposedTarget'][1] == r['target'][1]
+                    and r['cycle'][1] < r['installed'][1]), key=lambda v: -assessed[v]['installed'][1])
+    out.append(f'  Wide LPARs (6 VPs or more) whose reduction is unchanged by the witness: {len(quiet)}'
+               + ''.join(f'\n  {vm:<10} {pair(assessed[vm]["installed"]):>10} cycle {pair(assessed[vm]["cycle"])} target {pair(assessed[vm]["target"])}; '
+                         f'L15 {assessed[vm]["level"][15]:.2f}; above the cycle VPs now: {assessed[vm]["wasAboveCycle"][0]} min' for vm in quiet[:12]))
+    held = sorted(vm for vm, r in rows.items() if r['status'] == 'insufficient coverage')
+    if held:
+        out.append('  Insufficient coverage (no witness; the current figures stand): '
+                   + ', '.join(f'{vm} ({rows[vm]["stateDays"]} d, {100 * rows[vm]["coverage"]:.0f}%)' for vm in held[:20]))
+    return '\n'.join(out) + '\n'
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Impact of the recurring-episode VP witness on the rows of a kept figure compare (read-only).')
+    ap.add_argument('--baseline', required=True)
+    ap.add_argument('--compare', default='latest')
+    ap.add_argument('--runs', default='decay-states')
+    ap.add_argument('--systems', default=None, help='sys_ pseudonyms (default: every system of the kept compare)')
+    ap.add_argument('--minutes', type=int, default=15, choices=SENSITIVITY)
+    ap.add_argument('--days', type=int, default=2)
+    ap.add_argument('--stage', default=str(REPO / 'stage'))
+    a = ap.parse_args()
+    tool = load_module(REPO / 'dev' / 'width-replay', 'nfit_width_impact_replay')
+    R = load_module(REPO / 'dev' / 'nfit-redact', 'nfit_width_impact_redact')
+    redactor = R.Redactor({}, R.load_or_create_secret(REPO / '.private' / 'redact.secret'))
+    root = REPO / '.private' / 'golden' / '_compare' / a.baseline
+    kept = sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+    compare = kept[-1] if (a.compare == 'latest' and kept) else a.compare
+    if compare not in kept:
+        sys.exit(f'width-impact: no kept compare "{a.compare}" for that baseline')
+    flags = read_profiles(REPO / 'etc' / 'nfit.profiles.cfg')
+    wanted = {s.strip() for s in a.systems.split(',')} if a.systems else None
+    written = []
+    for run in [r.strip() for r in a.runs.split(',') if r.strip()]:
+        text = ''
+        for system_dir in sorted(p for p in (root / compare).iterdir() if p.is_dir()):
+            alias = redactor.pseudonym(system_dir.name, 'sys')
+            plan_file = system_dir / run / 'proposal.json'
+            if (wanted is not None and alias not in wanted) or not plan_file.is_file():
+                continue
+            members = (json.loads(plan_file.read_text()).get('members') or {})
+            stage = Path(a.stage) / system_dir.name
+            if not (stage / '.nfit.cache.data').is_file():
+                text += f'Width impact: {alias}, {run}: staged data not found\n'
+                continue
+            started = time.monotonic()
+            states = json.loads((stage / '.nfit.cache.states').read_text(encoding='utf-8'))
+            series = tool.frame_series(tool.cache_rows(stage / '.nfit.cache.data'), set(members))
+            rows = {}
+            for vm, member in members.items():
+                spans = states.get(vm) or []
+                state = max(spans, key=lambda s: s.get('end_epoch') or 0) if spans else {}
+                keep, _ = profile_calendar(flags.get(member.get('planningProfile') or '', ''))
+                user_pool = member.get('poolSize') if (member.get('poolId') not in (None, 0, '0')) else None
+                rows[redactor.pseudonym(vm, 'vm')] = assess(member, series.get(vm), state, keep, tool, a.minutes, a.days, user_pool)
+            text += render(alias, run, rows, a.minutes, a.days, time.monotonic() - started) + '\n'
+        out = REPO / 'tmp' / 'width-impact' / f'{compare}-{run}.txt'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding='utf-8')
+        audit = subprocess.run([str(REPO / 'dev' / 'nfit-redact'), '--audit', str(out)], capture_output=True, text=True)
+        if audit.returncode != 0:
+            out.unlink()
+            sys.exit('width-impact: the redaction audit found identifiers; nothing was kept\n' + audit.stdout[-400:])
+        written.append(out)
+    for out in written:
+        print(f'written: {out} (redaction audit clean)')
+
+
+if __name__ == '__main__':
+    main()

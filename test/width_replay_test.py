@@ -89,5 +89,37 @@ class WidthReplay(unittest.TestCase):
         self.assertIn('partial consumption', text)
 
 
+class Sweep(unittest.TestCase):
+    def test_the_level_sustained_for_n_minutes_on_k_days(self):
+        tool = _load()
+        day = 1440
+        # Day 0: 10 cores for 6 minutes; day 1: 12 for 5 minutes with a missing minute after 3; day 2: 8 for 20 minutes.
+        minutes, values = [], []
+        for d, (level, length, hole) in enumerate(((10.0, 6, None), (12.0, 5, 3), (8.0, 20, None))):
+            for i in range(60):
+                if hole is not None and i == 10 + hole:
+                    continue
+                minutes.append(d * day + 600 + i)
+                values.append(level if 10 <= i < 10 + length + (1 if hole is not None else 0) else 1.0)
+        levels = tool.sustained_levels(minutes, values, (5, 15))
+        self.assertEqual(levels[5], {0: 10.0, 1: 1.0, 2: 8.0}, 'a missing minute breaks the episode of day 1')
+        self.assertEqual(levels[15], {0: 1.0, 1: 1.0, 2: 8.0})
+        self.assertEqual([tool.level_on_days(levels[5], k) for k in (1, 2, 3, 4)], [10.0, 8.0, 1.0, 0.0])
+        kept = tool.sustained_levels(minutes, values, (5,), keep=lambda m: m // day != 0)
+        self.assertEqual(kept[5], {1: 1.0, 2: 8.0}, 'minutes outside the hours kept are not counted')
+
+    def test_the_sweep_takes_lpars_by_installed_vps(self):
+        tool = _load()
+        states = {'a': {'virtual_cpus': 20, 'entitlement': 6.0}, 'b': {'virtual_cpus': 2, 'entitlement': 1.0}, 'c': {'virtual_cpus': 8, 'entitlement': 1.0}}
+        r = tool.sweep(_rows(), states, 4)
+        self.assertEqual(set(r), {'a', 'c'})
+        self.assertEqual((r['a']['max'], r['a']['all'][(5, 1)], r['a']['all'][(5, 2)], r['a']['all'][(15, 1)]), (11.0, 9.5, 0.0, 2.0))
+        self.assertEqual(r['a']['online'][(5, 1)], 9.5, 'a Monday at 09:00 is in the online hours')
+        a = argparse.Namespace(system='sys_bbbbbb', min_vps=4)
+        text = tool.sweep_report(r, states, lambda vm: 'vm_' + vm * 6, a, ['data 10 bytes'])
+        self.assertIn('vm_aaaaaa', text)
+        self.assertNotIn('vm_bbbbbb', text)
+
+
 if __name__ == '__main__':
     unittest.main()
