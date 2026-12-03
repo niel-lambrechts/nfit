@@ -20,7 +20,7 @@ close $fh;
 
 my $code = '';
 for my $name (qw(_resolve_current_cycle_pair _ceil_ratio _current_cycle_action_text _cycle_entitlement_parts_text _coarse_note_text _coarse_review_text
-                 _coarse_review_advisories _coarse_review_action _current_cycle_pair_from_results _profile_tier_floor _tier_guarantee_floor))
+                 _coarse_review_advisories _coarse_review_action _current_cycle_pair_from_results _profile_tier_floor _profile_floor_own _tier_guarantee_floor))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -431,6 +431,42 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
     check('the pair of a derivation, tier floor binding', $shown, Ent => 0.75, VP => 2, Binding => ['TIER_FLOOR']);
     delete $results->{CoreResults}{ProfileDebugInfo};
     check('without a recorded demand the target stands, as in the CSV', UUT::_current_cycle_pair_from_results($results, 'G3'), Ent => 0.50, VP => 2);
+}
+
+# A rise that only the tier floor at the target VPs asks for (review of 3 December): the worked case is 6.00 on 20
+# VPs, own workload 0.754, protected peak 8.8228 at a 60% budget, target 8.60 on 9 VPs.
+{
+    my $floor = UUT::_profile_tier_floor({ GuaranteeDemand => 8.8228, DispatchBudgetFraction => 0.60 }, { pool_cpu => 70 });
+    my %case = (target_ent => 8.60, target_vp => 9, current_ent => 6.00, current_vp => 20, tier_floor => $floor, floor_own => 0.7540);
+    $r = pair(%case, step_vp => 19);
+    check('at 19 VPs the floor needs nothing: the installed entitlement is kept', $r, Ent => 6.00, VP => 19, Status => 'STAGED', Binding => ['CYCLE_WIDTH']);
+    is($r->{TargetEnt}, 8.60, 'the target stays 8.60');
+    is_deeply($r->{CycleWidth}, { Own => 0.75, Floor => 0, VPs => 19 }, 'what the cycle width needed is recorded');
+    like(UUT::_current_cycle_action_text($r, 6.00, 20, 9),
+         qr/^Reduce VPs 20 to 19\..*Target 8\.60 entitlement on 9 VPs over later cycles\./, 'the action keeps the target visible');
+    like(UUT::_current_cycle_action_text($r, 6.00, 20, 9),
+         qr/On 19 VPs the tier's pool-borrowing limit needs no more than 6\.00 entitlement; the target entitlement applies at the target VPs\./,
+         'and says why the entitlement is not raised this cycle');
+    $r = pair(%case, step_vp => 10);
+    check('at 10 VPs this cycle does need a rise, to the floor of 10 VPs', $r, Ent => 7.06, VP => 10, Binding => ['CYCLE_WIDTH']);
+    like(UUT::_current_cycle_action_text($r, 6.00, 20, 9), qr/On 10 VPs the tier's pool-borrowing limit needs 7\.06 entitlement/, 'the rise is stated at its width');
+    $r = pair(%case, step_vp => 9);
+    check('at the target VPs the target entitlement applies', $r, Ent => 8.60, VP => 9, Status => 'APPLY', Binding => []);
+    $r = pair(%case, step_vp => 19, floor_own => 7.20);
+    check('a workload that itself needs more is raised to its own figure', $r, Ent => 7.20, VP => 19, Binding => ['CYCLE_WIDTH']);
+    $r = pair(%case, step_vp => 19, floor_own => undef);
+    check('without the record the target is set, as before', $r, Ent => 8.60, VP => 19, Binding => []);
+    $r = pair(%case, step_vp => 19, tier_floor => undef);
+    check('without the floor of the width the target is set, as before', $r, Ent => 8.60, VP => 19, Binding => []);
+    # A cut is not this rule's: the existing floor of the pair's own VPs limits it.
+    $r = pair(target_ent => 4.40, target_vp => 5, step_vp => 10, current_ent => 6.00, current_vp => 20,
+              tier_floor => UUT::_profile_tier_floor({ GuaranteeDemand => 4.7439, DispatchBudgetFraction => 0.60 }, { pool_cpu => 70 }), floor_own => 0.92);
+    check('a cut to the target is unchanged', $r, Ent => 4.40, VP => 10, Binding => []);
+    # A user pool that cannot hold the target keeps its own limit.
+    $r = pair(%case, step_vp => 19, pool_size => 7);
+    ok((grep { $_ eq 'POOL_SIZE' } @{ $r->{Binding} }) && !(grep { $_ eq 'CYCLE_WIDTH' } @{ $r->{Binding} }), 'the pool maximum keeps its own limit');
+    is(UUT::_profile_floor_own({ TargetWidthFloorOwn => '0.7540' }), 0.754, 'the record of the sizing is read');
+    is(UUT::_profile_floor_own({}), undef, 'no record where the floor at the target width did not raise the target');
 }
 
 done_testing();
