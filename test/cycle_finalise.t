@@ -38,7 +38,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
                      _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_group_totals _cycle_group_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
-                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name
+                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold
@@ -187,7 +187,7 @@ is(UUT::_cycle_rewrite_csv($out, { sa => { entitlement => '3.00', VPs => 4, acti
     is_deeply([ map { UUT::_csv_title($_, \%profiles) } ('VM', 'TIER', 'Serial', 'SystemType', 'Current - ENT', 'Current - VCPU', 'NFIT - ENT', 'NFIT - VCPU',
                                                           'NFIT - Action', 'VM_Comments', 'Pressure', 'PressureDetail', 'Peak', 'Peak_P-99W1') ],
               [ 'VM', 'Tier', 'System Serial', 'System Type', 'Current EC', 'Current VP', 'Cycle EC', 'Cycle VP', 'Action', 'Flags', 'Pressure', 'Pressure Detail',
-                'Peak PhysC', 'P99 PhysC' ], 'titles: Current, Cycle and Target with EC and VP; Pressure keeps its name');
+                'Peak PhysC', 'Credible Peak' ], 'titles: Current, Cycle and Target with EC and VP; Pressure keeps its name');
     is_deeply([ map { UUT::_csv_title($_, \%profiles) } ('G3-95W15', 'G3-95W15_rVCPU', 'P-99W1', 'P-99W1_rVCPU', 'X9_rVCPU', 'Target EC', 'Min Pool Size') ],
               [ 'G3-95W15 EC', 'G3-95W15 VP', 'P-99W1 EC', 'P-99W1 VP', 'X9_rVCPU', 'Target EC', 'Min Pool Size' ], 'titles: a profile is a pair, EC and VP; another name stays');
     is_deeply([ map { UUT::_csv_title($_) } ('GrowthAdj_Source', 'T3_SeasonalMultiplier', 'MultiplierN', 'P99_PredictedDelta', 'DemandSource', 'G3-95W15') ],
@@ -202,6 +202,19 @@ is(UUT::_cycle_rewrite_csv($out, { sa => { entitlement => '3.00', VPs => 4, acti
                          'Peak', 'Peak_P-99W1', 'G3-95W15', 'G3-95W15_rVCPU', 'P-99W1', 'P-99W1_rVCPU', 'GrowthAdj', 'SystemName' ],
               'order: identity, placement, decision, evidence, each profile as its pair, the model columns, the managed system\'s name last; no pair for this cycle of a profile');
     is(UUT::_csv_title('SystemName'), 'System Name', 'title: System Name beside System Serial');
+    # The Credible Measured Peak (review of 4 December 2026): Credible Peak in the CSV, defined once in the reference with the
+    # percentile and window of the run and the weighting of its model; Peak_P-99W1 stays the profile's identifier.
+    is(UUT::_csv_title('Peak_P-99W1', \%profiles), 'Credible Peak', 'title: Credible Peak, beside Peak PhysC');
+    my @term = UUT::_credible_peak_term_lines('-p 99.75 -w 1 --filter-above-perc 30 --decay high', 'states');
+    like($term[0], qr/^  Credible Measured  A high-percentile measure of physical CPU consumption \(PhysC\), in cores, that/, 'the term, on two label lines');
+    like($term[1], qr/^  Peak               \S/, 'and its second label line');
+    my $term = join(' ', map { substr($_, 21) } @term);
+    like($term, qr/reduces the influence of isolated spikes\. In this run: the 99\.75th percentile of 1-minute moving averages \(SMA\) of PhysC, taken over the readings at or above their 30th percentile \(profile Peak_P-99W1\)\. Each configuration state is measured, and recent states carry greater weight \(hybrid state-time decay\)\./,
+         'the percentile and window of the run, and the weighting of hybrid state-time decay');
+    like(join(' ', map { substr($_, 21) } UUT::_credible_peak_term_lines('-w 5 -p 98', 'windows')), qr/the 98th percentile of 5-minute moving averages .* recent windows carry greater weight \(windowed decay\)/,
+         'windowed decay; the flags in any order');
+    like(join(' ', map { substr($_, 21) } UUT::_credible_peak_term_lines(undef, 'none')), qr/the 99th percentile of 1-minute .* for each configuration state, without recency weighting/, 'no profile flags: the defaults');
+    ok(!(grep { length($_) > 98 } @term), 'within the line width');
     # The role as read, never forced; the capped mode as reported, never guessed.
     is_deeply([ map { UUT::_csv_role_label(@$_) } ([ 0, undef ], [ 1, 'standby' ], [ 0, 'active' ], [ 0, 'standby', 0 ], [ 0, 'standby', 1 ], [ 0, 'multiple' ], [ 0, 'unknown' ]) ],
               [ '', 'VIOS', 'PowerHA active', 'PowerHA standby', 'PowerHA workload-bearing', 'PowerHA active (both nodes)', 'PowerHA unresolved' ],
@@ -296,9 +309,12 @@ like($fp->{assessment}, qr/^not assessed: no LPAR of the default Shared Processo
     my @todo = UUT::_cycle_action_lines([ { frame => 'FX', footprint => $r } ]);
     like(join(' ', map { s/^\s+//r } @todo), qr/^FX: check the pool reporting of 1 LPAR with CPU samples and no staged pool observations\. Detail: 1\.2 Sizing Actions in its rationale\.$/,
          'estate actions: the pool reporting of a frame, counted; the LPARs and what to check are in its rationale');
-    my (undef, $pc) = UUT::_cycle_footprint_lines('C1', [ { model => 'state-based', frame => 'FX', state => 'final', lpars => 3, totals => {}, resolved => 0, unresolved => 0, footprint => $r } ], [ 'h' ]);
+    my (undef, $pc, $pt) = UUT::_cycle_footprint_lines('C1', [ { model => 'state-based', frame => 'FX', state => 'final', lpars => 3, totals => {}, resolved => 0, unresolved => 0, footprint => $r } ], [ 'h' ]);
     like($pc->[0], qr/^"Cycle","Model","Group","System Name","System","Pool ID","Pool Name","LPARs",/, 'pool file: Pool Name beside Pool ID');
     ok((grep { /^"C1","state-based","","","FX","5","POOL_FIVE","1",/ } @$pc) && (grep { /^"C1","state-based","","","FX","0 \(default\)","DefaultPool",/ } @$pc), 'with each pool\'s name');
+    like(join("\n", @$pt), qr/^  FX \| Shared Processor Pool 5 \(POOL_FIVE\) \| maximum: /m, 'cycle-footprint.txt: the pool\'s name beside its ID');
+    is_deeply([ map { UUT::_days_earlier_text($_) } ([48], [48, 48], [15, 19, 48], [41, 48, 41, 45], [48, 48, 48, 48], []) ],
+              [ '48', '48, 48', '15, 19, 48', '41 to 48', '48', '?' ], 'days before the analysis end: each value up to three, else the range');
 }
 
 my $good = UUT::_cycle_footprint_frame($frame->({ status => 'agreed', processors => 8, reporters => 1, values => { 8 => 1 } }));

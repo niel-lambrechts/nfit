@@ -188,7 +188,7 @@ class PlanLayoutTest(unittest.TestCase):
             unlisted = re.search(r'Reference profiles, not in the CSV or the saved plan \(csv_output = false\): ([^;]*); their derivation is in the profiles file\.', ' '.join(table.split()))
             named = listed + (unlisted.group(1).split(', ') if unlisted else []) + ['Peak_P-99W1']
             self.assertEqual(sorted(named), sorted(there), vm)                       # every profile of the profiles file is accounted for in the rationale
-            self.assertRegex(table, r'\n  Peak_P-99W1 +measurement only: the peak the sizing refers to, not a recommendation')
+            self.assertRegex(table, r'\n  Peak_P-99W1 +measurement only: the Credible Measured Peak the sizing refers to, not a recommendation')
         # The pair: the same report identity, each naming the other; no resolved recommendation is repeated in the profiles file.
         identity = self.log[:self.log.index('\nIn this file:')]
         self.assertTrue(self.profiles.startswith(identity))

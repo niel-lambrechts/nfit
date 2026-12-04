@@ -68,6 +68,16 @@ class FigureCompare(unittest.TestCase):
            'd,,G3,,G,G3-95W15,1.00,2,1.00,2,1.00,2,Historic: moved.,[HISTORIC],1.00,2\n'
            'new,,G3,,G,G3-95W15,1.00,2,1.00,2,1.00,2,Hold.,,1.00,2\n')
 
+    def test_a_renamed_title_and_an_added_name_column_are_presentation(self):
+        # P99 PhysC is published as Credible Peak, and System Name is added at the end (4 December 2026).
+        golden = _load_golden()
+        base = 'VM,Cycle EC,P99 PhysC\nlpar1,0.50,0.31\n'
+        same = golden.classify_csv(base, 'VM,Cycle EC,Credible Peak,System Name\nlpar1,0.50,0.31,FRAME-A\n')
+        self.assertEqual((same['header'], same['cells']), (True, 0))
+        moved = golden.classify_csv(base, 'VM,Cycle EC,Credible Peak,System Name\nlpar1,0.50,0.33,FRAME-A\n')
+        self.assertEqual((moved['header'], moved['cells']), (True, 1))
+        self.assertIn('Credible Peak: 0.31 -> 0.33', moved['cell_lines'][0])
+
     def test_layouts_are_read_as_figures(self):
         golden = _load_golden()
         old, new = golden.figure_rows(self.OLD), golden.figure_rows(self.NEW)

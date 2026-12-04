@@ -283,7 +283,7 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
          'other profiles: what the figures are');
     like($table[-3], qr/^  Profile\s+Target \(EC \/ VP\)\s+Cycle \(EC \/ VP\)\s*$/, 'other profiles: the columns named for what they are');
     like($table[-2], qr/^  G1\s+1\.80 \/ 3\s+1\.90 \/ 4\s*$/, 'other profiles: a row');
-    like($table[-1], qr/^  Peak_P\s+measurement only: the peak the sizing refers to, not a recommendation$/, 'other profiles: the measurement-only profile is no recommendation');
+    like($table[-1], qr/^  Peak_P\s+measurement only: the Credible Measured Peak the sizing refers to, not a recommendation$/, 'other profiles: the measurement-only profile is no recommendation');
     is($blocks->{down}{profiles}, undef, 'an LPAR with one profile has no table');
 }
 

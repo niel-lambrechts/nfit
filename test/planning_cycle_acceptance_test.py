@@ -290,7 +290,7 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
         old = {'VM': 'a', 'TIER': 'G3', 'Current - ENT': '1.00', 'NFIT - ENT': '0.80', 'NFIT - VCPU': '2', 'NFIT - Action': 'x', 'VM_Comments': '',
                'Peak': '1.2', 'Peak_P-99W1': '1.1', 'G3-95W15': '0.80', 'G3-95W15_rENT_Tactical': '0.80', 'G3-95W15_rVCPU_Tactical': '2', 'GrowthAdj': '0'}
         self.assertEqual(self.module.modern_row(old), {'VM': 'a', 'Tier': 'G3', 'Current EC': '1.00', 'Cycle EC': '0.80', 'Cycle VP': '2', 'Action': 'x', 'Flags': '',
-                                                       'Peak PhysC': '1.2', 'P99 PhysC': '1.1', 'G3-95W15 EC': '0.80', 'Growth Adj': '0'})
+                                                       'Peak PhysC': '1.2', 'Credible Peak': '1.1', 'G3-95W15 EC': '0.80', 'Growth Adj': '0'})
         new = {'VM': 'a', 'Cycle EC': '0.80', 'G3-95W15 EC': '0.80'}
         self.assertEqual(self.module.modern_row(new), new)
 
