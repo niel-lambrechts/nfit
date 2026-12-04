@@ -47,6 +47,13 @@ class VocabularyCache(unittest.TestCase):
         self.assertRegex(out, r'^frame sys_[0-9a-f]{6} \(sys_[0-9a-f]{6}\) in grp_[0-9a-f]{6}; default grp_[0-9a-f]{6}; LPAR vm_[0-9a-f]{6}$')
         self.assertNotIn('MGSYS', out)
 
+    def test_pool_names_of_the_vm_configuration_are_redacted(self):
+        # procpool_name of config-all*.csv: shown by nfit-profile beside the pool ID; the default pool's name stays readable.
+        (self.root / 'config-all.csv').write_text('hostname,serial,procpool_id,procpool_name\nlparq2,X,6,KESTREL_SAP_PRD\nlparq3,X,0,DefaultPool\n')
+        out = run(self.root, 'Pool 6 (KESTREL_SAP_PRD): trial increase; Pool 0 (DefaultPool)\n', self.secret).stdout
+        self.assertNotIn('KESTREL_SAP_PRD', out)
+        self.assertRegex(out, r'^Pool 6 \(pool_[0-9a-f]{6}\): trial increase; Pool 0 \(DefaultPool\)$')
+
     def test_cache_written_and_used_when_stage_is_unreadable(self):
         first = run(self.root, f'path /x/{SYSTEM}/y\n', self.secret)
         self.assertNotIn(SYSTEM, first.stdout)
