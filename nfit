@@ -65,7 +65,27 @@ my $VERSION = '9.26.219.0';
 #      not be served. One-minute results are recomputed to the same values.
 #   6: clipping results carry ceilingEvidence (v10 D-049); earlier entries lack
 #      it and must not be served. Every other value is recomputed unchanged.
-my $L2_CACHE_FORMAT_VERSION = 6;
+#   7: impossible CPU readings are excluded at read (D-059); an earlier entry
+#      can hold a maximum taken from one and must not be served.
+my $L2_CACHE_FORMAT_VERSION = 7;
+
+# --- Impossible CPU readings (D-059) ---
+# A PhysC or PhysB reading above what the LPAR's virtual processors can consume
+# is a collector fault (two readings near 469 million cores on a 1-VP LPAR, QA
+# capture of 5 November 2026). The staged row is kept; the reading is excluded
+# here, at read: it is absent, never zero. The run queue of the same sample is
+# kept for the transforms that need no CPU reading (AbsRunQ). The paired PhysB
+# outputs keep their own rejection and its counters (cAboveCeiling,
+# bAboveCeiling: the same bound, see _paired_ceiling), so they are handed the
+# reading as staged.
+# The bound is conservative: the highest VP count of any configuration state of
+# the LPAR in the capture (state times are six-hour buckets, so the state in
+# force at a sample is uncertain around a DLPAR change), with a margin for
+# measurement precision. A state the stager made up for an LPAR without
+# configuration (processor type "Unknown") sets no bound; without a bound
+# nothing is excluded.
+my %CPU_LIMIT_RULE = (version => 'cpu-credible-1', margin => 1.05, absolute => 0.05);
+my %CPU_EXCLUDED;                              # LPAR => samples whose CPU reading was excluded in this pass
 
 # --- L1 data-cache schema ---
 # Versions of .nfit.cache.data this engine reads. Schema 1 is the original
@@ -3832,6 +3852,23 @@ sub _sample_store_load
     return @out;
 }
 
+# The highest CPU reading that is credible for an LPAR (see %CPU_LIMIT_RULE), or
+# undef where no configuration state gives a VP count. Pure.
+sub _cpu_credible_limit
+{
+    my ($states) = @_;
+    my $vps;
+    foreach my $state (@{ $states // [] })
+    {
+        my $md = (ref($state) eq 'HASH' && ref($state->{metadata}) eq 'HASH') ? $state->{metadata} : next;
+        next if (($md->{proc_type} // '') eq 'Unknown');
+        my $v = $md->{virtual_cpus};
+        next unless (defined $v && looks_like_number($v) && $v >= 1);
+        $vps = $v if (!defined $vps || $v > $vps);
+    }
+    return defined $vps ? $vps * $CPU_LIMIT_RULE{margin} + $CPU_LIMIT_RULE{absolute} : undef;
+}
+
 # ==============================================================================
 # SUBROUTINE: _columnar_pass
 # PURPOSE:    The single pass, driven from the sample store: one VM at a time,
@@ -3905,9 +3942,10 @@ sub _columnar_pass
         my $states  = $states_by_vm->{$vm};
         my @state_span = map { [ $_->{start_time}->epoch, $_->{end_time}->epoch ] } @$states;
         my $ceiling = $paired_ctx ? _paired_ceiling($paired_ctx, $vm, $states) : undef;
+        my $cpu_limit = _cpu_credible_limit($states);
 
         # --- Per sample: date filters, raw peak, bin and filter classes ---
-        my (%admitted, @bin, @smt, @day, %class_list, @class_rules);
+        my (%admitted, @bin, @smt, @day, @cpu_bad, %class_list, @class_rules);
         foreach my $class (keys %classes)
         {
             my $list = $class_list{$class} = [];
@@ -3926,9 +3964,16 @@ sub _columnar_pass
             next if $admit < 0;
             $day[$i] = $day;
 
+            # An impossible CPU reading is no reading from here on (D-059); the run queue stays.
+            if (defined $cpu_limit && looks_like_number($physc_col->[$i]) && $physc_col->[$i] > $cpu_limit)
+            {
+                $cpu_bad[$i] = 1;
+                $CPU_EXCLUDED{$vm}++;
+            }
+
             # True raw peak and its timestamp (before the state lookup, as in the text pass).
             my $physc = $physc_col->[$i];
-            if (looks_like_number($physc) && $physc > ($c->{raw_peak_tracker}{$vm} // 0))
+            if (!$cpu_bad[$i] && looks_like_number($physc) && $physc > ($c->{raw_peak_tracker}{$vm} // 0))
             {
                 $c->{raw_peak_tracker}{$vm} = $physc;
                 my $second = $ts_epoch % 86400;
@@ -4015,6 +4060,7 @@ sub _columnar_pass
                     _paired_update($paired_ctx, $vm, $bin_key, $key, $entry, $epoch->[$i], $physc,
                                    ($physb_col ? $physb_col->[$i] : undef), $ceiling, ($freq_col ? $freq_col->[$i] : undef));
                 }
+                next if ($cpu_bad[$i] && !$is_absrq);          # CPU reading excluded (D-059)
                 if (!defined $current_bin || $bin_key ne $current_bin)
                 {
                     $current_bin   = $bin_key;
@@ -4532,6 +4578,7 @@ sub run_single_pass_from_manifest {
         });
     }
 
+    my %cpu_limit_of;                             # LPAR => credible CPU limit (D-059), worked out once
     while (!$sample_store && defined(my $line = <$data_fh>)) {
         $record_counter++;
 
@@ -4601,6 +4648,18 @@ sub run_single_pass_from_manifest {
             }
         }
 
+        # An impossible CPU reading is no reading from here on (D-059), as in the columnar pass; the run queue stays.
+        my $cpu_excluded = 0;
+        if (exists $vms_to_process{$vm} && exists $states_by_vm->{$vm})
+        {
+            my $cpu_limit = exists $cpu_limit_of{$vm} ? $cpu_limit_of{$vm} : ($cpu_limit_of{$vm} = _cpu_credible_limit($states_by_vm->{$vm}));
+            if (defined $cpu_limit && $physc > $cpu_limit)
+            {
+                $cpu_excluded = 1;
+                $CPU_EXCLUDED{$vm}++;
+            }
+        }
+
         if ($paired_ctx) {
             # Observed range of the cache within the analysis window (all VMs).
             my $e = $tp->epoch;
@@ -4610,6 +4669,7 @@ sub run_single_pass_from_manifest {
 
         process_data_point($tp, $vm, $physc, $runq, $manifest, $states_by_vm, \%analysis_data, \%raw_data, \%transform_states, \%persistent_transform_states, \%daily_raw_data, {
             paired_ctx                => $paired_ctx,
+            cpu_excluded              => $cpu_excluded,
             physb                     => $physb,
             freqpct                   => $freqpct,
             vms_to_process            => \%vms_to_process,
@@ -4811,7 +4871,7 @@ sub process_data_point {
     # Where two samples are tied, the first-seen timestamp is kept (no update on equal).
     my $raw_peak_tracker = $filters->{raw_peak_tracker};
     my $raw_peak_timestamp_tracker = $filters->{raw_peak_timestamp_tracker};
-    if (looks_like_number($physc) && $physc > ($raw_peak_tracker->{$vm} // 0)) {
+    if (!$filters->{cpu_excluded} && looks_like_number($physc) && $physc > ($raw_peak_tracker->{$vm} // 0)) {
         $raw_peak_tracker->{$vm}           = $physc;
         $raw_peak_timestamp_tracker->{$vm} = $tp->datetime;
     }
@@ -4891,6 +4951,7 @@ sub process_data_point {
             _paired_update($filters->{paired_ctx}, $vm, $bin_key, $key, $entry, $ts_epoch, $physc, $filters->{physb},
                            _paired_ceiling($filters->{paired_ctx}, $vm, $states_by_vm->{$vm}), $filters->{freqpct});
         }
+        next if ($filters->{cpu_excluded} && $entry->{metric} ne 'AbsRunQ');      # CPU reading excluded (D-059)
 
         # --- Data processing continues only if the data point was not filtered out ---
         # This tracks the PEAK of the rolling average, which is bin-specific.
@@ -5472,6 +5533,8 @@ sub assemble_output {
             # we add it to the metadata of the LAST state reported for the VM.
             if (@output_objects && exists $raw_peak_tracker_ref->{$vm_name}) {
                 $output_objects[-1]->{metadata}{peakPhyscFromLatestState} = apply_rounding($raw_peak_tracker_ref->{$vm_name}, $round_increment, $rounding_method);
+                # CPU readings excluded as impossible (D-059), stated once for the LPAR.
+                $output_objects[-1]->{metadata}{excludedCpuSamples} = $CPU_EXCLUDED{$vm_name} + 0 if ($CPU_EXCLUDED{$vm_name});
             }
             # Emit peak timestamp alongside the raw peak value.  Both are VM-level
             # metadata; both are attached to the final state object for the VM.
@@ -5800,6 +5863,8 @@ sub assemble_aggregated_output {
     # Use the TRUE raw peak from the tracker (Point 10, Peak Invariant)
     if (exists $raw_peak_tracker_ref->{$vm_name}) {
         $output_obj->{metadata}{peakPhyscFromLatestState} = apply_rounding($raw_peak_tracker_ref->{$vm_name}, $round_increment, $rounding_method);
+        # CPU readings excluded as impossible (D-059), stated once for the LPAR.
+        $output_obj->{metadata}{excludedCpuSamples} = $CPU_EXCLUDED{$vm_name} + 0 if ($CPU_EXCLUDED{$vm_name});
     }
     # Emit peak timestamp alongside the raw peak value for occurrence-level audit.
     if (defined $raw_peak_timestamp_tracker_ref->{$vm_name}) {
