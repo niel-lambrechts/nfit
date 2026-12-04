@@ -38,7 +38,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
                      _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_group_totals _cycle_group_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
-                     _plain_day _historic_action _cycle_membership
+                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold
@@ -54,7 +54,7 @@ my %constant = map { my ($v) = $src =~ /^my \$$_\s*=\s*([0-9.e-]+);/m or die "$_
 my ($grace) = $src =~ /^my \$PRESENCE_GRACE_DAYS\s*=\s*(\d+);/m or die "PRESENCE_GRACE_DAYS not found\n";
 my ($interval) = $src =~ /^my %EVIDENCE_INTERVAL\s*=\s*(\(.*?\));/m or die "EVIDENCE_INTERVAL not found\n";
 eval "package UUT; use JSON; use POSIX qw(ceil floor); use List::Util qw(sum sum0 min max uniq); use Scalar::Util qw(looks_like_number);\n"
-   . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$PEAK_PROFILE_NAME = 'Peak'; our \$RATIONALE_LINE_WIDTH = 118; our \$RATIONALE_UNBREAKABLE = 60; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$apply_seasonality_event; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval;\n"
+   . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$PEAK_PROFILE_NAME = 'Peak'; our \$vms_config; our \$RATIONALE_LINE_WIDTH = 118; our \$RATIONALE_UNBREAKABLE = 60; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$apply_seasonality_event; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval;\n"
    . "our %MEMBER_EXPOSURE_RULES = (localScarceAbsCores => 0.10, localScarceRel => 0.02); our %POOL_REDUCTION_RULE = (minDays => 28, minCoverage => 0.99, minDayCoverage => 0.90); our %JOINT_CHECK_RULE = (version => 'joint-check-1', maxReadings => 5000); our %FRAME_USE_RULE = (wholeTolerance => 0.02);\n$code 1;"
    or die "harness eval failed: $@\n";
 
@@ -199,8 +199,9 @@ is(UUT::_cycle_rewrite_csv($out, { sa => { entitlement => '3.00', VPs => 4, acti
                                           [ { name => 'Peak_P-99W1' }, { name => 'G3-95W15' }, { name => 'P-99W1' } ]);
     is_deeply($header, [ 'VM', 'Role', 'TIER', 'Hint', 'Pattern', 'Planning Profile', 'Serial', 'SystemType', 'Pool ID', 'Pool Name', 'Pool Size', 'Min Pool Size', 'SMT', 'Capped',
                          'Current - ENT', 'Current - VCPU', 'NFIT - ENT', 'NFIT - VCPU', 'Target EC', 'Target VP', 'NFIT - Action', 'VM_Comments', 'Pressure', 'PressureDetail',
-                         'Peak', 'Peak_P-99W1', 'G3-95W15', 'G3-95W15_rVCPU', 'P-99W1', 'P-99W1_rVCPU', 'GrowthAdj' ],
-              'order: identity, placement, decision, evidence, each profile as its pair, the model columns; no pair for this cycle of a profile');
+                         'Peak', 'Peak_P-99W1', 'G3-95W15', 'G3-95W15_rVCPU', 'P-99W1', 'P-99W1_rVCPU', 'GrowthAdj', 'SystemName' ],
+              'order: identity, placement, decision, evidence, each profile as its pair, the model columns, the managed system\'s name last; no pair for this cycle of a profile');
+    is(UUT::_csv_title('SystemName'), 'System Name', 'title: System Name beside System Serial');
     # The role as read, never forced; the capped mode as reported, never guessed.
     is_deeply([ map { UUT::_csv_role_label(@$_) } ([ 0, undef ], [ 1, 'standby' ], [ 0, 'active' ], [ 0, 'standby', 0 ], [ 0, 'standby', 1 ], [ 0, 'multiple' ], [ 0, 'unknown' ]) ],
               [ '', 'VIOS', 'PowerHA active', 'PowerHA standby', 'PowerHA workload-bearing', 'PowerHA active (both nodes)', 'PowerHA unresolved' ],
@@ -299,7 +300,18 @@ like($all, qr/Model: hybrid-state-decay \(primary view\)\n-+\n  Not analysed in 
 like($all, qr/^  FA\s+4\s+5\.00\s+6\.00\s+7\.00\s+9\/10\/8\s+final$/m, 'a frame: installed, this cycle and full, in the order of every other table');
 like($all, qr/^  Managed System\s+LPARs\s+Current EC\s+Cycle EC\s+Target EC\s+VP \(Cur\/Cyc\/Tgt\)\s+State$/m, 'and the columns are named so');
 unlike($all, qr/Allocation by group/, 'no managed system has a group: no group subtotals');
-is((split /,/, $frames->[0])[-1], '"Group"', 'frame file: the group is the last column');
+my @frame_head = map { s/^"|"$//gr } split /,/, $frames->[0];
+is_deeply([ @frame_head[0 .. 5] ], [ 'Cycle', 'Model', 'Group', 'System Name', 'System', 'State' ], 'frame file: which managed system comes first: group, name, serial, state');
+is_deeply([ grep { /Uncommitted|Spare (?:Cycle|Target)/ } @frame_head ], [], 'frame file: a balance is called a balance');
+require Text::ParseWords;
+my $frame_cell = sub
+{
+    my ($line, $name) = @_;
+    my %at;
+    @at{@frame_head} = (0 .. $#frame_head);
+    return (Text::ParseWords::parse_line(',', 0, $line))[ $at{$name} ];
+};
+is(scalar(Text::ParseWords::parse_line(',', 0, $frames->[1])), scalar(@frame_head), 'frame file: a cell for every column');
 
 # --- Group subtotals (group_name; review of 4 December 2026): a reporting calculation on the footprints ---------
 {
@@ -334,7 +346,7 @@ is((split /,/, $frames->[0])[-1], '"Group"', 'frame file: the group is the last 
     ok(index($g, 'Allocation by group') < index($g, '2.1 Managed System Summary'), 'above the detail of the managed systems');
     like($g =~ s/\s+/ /gr, qr/A subtotal adds allocations and their changes only: it is not a capacity statement\. Balances, shortfalls, prerequisites and measured utilisation stay with their managed systems \(2\.1\): a balance on one cannot cover a shortfall on another, and measured peaks of managed systems are not added/,
          'and what a subtotal is not');
-    like($gf->[1], qr/,"DC1"$/, 'frame file: the group of the managed system');
+    like($gf->[1], qr/^"C1","[^"]+","DC1","",/, 'frame file: the group of the managed system, before its name (none set here)');
     # A frame that clocks in later: the same calculation gives the refreshed subtotal and coverage.
     my $later = UUT::_cycle_group_totals([ @rows[0, 1], { model => 'state-based', frame => 'FD', state => 'final', group => 'DC1', footprint => $fc }, $rows[3] ]);
     is_deeply([ @{ $later->{groups}[0] }{qw(counted frames final Installed)} ], [ 3, 3, 2, 6.5 ], 'a later finalisation with one more frame: subtotal and coverage follow');
@@ -342,13 +354,30 @@ is((split /,/, $frames->[0])[-1], '"Group"', 'frame file: the group is the last 
 like($all, qr/of which VIOS\s+1\s+1\.00\s+1\.50\s+2\.00/, 'VIOS shown as part of the frame, not added to it');
 like($all, qr/Standbys across managed systems: 1 set, 2 UNRESOLVED/, 'unresolved standbys are stated on their frame');
 like(join(' ', map { s/^\s+//r } @$text), qr/Not counted: 1 LPAR last sampled before the analysis end \(48 days earlier\), installed entitlement 19\.00\. It is marked \[HISTORIC\] in the CSV: its figures are a record, not an action for this frame\. Of these, 0 moved to another frame analysed and 1 is seen on no other frame analysed \(not confirmed as moved or removed\)\./, 'the LPAR that left is named as not counted');
-like($frames->[1], qr/,"9","10","8","1","0","19\.00","0",/, 'frame file: LPARs that left (and how many are confirmed as moved), their installed entitlement, and LPARs on two frames');
+is_deeply([ map { $frame_cell->($frames->[1], $_) } ('Current VP', 'Cycle VP', 'Target VP', 'LPARs Left', 'LPARs Moved', 'LPARs Left Current EC', 'LPARs On Two Systems') ],
+          [ 9, 10, 8, 1, 0, '19.00', 0 ], 'frame file: LPARs that left (and how many are confirmed as moved), their installed entitlement, and LPARs on two frames');
+# --- name (nfit.vms.cfg [MGSYS:<serial>]): the text names the managed system, the CSV keeps the serial beside it ----------
+{
+    no warnings 'once';
+    local $UUT::vms_config = { names => { FA => 'PRD1-E1080' } };
+    my ($nf, $np, $nt) = UUT::_cycle_footprint_lines('C1', [
+        { model => 'state-based', frame => 'FA', state => 'final', lpars => 4, totals => \%groups, resolved => 0, unresolved => 0, footprint => $good },
+        { model => 'state-based', frame => 'FB', state => 'final', lpars => 4, totals => \%groups, resolved => 0, unresolved => 0, footprint => $good } ], [ 'h' ]);
+    my $named = join("\n", @$nt);
+    is_deeply([ map { [ $frame_cell->($_, 'System Name'), $frame_cell->($_, 'System') ] } @{$nf}[1, 2] ], [ [ 'PRD1-E1080', 'FA' ], [ '', 'FB' ] ],
+              'frame file: System Name beside the serial key, blank where none is set');
+    like($named, qr/^  PRD1-E1080\s+4\s+5\.00\s+6\.00\s+7\.00/m, 'the estate report names the managed system');
+    like($named, qr/^    Serial number    : FA$/m, 'and gives its serial once');
+    unlike($named, qr/Serial number\s+: FB/, 'no serial line where the name is the serial');
+    ok((grep { /^"C1","state-based","","PRD1-E1080","FA",/ } @$np), 'pool file: group, name and serial, as in the frame file');
+}
+
 like($all, qr/^  FC\s+not analysed$/m, 'an expected frame that was not analysed is listed without figures');
 like(($all =~ s/\s+/ /gr), qr/Managed systems analysed\s+10\.00\s+12\.00\s+14\.00\s+\(2 analysed; a sum of EC, not a capacity statement\)/, 'the sum over frames is labelled as no capacity statement');
 unlike($all =~ s/minutes? without spare capacity//gr, qr/\bfits\b|procure|consolidat|spare/i, 'no fit, procurement, consolidation or spare-capacity wording (the measured minutes without spare capacity aside)');
 is(scalar(@$frames), 4, 'frame file: a header and one row per frame of the model');
 is(scalar(@$pools), 5, 'pool file: each pool of each analysed frame on its own row');
-like($pools->[2], qr/^"C1","state-based","FA","5","2","4","3\.50","4\.00","4\.50","4","5","below the full requirement","","","","","","","","","","",""$/, 'a pool row counts the LPARs still there: maximum, the three sums and the maximum each needs');
+like($pools->[2], qr/^"C1","state-based","","","FA","5","2","4","3\.50","4\.00","4\.50","4","5","below the full requirement","","","","","","","","","","",""$/, 'a pool row counts the LPARs still there: maximum, the three sums and the maximum each needs');
 
 # -- Where an LPAR is at the analysis end, across the frames of a cycle (B15) --
 my $t = sub { my ($ymd, $hms) = @_; return Time::Piece->strptime("$ymd " . ($hms // '00:00:00'), '%Y-%m-%d %H:%M:%S')->epoch; };

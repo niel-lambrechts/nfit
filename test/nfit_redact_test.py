@@ -35,6 +35,18 @@ class VocabularyCache(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_managed_system_name_and_group_are_redacted(self):
+        # A [MGSYS:<serial>] stanza of nfit.vms.cfg: the serial and its name are system terms, the group a group term.
+        (self.root / 'etc').mkdir()
+        (self.root / 'etc' / 'nfit.vms.cfg').write_text('[GLOBAL]\ngroup_name = Site  North\n[MGSYS:Server-8888-YYY-SNQ7TEST2]\n'
+                                                       'name = PRD9-E1080-SNQ7T2\ngroup_name = DC Kestrel\n[lparq1]\ntier = G3\n')
+        text = 'frame PRD9-E1080-SNQ7T2 (Server-8888-YYY-SNQ7TEST2) in DC Kestrel; default Site North; LPAR lparq1\n'
+        out = run(self.root, text, self.secret).stdout
+        for term in ('PRD9-E1080-SNQ7T2', 'Server-8888-YYY-SNQ7TEST2', 'DC Kestrel', 'Site North', 'lparq1'):
+            self.assertNotIn(term, out)
+        self.assertRegex(out, r'^frame sys_[0-9a-f]{6} \(sys_[0-9a-f]{6}\) in grp_[0-9a-f]{6}; default grp_[0-9a-f]{6}; LPAR vm_[0-9a-f]{6}$')
+        self.assertNotIn('MGSYS', out)
+
     def test_cache_written_and_used_when_stage_is_unreadable(self):
         first = run(self.root, f'path /x/{SYSTEM}/y\n', self.secret)
         self.assertNotIn(SYSTEM, first.stdout)

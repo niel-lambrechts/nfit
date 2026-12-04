@@ -201,7 +201,7 @@ class CycleFinaliseTests(unittest.TestCase):
                          (str(sum(int(r['Current VP']) for r in published)), str(sum(int(r['Cycle VP']) for r in published))))
         self.assertEqual(row['Standby Cycle EC'], P.standby_row(root)['Cycle EC'])
         self.assertEqual((row['Shared Capacity'], row['Shared Capacity Check'], row['State']), ('32', 'agreed by 2 LPARs', 'final'))
-        self.assertAlmostEqual(float(row['Cycle EC Uncommitted']), 32 - float(row['Cycle EC']), places=2)
+        self.assertAlmostEqual(float(row['Cycle Balance']), 32 - float(row['Cycle EC']), places=2)
         self.assertEqual(row['Target EC'], summary_row(root, 'SYSHA1')['Target EC'])                 # one figure in both cycle files
         self.assertEqual((row['LPARs'], row['LPARs Left'], row['LPARs Left Current EC']), ('2', '0', '0.00'))
         members = P.load(outputs(root, 'SYSHA1')['plan'])['members']

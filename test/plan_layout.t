@@ -23,7 +23,7 @@ my $code = '';
 for my $name (qw(_rationale_assemble _plan_lpar_records _plan_lpar_status_text _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines
                  _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _cycle_frame_attention _cycle_attention_lines
                  _rationale_lpar_split _rationale_lpar_context _rationale_lpar_derived _rationale_lpar_layout _rationale_profiles_path _rationale_align_labels _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_fit_prose
-                 _plan_lpar_summary_blocks _cut_population_note _cycle_guarantee_check _assert_budget_invariant _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
+                 _mgsys_name _mgsys_configured_name _plan_lpar_summary_blocks _cut_population_note _cycle_guarantee_check _assert_budget_invariant _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -38,6 +38,7 @@ use Scalar::Util qw(looks_like_number);
 use List::Util qw(sum sum0 min max uniq);
 use Time::Piece;
 our \$FLOAT_EPSILON = 1e-9;
+our \$vms_config;
 our \$MIN_ENT_PER_VP = 0.05;
 our \$RATIONALE_LINE_WIDTH = 118;
 our \$RATIONALE_UNBREAKABLE = 60;

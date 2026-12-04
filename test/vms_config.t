@@ -18,7 +18,7 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $name (qw(parse_vms_config _vms_config_group _ha_clusters _report_vms_config _vms_config_settings _vms_config_global _vms_config_mgsys
+for my $name (qw(parse_vms_config _vms_config_group _mgsys_name _mgsys_configured_name _mgsys_label _ha_clusters _report_vms_config _vms_config_settings _vms_config_global _vms_config_mgsys
                  _vms_config_defaults _policy_setting))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -149,6 +149,21 @@ ok(!exists $c->{vms}{'MGSYS:FRAME_B'}, 'a managed-system stanza is not an LPAR')
               'the group of a managed system: its own, else the default');
     local $UUT::vms_config = cfg("[MGSYS:FRAME_B]\ngroup_name = DC1\n");
     is_deeply([ map { UUT::_vms_config_group($_) } 'FRAME_B', 'FRAME_C' ], [ 'DC1', undef ], 'without a default, a managed system without a group has none');
+}
+# --- name: the managed system's name in reports, in its [MGSYS:<serial>] stanza only ------------------------------
+{
+    my $n = cfg("[GLOBAL]\nname = Estate\n[MGSYS:FRAME_B]\nname = PRD1-E1080  B\ngroup_name = DC1\n[MGSYS:FRAME_C]\nname =\n[lp1]\nname = x\n");
+    is_deeply($n->{names}, { FRAME_B => 'PRD1-E1080 B' }, 'name: read from a managed-system stanza only');
+    is_deeply([ $n->{errors} // [], scalar(grep { /unknown setting 'name'/ } @{ $n->{warnings} }), scalar(grep { /'name' has no value/ } @{ $n->{warnings} }) ],
+              [ [], 1, 1 ], 'no error; in [GLOBAL] or an LPAR stanza it is an unknown setting, and an empty name is ignored');
+    ok(!exists(($n->{mgsys}{FRAME_B} // {})->{name}) && !exists $n->{global}{name}, 'kept apart from the sizing defaults');
+    local $UUT::vms_config = $n;
+    is_deeply([ map { UUT::_mgsys_name($_) } 'FRAME_B', 'FRAME_C', 'FRAME_Z' ], [ 'PRD1-E1080 B', 'FRAME_C', 'FRAME_Z' ], 'the name in reports: its own, else the serial');
+    is_deeply([ map { UUT::_mgsys_configured_name($_) } 'FRAME_B', 'FRAME_C' ], [ 'PRD1-E1080 B', undef ], 'the System Name cell: blank where none is set');
+    is_deeply([ map { UUT::_mgsys_label($_) } 'FRAME_B', 'FRAME_C' ], [ 'PRD1-E1080 B (FRAME_B)', 'FRAME_C' ], 'the rationale header: the name with its serial');
+    is(UUT::_mgsys_label('FRAME_B', 'Server-9080-HEX-SNFRAME_B'), 'PRD1-E1080 B (Server-9080-HEX-SNFRAME_B)', 'or with the identifier the stage gives');
+    local $UUT::vms_config = undef;
+    is(UUT::_mgsys_name('FRAME_B'), 'FRAME_B', 'no nfit.vms.cfg: the serial');
 }
 is_deeply($c->{clusters}, [ [qw(n1 n2)] ], 'clusters as before');
 

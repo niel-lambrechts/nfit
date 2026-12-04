@@ -26,7 +26,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_frame_use_summary _frame_check _frame_allocation _processor_mode _frame_check_lines _frame_check_csv_cells _lpar_present _days_before_end _safe_dig _ha_target_of_member
-                 _structural_shown_value _pool_units_text _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows))
+                 _structural_shown_value _pool_units_text _rationale_wrap _pool_reduction_parts _cycle_action_lines _mgsys_name _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -34,6 +34,7 @@ for my $name (qw(_frame_use_summary _frame_check _frame_allocation _processor_mo
 my ($grace) = $src =~ /^my \$PRESENCE_GRACE_DAYS\s*=\s*(\d+);/m or die "PRESENCE_GRACE_DAYS not found\n";
 eval qq{
 package UUT;
+our \$vms_config;
 use Scalar::Util qw(looks_like_number);
 use List::Util qw(max min sum);
 use JSON;
