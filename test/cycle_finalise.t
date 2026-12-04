@@ -286,6 +286,19 @@ like($fp->{assessment}, qr/^not assessed: no LPAR of the default Shared Processo
     my @c = UUT::_frame_check_lines($f->{frameCheck}, 'cycle');
     is_deeply([ @c[0 .. $#c - 3] ], [ @a[0 .. $#a - 3] ], 'the same section survives finalisation, apart from the line that says where it was made');
     is_deeply([ (UUT::_frame_check_csv_cells($f->{frameCheck}))[12 .. 15] ], [ '1.20', 0, '0.00', '0.00' ], 'cycle-footprint.csv: pool membership unknown, processor mode unknown, dedicated');
+    # Reporting kept with the plan (QA check-in of 4 December 2026): pool names, and the LPARs without staged pool observations.
+    my $r = UUT::_cycle_footprint_frame({ %$doc, reporting => { poolNames => { 5 => 'POOL_FIVE', 0 => 'DefaultPool' },
+                                                                 poolReporting => { missing => [ 'nx' ], control => 'u5' } } });
+    is_deeply({ map { ($_->{Pool} => $_->{Name}) } @{ $r->{pools} } }, { 0 => 'DefaultPool', 5 => 'POOL_FIVE' }, 'footprint: each pool with its name');
+    is_deeply([ map { $r->{$_} } qw(shared uncommitted) ], [ map { $f->{$_} } qw(shared uncommitted) ], 'reporting changes no figure of the footprint');
+    is_deeply([ map { [ @{$_}{qw(Pool Count Installed CurrentCycle Full)} ] } @{ $r->{pools} } ], [ map { [ @{$_}{qw(Pool Count Installed CurrentCycle Full)} ] } @{ $f->{pools} } ],
+              'nor of its pools');
+    my @todo = UUT::_cycle_action_lines([ { frame => 'FX', footprint => $r } ]);
+    like(join(' ', map { s/^\s+//r } @todo), qr/^FX: check the pool reporting of 1 LPAR with CPU samples and no staged pool observations\. Detail: 1\.2 Sizing Actions in its rationale\.$/,
+         'estate actions: the pool reporting of a frame, counted; the LPARs and what to check are in its rationale');
+    my (undef, $pc) = UUT::_cycle_footprint_lines('C1', [ { model => 'state-based', frame => 'FX', state => 'final', lpars => 3, totals => {}, resolved => 0, unresolved => 0, footprint => $r } ], [ 'h' ]);
+    like($pc->[0], qr/^"Cycle","Model","Group","System Name","System","Pool ID","Pool Name","LPARs",/, 'pool file: Pool Name beside Pool ID');
+    ok((grep { /^"C1","state-based","","","FX","5","POOL_FIVE","1",/ } @$pc) && (grep { /^"C1","state-based","","","FX","0 \(default\)","DefaultPool",/ } @$pc), 'with each pool\'s name');
 }
 
 my $good = UUT::_cycle_footprint_frame($frame->({ status => 'agreed', processors => 8, reporters => 1, values => { 8 => 1 } }));
@@ -377,7 +390,7 @@ like(($all =~ s/\s+/ /gr), qr/Managed systems analysed\s+10\.00\s+12\.00\s+14\.0
 unlike($all =~ s/minutes? without spare capacity//gr, qr/\bfits\b|procure|consolidat|spare/i, 'no fit, procurement, consolidation or spare-capacity wording (the measured minutes without spare capacity aside)');
 is(scalar(@$frames), 4, 'frame file: a header and one row per frame of the model');
 is(scalar(@$pools), 5, 'pool file: each pool of each analysed frame on its own row');
-like($pools->[2], qr/^"C1","state-based","","","FA","5","2","4","3\.50","4\.00","4\.50","4","5","below the full requirement","","","","","","","","","","",""$/, 'a pool row counts the LPARs still there: maximum, the three sums and the maximum each needs');
+like($pools->[2], qr/^"C1","state-based","","","FA","5","","2","4","3\.50","4\.00","4\.50","4","5","below the full requirement","","","","","","","","","","",""$/, 'a pool row counts the LPARs still there: maximum, the three sums and the maximum each needs');
 
 # -- Where an LPAR is at the analysis end, across the frames of a cycle (B15) --
 my $t = sub { my ($ymd, $hms) = @_; return Time::Piece->strptime("$ymd " . ($hms // '00:00:00'), '%Y-%m-%d %H:%M:%S')->epoch; };

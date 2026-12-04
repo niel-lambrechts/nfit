@@ -1078,6 +1078,7 @@ my $FRAME_SHARED_CAPACITY;     # of the frame being published (a standard run), 
 # processing units of (the total is a count of physical processors; its minute readings vary in the third decimal).
 my %FRAME_USE_RULE = (wholeTolerance => 0.02);
 my %FRAME_USE;                 # measured use of the frame's shared processors (B8), from the evidence pass
+my %FRAME_REPORTING;           # what the reports of a planning cycle state from this analysis: pool names, pool reporting, tier review
 my $PRESENCE_GRACE_DAYS = 2;    # an LPAR last sampled longer before the analysis end is taken to have left the frame (provisional)
 
 print STDERR "nfit-profile version $VERSION\n" if (!defined $show_version);
@@ -2303,6 +2304,12 @@ foreach my $system_serial (@target_systems_to_process)
         print {$LOG_FH} "                     Tier 1 (most conservative) adds headroom for latency-intolerant\n";
         print {$LOG_FH} "                     workloads; higher tiers favour efficiency. Tier influences dispatch\n";
         print {$LOG_FH} "                     sizing headroom and peak-floor padding.\n";
+        print {$LOG_FH} "\n";
+        print {$LOG_FH} "  Tier review        An action of Sizing Actions: LPARs with no tier set, planned on the\n";
+        print {$LOG_FH} "                     default tier 3, whose Hint (from the shape of its workload) points to\n";
+        print {$LOG_FH} "                     a higher tier: P, or tiers below 3 only, such as G1/2. The planner\n";
+        print {$LOG_FH} "                     confirms each LPAR's business priority; the Hint changes neither the\n";
+        print {$LOG_FH} "                     tier nor any figure.\n";
         print {$LOG_FH} "\n";
         print {$LOG_FH} "  GrowthAdj          Growth adjustment (e.g. Theil-Sen) applied to the baseline PhysC\n";
         print {$LOG_FH} "                     recommendation for growth-aware profiles. Expressed as a delta or\n";
@@ -3742,6 +3749,7 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         # per system before proceeding to the next.
         if (@vm_order) {
             my %proposals;
+            %FRAME_REPORTING = ();
             # Which LPARs are still on the frame at the analysis end (B15): those no longer sampled keep
             # their row as a record and are left out of the totals, the pool check and the footprint.
             my $sample_spans = _sample_spans($current_cache_path);
@@ -3872,10 +3880,19 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
                 { map { ($_ => 1) } grep { ref($assimilation_map_ref->{$_}) eq 'HASH' && ref($assimilation_map_ref->{$_}{Presence}) eq 'HASH'
                                            && $assimilation_map_ref->{$_}{Presence}{left} } keys %$assimilation_map_ref });
             _rationale_part($open_log_files{$system_identifier}, 'actions');
+            # The notes of the evidence, the pool names and the tier review: written in Sizing Actions and kept with the plan, so
+            # that the reports of a planning cycle state what this rationale states.
+            my $notes = _evidence_notes($assimilation_map_ref, \@vm_order, $SYSTEM_CPU_LIMITS);
+            my $pool_names = _pool_names([ map { [ _safe_dig($assimilation_map_ref, $_, 'Configuration', 'pool_id'),
+                                                   ($vm_config_data{$_} // {})->{pool_id}, ($vm_config_data{$_} // {})->{pool_name} ] } @vm_order ]);
+            my $tier_review = _tier_review([ map { [ $_, _safe_dig(\%proposals, $_, 'hint'), _safe_dig(\%proposals, $_, 'published', 'entitlement') ] }
+                grep { (_safe_dig($assimilation_map_ref, $_, 'Hinting', 'TierPolicySource') // '') eq 'DEFAULT_TIER_3'
+                       && !_safe_dig($assimilation_map_ref, $_, 'Presence', 'left') } @vm_order ]);
+            push @{ $notes->{actions} }, _tier_review_text($tier_review) if ($tier_review);
+            %FRAME_REPORTING = (poolNames => $pool_names, ($notes->{poolReporting} ? (poolReporting => $notes->{poolReporting}) : ()),
+                                ($tier_review ? (tierReview => $tier_review) : ()));
             my $action_count = _log_recommended_actions($open_log_files{$system_identifier}, $structural_summary, $exposure_summary, $pool_use_report, \%COARSE_REVIEW,
-                { %{ _evidence_notes($assimilation_map_ref, \@vm_order, $SYSTEM_CPU_LIMITS) },
-                  poolNames => _pool_names([ map { [ _safe_dig($assimilation_map_ref, $_, 'Configuration', 'pool_id'),
-                                                     ($vm_config_data{$_} // {})->{pool_id}, ($vm_config_data{$_} // {})->{pool_name} ] } @vm_order ]) });
+                { %$notes, poolNames => $pool_names });
             printf STDERR "  [INFO] Recommended actions: %d (see rationale)\n", $action_count;
             # The snapshot is also filed with the planner outputs: the store lives beside the staged
             # data and goes when that is restaged; the recommendations of a run should not.
@@ -19924,6 +19941,55 @@ sub _pool_exposure_reason
     return (defined $cache_dir && $POOL_EXPOSURE_AUTO{$cache_dir}) ? $POOL_EXPOSURE_AUTO{$cache_dir}[1] : 'no data';
 }
 
+# Whether a tier hint points to a higher tier than the default tier 3: P, or tiers below 3 only (G1/2, G2, B1/2, ...).
+# A hint that includes tier 3 or below (G2/3, G3/4) does not. The hint comes from the shape of the workload; whether
+# the LPAR's business priority is higher is for the planner to confirm. Pure.
+sub _hint_above_default_tier
+{
+    my ($hint) = @_;
+    return 0 unless (defined $hint);
+    return 1 if ($hint =~ /^\s*P\s*\z/);
+    my @tiers = ($hint =~ /(\d)/g);
+    return (@tiers && !grep { $_ >= 3 } @tiers) ? 1 : 0;
+}
+
+# The tier review of a managed system (QA check-in of 4 December 2026): the LPARs without a tier, planned on the
+# default tier 3, whose hint points to a higher tier. Those recommended at 0.05 EC come first. Pure.
+#   $rows : [ [ LPAR, hint, Cycle EC ], ... ] of the LPARs planned on the default tier 3
+# Returns { lpars => [ [ LPAR, hint, Cycle EC ], ... ] (in that order), atMinimum => count }, or undef when none.
+sub _tier_review
+{
+    my ($rows) = @_;
+    my @higher = grep { ref($_) eq 'ARRAY' && defined $_->[0] && _hint_above_default_tier($_->[1]) } @{ $rows // [] };
+    return undef unless (@higher);
+    my $minimum = sub { my ($ec) = @_; return (defined $ec && looks_like_number($ec) && $ec <= 0.05 + 1e-9) ? 1 : 0; };
+    my @ordered = sort { $minimum->($b->[2]) <=> $minimum->($a->[2]) || $a->[0] cmp $b->[0] } @higher;
+    return { lpars => [ map { [ $_->[0], $_->[1], ((defined $_->[2] && looks_like_number($_->[2])) ? 0 + sprintf('%.2f', $_->[2]) : undef) ] } @ordered ],
+             atMinimum => scalar(grep { $minimum->($_->[2]) } @higher) };
+}
+
+# The tier review as one action of Sizing Actions. A hint prompts the planner to confirm the LPAR's business priority:
+# it changes neither its tier nor any figure of the plan. Pure.
+sub _tier_review_text
+{
+    my ($review) = @_;
+    return undef unless (ref($review) eq 'HASH' && ref($review->{lpars}) eq 'ARRAY' && @{ $review->{lpars} });
+    my @lpars = @{ $review->{lpars} };
+    my $at = $review->{atMinimum} // 0;
+    my $item = sub { my ($l) = @_; return sprintf('%s (%s, %s)', $l->[0], $l->[1], (defined $l->[2] ? sprintf('%.2f', $l->[2]) : 'no Cycle EC')); };
+    my $n = scalar @lpars;
+    my @parts;
+    push @parts, sprintf('%s recommended at 0.05 EC (Hint, Cycle EC): %s.', ($at == $n ? ($n == 1 ? 'It is' : 'All are') : "First the $at"),
+                         join(', ', map { $item->($_) } @lpars[0 .. $at - 1])) if ($at);
+    push @parts, sprintf('%s: %s.', ($at ? 'Then' : ($n == 1 ? 'The LPAR (Hint, Cycle EC)' : 'The LPARs (Hint, Cycle EC)')),
+                         join(', ', map { $item->($_) } @lpars[$at .. $#lpars])) if ($at < $n);
+    return sprintf('Tier review: %d LPAR%s %s no tier set and %s planned on the default tier 3, while %s Hint points to a higher tier (P, 1 or 2) '
+        . 'for the shape of %s workload. Confirm %s business priority before the plan is applied, and set the tier in nfit.vms.cfg where it is '
+        . 'higher; the Hint changes neither the tier nor any figure of this plan. %s',
+        $n, ($n == 1 ? '' : 's'), ($n == 1 ? 'has' : 'have'), ($n == 1 ? 'is' : 'are'), ($n == 1 ? 'its' : 'their'), ($n == 1 ? 'its' : 'their'),
+        ($n == 1 ? 'its' : 'their'), join(' ', @parts));
+}
+
 # The names of the Shared Processor Pools of this managed system, from the site configuration (--config: procpool_id,
 # procpool_name), as { pool ID => name }. A pool is named only where the configured pool ID is the one the LPAR was
 # analysed in and its LPARs give it one name: a name that is not certain is not shown. Pure.
@@ -20110,7 +20176,8 @@ sub _evidence_notes
         . 'it only once its state and relevance are confirmed.', scalar(@missing), (@missing == 1 ? '' : 's'), (@missing == 1 ? 'has' : 'have'), join(', ', @missing),
         (@missing == 1 ? 'Its allocation is' : 'Their allocations are'), (@missing == 1 ? 'its pool' : 'their pools'), $control)
         if (@missing && defined $control);
-    return { dataQuality => \@quality, actions => \@actions };
+    return { dataQuality => \@quality, actions => \@actions,
+             ((@missing && defined $control) ? (poolReporting => { missing => [ @missing ], control => $control }) : ()) };
 }
 
 # ==============================================================================
@@ -24341,8 +24408,8 @@ sub _cycle_fixed_takeovers
 #   Installed, Full, CurrentCycle} (the shared total of the frame check), poolUnknown, modeUnknown, dedicated (each
 #   {Count, Installed, Full, CurrentCycle}, from the frame check), capacity (as saved, or status absent),
 #   uncommitted {Installed, Full, CurrentCycle} (capacity agreed only), assessment,
-#   pools [ { Pool, Default (0/1), Maximum, Count, Installed, Full, CurrentCycle, MinFull,
-#             MinCurrentCycle, Status } ] }.
+#   pools [ { Pool, Name (where known), Default (0/1), Maximum, Count, Installed, Full, CurrentCycle, MinFull,
+#             MinCurrentCycle, Status } ], poolReporting { missing [LPARs], control } (where the analysis stated it) }.
 sub _cycle_footprint_frame
 {
     my ($doc, $takeover_lookup) = @_;
@@ -24433,6 +24500,14 @@ sub _cycle_footprint_frame
                        (ref($reduction_evidence->{ $pool->{PoolId} }) eq 'HASH'
                            ? (Reduction => _pool_reduction_candidate($reduction_evidence->{ $pool->{PoolId} }, $pool, $reduction_members)) : ()) };
     }
+    # Reporting only (QA check-in of 4 December 2026): the pool names and the LPARs without staged pool observations, as the
+    # analysis stated them in its rationale.
+    my $reporting = (ref($doc) eq 'HASH' && ref($doc->{reporting}) eq 'HASH') ? $doc->{reporting} : {};
+    if (ref($reporting->{poolNames}) eq 'HASH')
+    {
+        $_->{Name} = $reporting->{poolNames}{ $_->{Pool} } foreach (grep { defined $reporting->{poolNames}{ $_->{Pool} } } @pools);
+    }
+    $out{poolReporting} = $reporting->{poolReporting} if (ref($reporting->{poolReporting}) eq 'HASH');
     $out{pools} = \@pools;
     # The frame check (B8) on the plan's figures, the finalised ones in a finalised cycle; the measured use as the analysis kept it.
     $out{frameCheck} = _frame_check($members, $capacity, _safe_dig($doc, 'frame', 'measuredUse'), $end, $takeover_lookup);
@@ -24489,6 +24564,9 @@ sub _cycle_action_lines
         my $short = scalar(grep { !$_->{Default} && ($_->{Status} // '') =~ /^below/ } @{ $f->{pools} // [] });
         push @todo, sprintf('raise the maximum of %d Shared Processor Pool%s before the EC increases that need it', $short, ($short == 1 ? '' : 's')) if ($short);
         push @todo, sprintf('review a trial increase of the maximum of %d Shared Processor Pool%s', $f->{trials}, ($f->{trials} == 1 ? '' : 's')) if ($f->{trials});
+        my $unreported = (ref($f->{poolReporting}) eq 'HASH' && ref($f->{poolReporting}{missing}) eq 'ARRAY') ? scalar(@{ $f->{poolReporting}{missing} }) : 0;
+        push @todo, sprintf('check the pool reporting of %d LPAR%s with CPU samples and no staged pool observations', $unreported, ($unreported == 1 ? '' : 's'))
+            if ($unreported);
         push @out, _rationale_wrap(_mgsys_name($r->{frame}) . ': ' . join('; ', @todo) . '. Detail: 1.2 Sizing Actions in its rationale.', '  ', '    ', 110) if (@todo);
     }
     return @out ? @out : ("  No action at estate level. Each managed system's own actions are in its rationale (1.2 Sizing Actions).");
@@ -24633,7 +24711,7 @@ sub _cycle_footprint_lines
         'Measured Highest', 'Measured P99', 'Measured Coverage', 'Minutes Without Spare');
     my @frame_csv = (join(',', map { quote_csv($_) } @frame_columns));
     my @pool_csv = (join(',', map { quote_csv($_) } (
-        'Cycle', 'Model', 'Group', 'System Name', 'System', 'Pool ID', 'LPARs', 'Pool Size', 'Current EC', 'Cycle EC', 'Target EC', 'Cycle Min Pool Size',
+        'Cycle', 'Model', 'Group', 'System Name', 'System', 'Pool ID', 'Pool Name', 'LPARs', 'Pool Size', 'Current EC', 'Cycle EC', 'Target EC', 'Cycle Min Pool Size',
         'Target Min Pool Size', 'Status', 'Reduction Verdict', 'Reduction Pool Size', 'Takeover Provision', 'Measured Use Needs',
         'Reduction Reasons', 'Reduction Prerequisites', 'Joint Check', 'Joint Evidence', 'Joint Pool Minutes', 'Joint Core Minutes',
         'Outside Hours Pool Minutes')));
@@ -24756,7 +24834,7 @@ sub _cycle_footprint_lines
             foreach my $pool (@{ $f->{pools} })
             {
                 push @pool_csv, join(',', map { quote_csv($_) } $cycle_id, $model, ($r->{group} // ''), (_mgsys_configured_name($r->{frame}) // ''), $r->{frame},
-                    ($pool->{Default} ? '0 (default)' : $pool->{Pool}),
+                    ($pool->{Default} ? '0 (default)' : $pool->{Pool}), ($pool->{Name} // ''),
                     $pool->{Count}, ($pool->{Maximum} // ''), (map { $two->($pool->{$_}) } @bases), ($pool->{MinCurrentCycle} // ''), ($pool->{MinFull} // ''),
                     $pool->{Status},
                     # Verdict, candidate, and the two lists kept apart: why it is or is not offered; what must still be done or confirmed.
@@ -25183,6 +25261,9 @@ sub _publish_tactical_proposals
         # Checks on the resolved plan (B7): the joint evidence of each pool, the replay at this cycle's entitlements
         # and at the full targets, and each LPAR's protected-level outcome. Made again at cycle finalisation.
         (%JOINT_CHECK_RECORD ? (jointCheck => { %JOINT_CHECK_RECORD }) : ()),
+        # What the reports of a planning cycle state from this analysis, as its rationale states it: the pool names, the
+        # LPARs without staged pool observations, and the tier review. Reporting only: no figure is taken from it.
+        (%FRAME_REPORTING ? (reporting => { %FRAME_REPORTING }) : ()),
         # Optional run context (an adaptive run: the selection used, the checks not made).
         ((ref($context) eq 'HASH') ? (context => $context) : ()),
         # A plan made in a planning cycle is provisional until the cycle is finalised.

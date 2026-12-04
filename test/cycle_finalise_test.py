@@ -222,25 +222,67 @@ class CycleFinaliseTests(unittest.TestCase):
         self.assertEqual(finalise(root).returncode, 0)
         self.assertEqual({name: P.text(os.path.join(cycle, name), 'rb') for name in before}, before)
 
-    def test_names_and_groups_of_nfit_vms_cfg_reach_the_cycle_reports(self):
-        # A finalisation reads nfit.vms.cfg for the names and groups of the managed systems (QA check-in, 4 December 2026).
+    def test_names_groups_pool_names_and_pool_reporting_reach_the_cycle_reports(self):
+        # QA check-in of 4 December 2026: a finalisation reads nfit.vms.cfg for the names and groups of the managed systems
+        # (D-060), and the cycle reports state the pool names, the pool reporting and the tier review as the rationale does.
         root = tempfile.mkdtemp(prefix='finalise-names-')
+        steady = H.level
+        # app1 near idle with short recurring bursts: a Very Peaky shape, so its Hint points to tier 1 or 2 (tier review).
+        H.level = lambda vm, t: (2.0 if (int(t // 60) % 600) < 2 else 0.02) if vm == 'app1' else steady(vm, t)
         try:
-            _, last = H.build(root, True, P.SHARE + '[MGSYS:SYSHA1]\nname = HA-ONE\ngroup_name = DC North\n')
-            runs = [P.analyse(root, serial, last) for serial in ('SYSHA1', 'SYSHA2')]
+            _, last = H.build(root, True, '[GLOBAL]\nha_sizing = standby_share\ngroup_name = DC North\n[MGSYS:SYSHA1]\nname = HA-ONE\n')
+            # app1 reports no Shared Processor Pool; hanodeA, on the same frame, does (the reporting control).
+            states_path = os.path.join(root, 'stage', 'SYSHA1', '.nfit.cache.states')
+            states = P.load(states_path)
+            for state in states['app1']:
+                del state['metadata']['pool_id']
+            with open(states_path, 'w') as fh:
+                json.dump(states, fh)
+            config = os.path.join(root, 'config.csv')
+            with open(config, 'w') as fh:
+                fh.write('hostname,serial,systemtype,procpool_name,procpool_id,entitledcpu,maxcpu\n'
+                         'hanodeA,SYSHA1,9105-42A,DefaultPool,0,1.5,4\napp1,SYSHA1,9105-42A,,,1.5,4\nhanodeB,SYSHA2,9105-42A,DefaultPool,0,1.5,4\n')
+            runs = [P.analyse(root, serial, last, '--config', config) for serial in ('SYSHA1', 'SYSHA2')]
             self.assertTrue(all(r.returncode == 0 for r in runs), runs[-1].stderr[-600:])
             self.assertEqual(finalise(root).returncode, 0)
             cycle = os.path.join(root, 'cycle')
             with open(os.path.join(cycle, 'cycle-footprint.csv')) as fh:
                 frames = {r['System']: r for r in csv.DictReader(fh)}
-            self.assertEqual([(frames[f]['Group'], frames[f]['System Name']) for f in ('SYSHA1', 'SYSHA2')], [('DC North', 'HA-ONE'), ('', '')])
+            self.assertEqual([(frames[f]['Group'], frames[f]['System Name']) for f in ('SYSHA1', 'SYSHA2')], [('DC North', 'HA-ONE'), ('DC North', '')])
             with open(os.path.join(cycle, 'cycle-pools.csv')) as fh:
-                self.assertIn(('DC North', 'HA-ONE', 'SYSHA1'), {(r['Group'], r['System Name'], r['System']) for r in csv.DictReader(fh)})
+                pools = list(csv.DictReader(fh))
+            self.assertEqual({(r['Group'], r['System Name'], r['System'], r['Pool ID'], r['Pool Name']) for r in pools},
+                             {('DC North', 'HA-ONE', 'SYSHA1', '0 (default)', 'DefaultPool'), ('DC North', '', 'SYSHA2', '0 (default)', 'DefaultPool')})
             text = P.text(os.path.join(cycle, 'cycle-footprint.txt'))
+            flat = ' '.join(text.split())
             self.assertRegex(text, r'(?m)^  HA-ONE +2 ')
             self.assertRegex(text, r'(?m)^    Serial number +: SYSHA1$')
-            self.assertIn('Allocation by group of managed systems', text)
+            # The group subtotal is the sum of its frames.
+            group = re.search(r'(?m)^  DC North +2 of 2 +(\d+) +([\d.]+) +([\d.]+) +([\d.]+) ', text)
+            self.assertIsNotNone(group, text)
+            self.assertEqual(int(group.group(1)), sum(int(frames[f]['LPARs']) for f in frames))
+            for i, column in ((2, 'Current EC'), (3, 'Cycle EC'), (4, 'Target EC')):
+                self.assertAlmostEqual(float(group.group(i)), sum(float(frames[f][column]) for f in frames), places=2)
+            # The pool reporting of the estate is the count of the frame's Sizing Actions.
+            rationale = ' '.join(P.text(outputs(root, 'SYSHA1')['rationale']).split())
+            stated = re.search(r'Pool reporting: (\d+) LPARs? (?:has|have) CPU samples and no staged pool observations \(([^)]*)\)', rationale)
+            self.assertIsNotNone(stated)
+            self.assertEqual((stated.group(1), stated.group(2)), ('1', 'app1'))
+            self.assertIn('HA-ONE: check the pool reporting of 1 LPAR with CPU samples and no staged pool observations.', flat)
+            self.assertNotIn('check the pool reporting', ' '.join(l for l in text.splitlines() if l.lstrip().startswith('SYSHA2')))
+            # The tier review names exactly the LPARs the CSV gives no tier and a higher-priority hint.
+            with open(outputs(root, 'SYSHA1')['csv']) as fh:
+                rows = list(csv.DictReader(fh))
+            higher = lambda h: h == 'P' or (bool(re.findall(r'\d', h)) and all(int(d) < 3 for d in re.findall(r'\d', h)))
+            expected = sorted(r['VM'] for r in rows if not r['Tier'].strip() and higher(r['Hint']))
+            review = re.search(r'Tier review: \d+ LPARs? .*? nor any figure of this plan\. .*?(?= \d+\. | No additional)', rationale)
+            named = sorted(re.findall(r'\b(hanode[AB]|app1) \(', review.group(0))) if review else []
+            self.assertEqual((named, expected), (['app1'], ['app1']))
+            plan = P.load(outputs(root, 'SYSHA1')['plan'])
+            self.assertEqual(sorted(l[0] for l in (plan.get('reporting', {}).get('tierReview') or {}).get('lpars', [])), expected)
+            self.assertEqual(plan['reporting']['poolReporting'], {'missing': ['app1'], 'control': 'hanodeA'})
         finally:
+            H.level = steady
             shutil.rmtree(root, ignore_errors=True)
 
     def test_the_plan_of_every_frame_is_final_after_finalisation(self):

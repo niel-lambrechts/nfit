@@ -25,7 +25,7 @@ my @names = qw(
     _structural_shown_value _structural_tactical_vp _describe_ent_vp_pair
     _collect_structural_findings _structural_csv_tags
     _log_structural_feasibility _structural_pool_lines _resolve_vm_tier_pattern_policy
-    _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _pool_reduction_parts _cycle_action_lines _mgsys_name _pool_names _pool_named_line _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _processor_mode _rationale_detail_purpose _rationale_table _rationale_table_rows _log_recommended_actions _evidence_notes _safe_dig
+    _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _pool_reduction_parts _cycle_action_lines _mgsys_name _pool_names _pool_named_line _hint_above_default_tier _tier_review _tier_review_text _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _processor_mode _rationale_detail_purpose _rationale_table _rationale_table_rows _log_recommended_actions _evidence_notes _safe_dig
     _structural_planning_profile _lpar_role_hint _entitlement_totals _entitlement_totals_table _log_entitlement_totals _ha_standby_target
     _cycle_provisional_note
 );
@@ -454,6 +454,29 @@ like(flat($buffer), qr/No action identified by the pool and VP-count checks\. Po
     close $nl;
     like(flat($nb), qr/Pool 44 \(SAP_PRD\): review these entitlement cuts together/, 'Sizing Actions: the pool name beside its ID');
     like(flat($nb), qr/- Pool 24 \(WEB\) was at its maximum in 312 minutes/, 'and in what was observed');
+}
+
+# Tier review (QA check-in of 4 December 2026): LPARs on the default tier 3 whose hint is of a higher business priority.
+{
+    is_deeply([ map { UUT::_hint_above_default_tier($_) } ('G1/2', 'G2', 'B1/2', 'O2', 'P', 'G2/3', 'G3', 'G3/4', 'B3', '', undef) ],
+              [ 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0 ], 'a higher-priority hint: P, or tiers below 3 only');
+    my $review = UUT::_tier_review([ [ 'm2', 'G1/2', '0.05' ], [ 'x1', 'G2', '0.45' ], [ 'm1', 'G1/2', 0.05 ], [ 'g3', 'G2/3', '0.05' ], [ 'a0', 'B2', '1.10' ] ]);
+    is_deeply($review, { lpars => [ [ 'm1', 'G1/2', 0.05 ], [ 'm2', 'G1/2', 0.05 ], [ 'a0', 'B2', 1.1 ], [ 'x1', 'G2', 0.45 ] ], atMinimum => 2 },
+              'those at 0.05 EC first; a hint that includes tier 3 is not listed');
+    is(UUT::_tier_review([ [ 'g3', 'G2/3', '0.05' ] ]), undef, 'none: no review');
+    my $text = UUT::_tier_review_text($review);
+    is($text, 'Tier review: 4 LPARs have no tier set and are planned on the default tier 3, while their Hint points to a higher tier (P, 1 or 2) '
+            . 'for the shape of their workload. Confirm their business priority before the plan is applied, and set the tier in nfit.vms.cfg where it is '
+            . 'higher; the Hint changes neither the tier nor any figure of this plan. First the 2 recommended at 0.05 EC (Hint, Cycle EC): m1 (G1/2, 0.05), '
+            . 'm2 (G1/2, 0.05). Then: a0 (B2, 1.10), x1 (G2, 0.45).',
+       'one action, the LPARs named with hint and Cycle EC');
+    is_deeply([ map { $_->[0] } @{ $review->{lpars} } ], [ $text =~ /\b([a-z]\d)\b \(/g ], 'the action names exactly the LPARs of the review, in its order');
+    like(UUT::_tier_review_text(UUT::_tier_review([ [ 'x1', 'G2', '0.45' ] ])), qr/Tier review: 1 LPAR has no tier set and is planned .* its Hint .* Confirm its business priority .* The LPAR \(Hint, Cycle EC\): x1 \(G2, 0\.45\)\.$/,
+         'one LPAR, none at 0.05 EC');
+    like(UUT::_tier_review_text(UUT::_tier_review([ [ 'm1', 'G1/2', '0.05' ], [ 'm2', 'P', '0.05' ] ])), qr/ All are recommended at 0\.05 EC \(Hint, Cycle EC\): m1 \(G1\/2, 0\.05\), m2 \(P, 0\.05\)\.$/,
+         'all at 0.05 EC');
+    my %map = (ctl => { Configuration => { pool_id => 0 } }, np1 => { Configuration => {} });
+    is_deeply(UUT::_evidence_notes(\%map, [qw(ctl np1)], {})->{poolReporting}, { missing => [ 'np1' ], control => 'ctl' }, 'the LPARs of the pool-reporting action, kept for the plan');
 }
 
 # v10 stage 3.1: with the current-cycle pair resolved, the check reads that
