@@ -443,5 +443,37 @@ class PoolEvidenceStaging(unittest.TestCase):
         self.assertEqual(golden.protection_summary(unavailable), 'cut protection: not run (the CPU cache declares no PhysB column)')
 
 
+class RunDateStamp(unittest.TestCase):
+    """The run date in the names of the rationale and profiles file is volatile:
+    a run that crosses midnight agrees with its cached repeat, and a baseline
+    stored before the rule existed compares equal under it."""
+
+    def test_names_are_stamped_alike(self):
+        golden = _load_golden()
+        a = ('  planning profile are in the rationale, nfit-profile.sys_x.windowed-decay.20261203.log, with\n'
+             '  nfit-profile.sys_x.windowed-decay.20261203.profiles.txt); Terminology\n')
+        b = a.replace('20261203', '20261204-1')
+        self.assertEqual(golden.canonical_lines(a), golden.canonical_lines(b))
+        self.assertIn('windowed-decay.<RUNDATE>.log', golden.canonical_lines(a))
+        self.assertEqual(golden.canonical_lines(golden.canonical_lines(a)), golden.canonical_lines(a))
+
+    def test_other_dates_are_kept(self):
+        golden = _load_golden()
+        text = 'Analysis period: 20261001 to 20261031; file nfit-forecast.20261203.json\n'
+        self.assertEqual(golden.canonical_lines(text), text)
+
+    def test_stored_output_is_read_under_current_rules(self):
+        golden = _load_golden()
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            folder = dest / 'results' / 'sys_x' / 'windowed'
+            folder.mkdir(parents=True)
+            (folder / 'windowed.log').write_text('see nfit-profile.sys_x.windowed-decay.20261128.profiles.txt\n',
+                                                 encoding='utf-8')
+            current = golden.canonical_lines('see nfit-profile.sys_x.windowed-decay.20261204.profiles.txt\n')
+            self.assertEqual(golden.stored_output(dest, 'sys_x', 'windowed', 'log'), current)
+            self.assertIsNone(golden.stored_output(dest, 'sys_x', 'windowed', 'txt'))
+
+
 if __name__ == '__main__':
     unittest.main()
