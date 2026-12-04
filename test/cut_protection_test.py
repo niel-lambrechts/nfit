@@ -264,7 +264,7 @@ class CutProtectionTest(unittest.TestCase):
         self.assertNotIn('\nPool Use\n', log)
         self.assertRegex(' '.join(log.split()), r'Shared Processor Pool 7(?: \(\S+\))? Status : .*?\(maximum: 4; .*? Allocation \(EC\) : \d LPARs? \| Current: [\d.]+ \| Cycle: [\d.]+ \| Target: [\d.]+ .*? Measured Utilisation : '
                          r'Median: [\d.]+ cores \| P95: [\d.]+ cores \| P99: [\d.]+ cores \| Peak: [\d.]+ cores \| at its maximum for \d+ minutes? on 1 day \(longest \d+\)\. Too seldom to act on\.')
-        self.assertRegex(log, r'Pool 7 was at its maximum of 4 in \d+ minutes on 1 day: too seldom to act on\.')
+        self.assertRegex(log, r'Pool 7 \(pool\) was at its maximum of 4 in \d+ minutes on 1 day: too seldom to act on\.')    # with its name (--config)
         self.assertNotIn('trial increase of the pool', log + text)
         # Two days: it recurs, and vmA had busy work above its entitlement while it was full.
         self.clear_outputs()
@@ -274,15 +274,15 @@ class CutProtectionTest(unittest.TestCase):
         rows = {r['VM']: r for r in csv.DictReader(
             [p for p in self.outputs('.csv') if '.decisions.' not in p.name][0].read_text(encoding='utf-8').splitlines())}
         flat = ' '.join(log.split())
-        self.assertRegex(flat, r'Pool 7: trial increase of the pool maximum from 4 to 5 processing units, then re-measure\. The pool was at '
+        self.assertRegex(flat, r'Pool 7 \(pool\): trial increase of the pool maximum from 4 to 5 processing units, then re-measure\. The pool was at '
                                r'its maximum of 4 in \d+ minutes on 2 days, with busy work above entitlement on 1 LPAR in its profile hours \(vmA\)\. A trial, '
                                r'not a measured requirement\. Check licensing\.')
         self.assertRegex(rows['vmA']['Action'], r"Pool 7 was at its maximum with this LPAR's busy work above its entitlement on \d+ "
                                                        r'minutes? over 2 days: a trial increase of the pool to 5 is recommended\.$')
         for vm in ('vmB', 'vmS', 'vmX'):
             self.assertNotIn('trial increase of the pool', rows[vm]['Action'], vm)
-        self.assertRegex(flat, r'Pool 9 was at its maximum of 2 in \d+ minutes on 1 day: too seldom to act on\.')
-        self.assertNotIn('Pool 7 was at its maximum in', flat)        # the older observation line gives way
+        self.assertRegex(flat, r'Pool 9(?: \([^)]*\))? was at its maximum of 2 in \d+ minutes on 1 day: too seldom to act on\.')
+        self.assertNotRegex(flat, r'Pool 7(?: \([^)]*\))? was at its maximum in')        # the older observation line gives way
 
     def test_contested_level_floor_and_its_research_record(self):
         # The research switch adds its record; with the fixture's contested minutes on one day only, no floor

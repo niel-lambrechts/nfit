@@ -157,7 +157,7 @@ class IntervalEvidenceTest(unittest.TestCase):
         self.assertEqual(normal['Action'].count('Review cut: 15-minute data may hide brief competition; member guarantees total 75% of the pool maximum.'), 1)
         self.assertNotIn('cannot assess brief pool competition', normal['Action'])
         self.assertNotIn('Review cut', strict['Action'])                          # a held cut needs no review advisory
-        self.assertIn('Pool 9: review the entitlement cut of vmS before applying it. 15-minute data may hide brief competition; member guarantees '
+        self.assertIn('Pool 9 (pool): review the entitlement cut of vmS before applying it. 15-minute data may hide brief competition; member guarantees '
                       'total 75% of the pool maximum. Pools not listed here are not shown to be free of it.', self.normal.flat)
         self.assertNotIn('review the entitlement cut', self.coarse.flat)
         self.assertEqual(self.normal.members['vmS'].get('coarseReview'), {'pool': 9, 'share': 0.75})

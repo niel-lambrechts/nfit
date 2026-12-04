@@ -352,11 +352,12 @@ class StructuralFeasibilityTests(unittest.TestCase):
             self.assertNotIn(column, self.header)
         self.assertFalse([c for c in self.header if re.search(r'_rVCPU|_rENT|_Tactical|EntBounded', c)])
         # v10 step 2b: one style; identity, placement, decision, evidence, then each profile as a pair.
-        self.assertEqual(len(self.header), 26 + 2 * 13)
+        self.assertEqual(len(self.header), 26 + 2 * 13 + 1)
+        self.assertEqual(self.header[-1], 'System Name')                  # last, so that no column moves
         self.assertEqual(self.header[:26], [
             'VM', 'Role', 'Tier', 'Hint', 'Pattern', 'Planning Profile', 'System Serial', 'System Type', 'Pool ID', 'Pool Name', 'Pool Size',
             'Min Pool Size', 'SMT', 'Capped', 'Current EC', 'Current VP', 'Cycle EC', 'Cycle VP', 'Target EC', 'Target VP', 'Action', 'Flags',
-            'Pressure', 'Pressure Detail', 'Peak PhysC', 'P99 PhysC'])
+            'Pressure', 'Pressure Detail', 'Peak PhysC', 'Credible Peak'])
         self.assertEqual(self.header[26:30], ['P-99W1 EC', 'P-99W1 VP', 'G1-99W5 EC', 'G1-99W5 VP'])
         self.assertFalse([c for c in self.header if re.search(r'_| - |[a-z][A-Z]', c.replace('PhysC', ''))])
         for vm, row in self.rows.items():
