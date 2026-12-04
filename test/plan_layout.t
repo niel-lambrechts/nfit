@@ -21,7 +21,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_rationale_assemble _plan_lpar_records _plan_lpar_status_text _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines
-                 _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _cycle_frame_attention _cycle_attention_lines
+                 _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _cycle_frame_attention _cycle_attention_lines
                  _rationale_lpar_split _rationale_lpar_context _rationale_lpar_derived _rationale_lpar_layout _rationale_profiles_path _rationale_align_labels _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_fit_prose
                  _plan_lpar_summary_blocks _cut_population_note _cycle_guarantee_check _assert_budget_invariant _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
 {
@@ -230,8 +230,11 @@ my @summary_lines = UUT::_plan_summary_lines($doc, $footprint, $records);
 is(scalar(grep { $_ eq '' } @summary_lines[1 .. $#summary_lines - 1]), 0, 'the summary is one block without an empty line');
 is($summary_lines[-1], '', 'and ends with one');
 
-is(UUT::_plan_capacity_text({ %$footprint, uncommitted => { CurrentCycle => 1.25, Full => 3.00 }, noPool => 2 }),
-   'within the assessed capacity: 1.25 of 12 remains this cycle, 3.00 at the full recommendation; incomplete: 2 LPARs without a pool record not counted', 'within, and what makes it incomplete');
+is(UUT::_plan_capacity_text({ %$footprint, uncommitted => { CurrentCycle => 1.25, Full => 3.00 }, modeUnknown => { Count => 2 } }),
+   'within the assessed capacity: 1.25 of 12 remains this cycle, 3.00 at the full recommendation; counting 2 LPARs of unknown processor mode as shared',
+   'within, with the qualifier beside the balance');
+is(UUT::_plan_capacity_text({ %$footprint, uncommitted => { CurrentCycle => 1.25, Full => 3.00 }, poolUnknown => { Count => 2 } }),
+   'within the assessed capacity: 1.25 of 12 remains this cycle, 3.00 at the full recommendation', 'pool membership unknown: counted, so no qualifier');
 is(UUT::_plan_capacity_text({ %$footprint, uncommitted => { CurrentCycle => -5.45, Full => -4.84 } }),
    'SHORTFALL: the guaranteed entitlements exceed the shared capacity of 12 by 5.45 this cycle and by 4.84 at the full recommendation', 'a shortfall this cycle and in full');
 is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the default pool reports the shared capacity of the frame' }),
@@ -406,22 +409,30 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     my @titles = grep { /^(?:# )?\d+(?:\.\d+)*\.? \S/ } split /\n/, $published;
     is_deeply(\@titles, [ '1. Managed System Plan', '1.1 Plan Summary', '1.2 Sizing Actions', '2. Shared Processor Pool Plan', '2.1 Shared Processor Pool Allocation Summary',
                           '3. LPAR Plan', '3.1 LPAR Sizing Recommendations (planning profile of each LPAR)', '3.4 Reduction Protection Checks', '4. VIOS & PowerHA Role Plan',
-                          '4.2 PowerHA Role Recommendations', '# 5. LPAR Detail: one', '5.1 LPAR Summary (planning profile G3; tier G3)',
+                          '4.2 PowerHA Role Recommendations', '5. LPAR Detail', '# 5. LPAR Detail: one', '5.1 LPAR Summary (planning profile G3; tier G3)',
                           '5.2 Configuration Summary (the same for every profile of this LPAR)', '5.3 Planning Profile Derivation', '5.3.1 Base Demand', '5.3.3 Run-Queue Pressure',
                           '5.3.6 Virtual Processors (VP)', '5.4 Planning Profile Summary: G3', '5.7 Other Profile Recommendations: what each would recommend.',
                           '6. Terminology & Abbreviations Reference' ], 'titles: numbered, three levels at most; each plan under its level-1 title');
     is(scalar(grep { /^\d+\. .*Plan$/ } @titles), 4, 'titles: a search for "Plan" at the end of a line finds the four plans');
-    ok(!(grep { !/(?:Plan|Summary|Actions|Recommendations|Checks|Evidence|Derivation|Reference)\b/ && !/^5\.3\.\d|^# 5\./ } map { s/ \(.*| ?:.*//r } @titles), 'titles: every level-2 title ends in one of the agreed words');
+    ok(!(grep { !/(?:Plan|Summary|Actions|Recommendations|Checks|Evidence|Derivation|Reference|Detail)\b/ && !/^5\.3\.\d|^# 5\./ } map { s/ \(.*| ?:.*//r } @titles), 'titles: every level-2 title ends in one of the agreed words');
     like($published, qr/^Processor & Shared Processor Pool Allocation Plan$/m, 'the title of the document');
-    like($published, qr/In this plan : Sizing Actions; Shared Processor Pool Plan \(see Entitled Capacity Summary\)\. See Reduction Protection Checks\./, 'a title named in a sentence takes its published name');
+    like($published, qr/In this plan : Sizing Actions; Shared Processor Pool Plan \(see LPAR Entitled Capacity Summary\)\. See Reduction Protection Checks\./, 'a title named in a sentence takes its published name');
     like($published, qr/Basis : as in 5\.3\.3, item 3; the build is in 5\.3\.5\./, 'and a step of the derivation its number');
     unlike($published, qr/CPU and Pool Plan|Pools of the Plan|Key Terminology|Rationale for VM|Section [A-F]\b/, 'no working title is left');
+    # Each numbered section opens with its purpose; the LPAR detail states it once, before the first LPAR (QA review of 4 December 2026).
+    like($published, qr/^1\.1 Plan Summary\n={70}\n  See this managed system's plan at a glance: [^\n]*\n(?:  \S[^\n]*\n)*\n  Period : x$/m, 'the purpose under the title, then the section');
+    like($published, qr/^3\.4 Reduction Protection Checks\n={70}\n  See which entitlement reductions were limited /m, 'every numbered section has one');
+    like($published, qr/^={100}\n5\. LPAR Detail\n={100}\n  Trace each LPAR's recommendation in sections 1 to 4 back to its workload: [^\n]*\n(?:  \S[^\n]*\n)*\n#{70}\n# 5\. LPAR Detail: one$/m,
+         'the LPAR detail: its purpose once, before the first LPAR');
+    is(scalar(() = $published =~ /Trace each LPAR's recommendation/g), 1, 'and not for each LPAR');
+    like(UUT::_rationale_present($working, 1), qr/^5\. LPAR Detail\n={100}\n  Compare each LPAR's other profiles with its planning profile/m, 'the profiles file: the purpose of its detail');
+    ok(!(grep { length($_) > 104 } grep { /^  (?:See|Check|Confirm|Compare|Trace|Look)/ } split /\n/, $published), 'purposes within the width');
     is(UUT::_rationale_working($published), $working, 'the working titles are given back exactly, for a refresh at finalisation');
     is(UUT::_rationale_present(UUT::_rationale_working($published), 0), $published, 'and presenting again gives the same file');
     like(UUT::_rationale_present($working, 1), qr/^5\.3 Profile Derivation\n.*^5\.4 Profile Summary: G3$/ms, 'the profiles file: the same numbers, for a profile that is not the planning profile');
     is(UUT::_rationale_working(UUT::_rationale_present($working, 1)), $working, 'and back');
     # A title wrapped inside a sentence is still given its name.
-    like(UUT::_rationale_present("  see the frame (Default Pool and Frame Check, Entitlement\n    Totals); then\n", 0), qr/Shared Capacity Summary,\n    Entitled Capacity Summary\); then/, 'a title broken over two lines');
+    like(UUT::_rationale_present("  see the frame (Default Pool and Frame Check, Entitlement\n    Totals); then\n", 0), qr/Managed System Shared Processor Capacity Summary,\n    LPAR Entitled Capacity Summary\); then/, 'a title broken over two lines');
     like(UUT::_rationale_present("  the LPARs (LPARs of\n    the Plan, Cut Protection)\n", 0), qr/the LPARs ?\n    \(LPAR Sizing Recommendations, Reduction Protection Checks\)/, 'the bracket that opens a title goes down with it');
     # The contents paragraph is outside the layout pass: it is wrapped again once its titles have their published length.
     my $contents = join("\n", UUT::_rationale_wrap('In this file: CPU and Pool Plan (summary, actions, the frame, pools, LPARs); VIOS Pairs and PowerHA Roles; the detail of each LPAR (its summary and its planning profile in full); Key Terminology (definitions and methodology), at the end of this file.', '', '  ', 104));

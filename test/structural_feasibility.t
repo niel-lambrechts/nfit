@@ -25,7 +25,7 @@ my @names = qw(
     _structural_shown_value _structural_tactical_vp _describe_ent_vp_pair
     _collect_structural_findings _structural_csv_tags
     _log_structural_feasibility _structural_pool_lines _resolve_vm_tier_pattern_policy
-    _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_table _rationale_table_rows _log_recommended_actions
+    _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _processor_mode _rationale_detail_purpose _rationale_table _rationale_table_rows _log_recommended_actions
     _structural_planning_profile _lpar_role_hint _entitlement_totals _entitlement_totals_table _log_entitlement_totals _ha_standby_target
     _cycle_provisional_note
 );
@@ -466,7 +466,7 @@ close $log;
 like($buffer, qr/^Entitlement Totals$/m, 'totals: section heading written');
 like($buffer, qr/^    All LPARs\s+4\s+4\.25\s+3\.75\s+4\.35$/m, 'totals: all LPARs row');
 like($buffer, qr/^    Excluding standbys\s+3\s+3\.75\s+3\.45\s+4\.05$/m, 'totals: excluding standbys row');
-like($buffer, qr/^    Excluding standbys and VIOS\s+2\s+2\.75\s+2\.25\s+2\.25$/m, 'totals: excluding standbys and VIOS row');
+like($buffer, qr/^    Ordinary LPARs\s+2\s+2\.75\s+2\.25\s+2\.25$/m, 'totals: ordinary LPARs (excluding standbys and VIOS)');
 like($buffer, qr/^      Standbys\s+1\s+0\.50\s+0\.30\s+0\.30$/m, 'totals: standby subtotal');
 like($buffer, qr/^      VIOS\s+1\s+1\.00\s+1\.20\s+1\.80$/m, 'totals: VIOS subtotal');
 like(flat($buffer), qr/1 LPAR without a planning-profile result is counted at the installed entitlement/, 'totals: held LPAR named');

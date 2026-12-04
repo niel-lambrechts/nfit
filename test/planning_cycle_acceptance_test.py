@@ -297,7 +297,10 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
     def test_the_working_titles_are_read_back_from_a_published_file(self):
         R = '=' * 70
         published = '\n'.join([R, 'Processor & Shared Processor Pool Allocation Plan', R, 'In this file: Managed System Plan; Terminology & Abbreviations.', '',
-                               '=' * 100, '1. Managed System Plan', '=' * 100, '', R, '1.1 Plan Summary', R, '  Period : x (see Entitled Capacity Summary)', '',
+                               '=' * 100, '1. Managed System Plan', '=' * 100, '', R, '1.1 Plan Summary', R,
+                               "  See this managed system's plan at a glance: the period, the LPARs, the entitlement totals against the shared",
+                               '  processor capacity, and what needs attention.', '', '  Period : x (see LPAR Entitled Capacity Summary)', '',
+                               '=' * 100, '5. LPAR Detail', '=' * 100, "  Trace each LPAR's recommendation in sections 1 to 4 back to its workload.", '',
                                '#' * 70, '# 5. LPAR Detail: vm_a', '#' * 70, '', '5.1 LPAR Summary (planning profile G3-95W15)', R, '5.3 Planning Profile Derivation',
                                'Profile Processed : G3-95W15', '5.3.3 Run-Queue Pressure', '  as in 5.3.3, item 3; 15.3.3 is a figure', '5.4 Planning Profile Summary: G3-95W15',
                                '6. Terminology & Abbreviations Reference'])
@@ -307,7 +310,7 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
                                                'Summary (planning profile G3-95W15)', R, 'Profile Processed : G3-95W15', 'Section B: Key Inputs & Configuration for Modifier Logic',
                                                '  as in Section B, item 3; 15.3.3 is a figure', 'Overall Summary for Profile: G3-95W15', 'Key Terminology Reference (Sections C, E, F)'])
         self.assertEqual(self.module.working_titles(working), working)
-        self.assertEqual([n for n, _ in self.module.published_titles(published)], ['1', '1.1', '5', '5.1', '5.3', '5.3.3', '5.4', '6'])
+        self.assertEqual([n for n, _ in self.module.published_titles(published)], ['1', '1.1', '5', '5', '5.1', '5.3', '5.3.3', '5.4', '6'])
 
     def test_a_cell_is_read_under_its_heading(self):
         rows = self.module.headed_rows(['  LPAR   Pool  Installed  Status', '  app    20         1.50  reduce', '  viosA  4         12.00  no change',

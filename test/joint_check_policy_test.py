@@ -194,14 +194,14 @@ class JointCheckPolicyTest(unittest.TestCase):
         use = self.provisional['frame']['measuredUse']
         self.assertEqual((use['status'], use['highest'], use['p99'], use['withoutSpare'], use['coverage']), ('observed', 20, 20, 0, 1))
         flat = re.sub(r'\s+', ' ', self.log)
-        self.assertIn('highest credible minute 20.00, P99 20.00, of a shared total of 64; 100.0% of the minutes of the period observed; 0 minutes without spare capacity.', flat)
+        self.assertIn('Measured use of the shared processors: highest minute 20.00 cores, P99 20.00 cores, of 64; 100.0% of the period observed; 0 minutes without spare capacity.', flat)
         # No LPAR of the default pool here: the shared capacity is not assessed, and no remainder is stated.
-        self.assertIn('Shared capacity: not assessed: no LPAR of the default pool reports it.', flat)
+        self.assertIn('Shared processor capacity: not assessed: no LPAR of the default pool reports it; no balance is given.', flat)
         # The fixed standby's requirement is known from its primary's own target on this frame; one takeover at a time.
         hot = float(self.provisional['members']['hot']['poolMember']['proposed_ent'])
         self.assertRegex(flat, r'Known single-takeover entitlement check \(one takeover at a time; .*\): 1 standby, requirement known for 1\.')
         self.assertIn('the largest known increment is quiet taking over from hot: requirement %.2f' % hot, flat)
-        self.assertIn('not compared: the shared capacity is not assessed', flat)
+        self.assertIn('not compared: the shared processor capacity is not assessed', flat)
         with open(os.path.join(self.root, 'cycle', 'cycle-footprint.csv'), newline='') as fh:
             frame, = [r for r in csv.DictReader(fh) if r['System'] == 'SYNJP' and r['Model'] == 'state-based']
         self.assertEqual((frame['Takeover Standbys'], frame['Takeover Known'], frame['Takeover Largest Target EC'], frame['Measured Highest'], frame['Minutes Without Spare']),

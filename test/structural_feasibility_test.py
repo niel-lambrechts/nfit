@@ -305,7 +305,7 @@ class StructuralFeasibilityTests(unittest.TestCase):
             else:
                 cycle, target = cycle + cents(row['Cycle EC']), target + cents(row[profile + ' EC'])
         self.assertRegex(text, rf'(?m)^    All LPARs\s+{len(VMS)}\s+{installed / 100:.2f}\s+{cycle / 100:.2f}\s+{target / 100:.2f}$')
-        self.assertRegex(text, rf'(?m)^    Excluding VIOS\s+{len(VMS) - len(VIOS)}\s')
+        self.assertRegex(text, rf'(?m)^    Ordinary LPARs\s+{len(VMS) - len(VIOS)}\s')
         self.assertRegex(text, rf'(?m)^      VIOS\s+{len(VIOS)}\s')
         self.assertIn('Standbys are not recognised: the VM configuration file (--config) was not loaded.', self.flat(text))
 

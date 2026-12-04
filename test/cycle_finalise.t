@@ -35,12 +35,12 @@ my $code = '';
 foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_plan_mismatch _ha_target_of_member _ha_standby_target
                      _ha_standby_action _resolve_current_cycle_pair _ceil_ratio _current_cycle_action_text _coarse_note_text
                      _coarse_review_text _coarse_review_advisories _coarse_review_action _assess_pool_entitlement_feasibility
-                     _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
+                     _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
                      _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
                      _plain_day _historic_action _cycle_membership
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
-                     _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
+                     _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold
                      _plan_refresh_text _plan_derived_blocks _plan_pool_lines _plan_pool_measured _plan_pool_notes _plan_lpar_records _plan_lpar_status_text
                      _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines _structural_pool_lines _pool_shortfall_action
@@ -245,21 +245,47 @@ is_deeply($fp->{groups}{Vios}, { Count => 1, Installed => 1, Full => 2, CurrentC
 is(UUT::_cycle_footprint_frame($frame->(undef, g1 => '2026-10-29'))->{left}{Count}, 0, 'two days without samples at the end is not a departure');
 is_deeply([ UUT::_lpar_present(undef, '2026-10-31'), UUT::_lpar_present('2026-10-28', '2026-10-31'), UUT::_days_before_end('2026-09-13', '2026-10-31') ], [ 1, 0, 48 ],
           'presence: unknown counts as present; three days earlier does not');
-is_deeply([ $fp->{lpars}, $fp->{noPool}, $fp->{vps} ], [ 4, 1, { Installed => 9, Full => 8, CurrentCycle => 10 } ],
+is_deeply([ $fp->{lpars}, $fp->{modeUnknown}{Count}, $fp->{vps} ], [ 4, 1, { Installed => 9, Full => 8, CurrentCycle => 10 } ],
           'VPs: installed, the full requirement (a role figure before the profile\'s) and this cycle (installed where the row states none)');
-is_deeply($fp->{shared}, { Count => 3, Installed => 4.5, Full => 6.5, CurrentCycle => 5.5 }, 'entitlements of the LPARs with a pool, each once; an LPAR without a result keeps what it has');
-is_deeply($fp->{uncommitted}, { Installed => 3.5, Full => 1.5, CurrentCycle => 2.5 }, 'against the shared capacity: what is not committed as entitlement');
+# n1 has no pool ID and its plan records no processor mode: it is counted as shared (QA review of 4 December 2026).
+is_deeply($fp->{shared}, { Count => 4, Installed => 5, Full => 7, CurrentCycle => 6 }, 'every resident LPAR, each once, the one of unknown processor mode counted as shared; an LPAR without a result keeps what it has');
+is_deeply([ map { $fp->{shared}{$_} } qw(Installed Full CurrentCycle) ], [ map { $fp->{groups}{All}{$_} } qw(Installed Full CurrentCycle) ], 'and the same as the frame totals');
+is_deeply($fp->{uncommitted}, { Installed => 3, Full => 1, CurrentCycle => 2 }, 'against the shared capacity: what is not committed as entitlement');
 is($fp->{assessment}, 'the entitlements of the LPARs analysed are within the shared capacity reported', 'within: stated of the LPARs analysed, no frame verdict');
 is_deeply([ map { [ @{$_}{qw(Pool Default Maximum Installed Full CurrentCycle MinFull MinCurrentCycle Status)} ] } @{ $fp->{pools} } ],
           [ [ 0, 1, 8, 1, 2, 1.5, undef, undef, 'the default pool: its limit is the shared capacity of the frame' ],
             [ 5, 0, 4, 3.5, 4.5, 4, 5, 4, 'below the full requirement' ] ],
           'pools: the default pool against the shared capacity; a user pool with its maximum and the maximum each basis needs');
 $fp = UUT::_cycle_footprint_frame($frame->({ status => 'agreed', processors => 6, reporters => 1, values => { 6 => 1 } }, v1 => 3));
-is($fp->{assessment}, 'the full requirement exceeds it by 1.50', 'an excess is named with its size, per basis');
+is($fp->{assessment}, 'the full requirement exceeds it by 2.00', 'an excess is named with its size, per basis');
 $fp = UUT::_cycle_footprint_frame($frame->({ status => 'conflict', reporters => 2, values => { 6 => 1, 8 => 1 } }));
 is_deeply([ $fp->{assessment}, $fp->{uncommitted} ], [ 'not assessed: the default-pool LPARs report different shared capacities (6 by 1, 8 by 1)', undef ], 'a conflict is not assessed');
 $fp = UUT::_cycle_footprint_frame($frame->(undef));
 like($fp->{assessment}, qr/^not assessed: no LPAR of the default Shared Processor Pool reports the shared capacity of the managed system$/, 'no capacity in the saved plan: not assessed');
+# The same frame accounting at finalisation as in the analysis (QA review of 4 December 2026): a pool-0 member,
+# a user-pool member and a confirmed shared-processor member with no pool ID.
+{
+    my $member = sub
+    {
+        my ($pool, $current, $cycle, $full) = @_;
+        return { installedVPs => 2, lastSampled => '2026-10-31', planningProfile => 'P', profiles => { P => { recommendedVPs => 2 } }, published => { VPs => 2 },
+                 poolMember => { pool_id => $pool, pool_cpu => (defined $pool ? ($pool ? 4 : 10) : undef), processor_mode => 'shared',
+                                 processor_mode_basis => (defined $pool ? 'Shared Processor Pool reported' : 'uncapped'),
+                                 current_ent => $current, proposed_ent => $full, cycle_ent => $cycle } };
+    };
+    my $doc = { window => { end => '2026-10-31' }, frame => { sharedProcessors => { status => 'agreed', processors => 10, reporters => 1, values => { 10 => 1 } } },
+                members => { z0 => $member->(0, 2, 1.5, 1), u5 => $member->(5, 3, 2, 2), nx => $member->(undef, 2.7, 1.2, 1) } };
+    my $f = UUT::_cycle_footprint_frame($doc);
+    is_deeply($f->{shared}, { Count => 3, Installed => 7.7, Full => 4, CurrentCycle => 4.7 }, 'finalisation: the shared total counts the LPAR with no pool ID');
+    is_deeply($f->{uncommitted}, { Installed => 2.3, Full => 6, CurrentCycle => 5.3 }, 'and its balance uses that EC');
+    is_deeply($f->{uncommitted}, { map { ($_ => $f->{frameCheck}{remaining}{$_}) } qw(Installed Full CurrentCycle) }, 'one calculation: the footprint and the frame check agree');
+    is_deeply([ $f->{poolUnknown}{Count}, $f->{poolUnknown}{CurrentCycle} ], [ 1, 1.2 ], 'pool membership unknown carried to the footprint');
+    my $analysis = UUT::_frame_check($doc->{members}, $doc->{frame}{sharedProcessors}, undef, '2026-10-31');
+    my @a = UUT::_frame_check_lines($analysis, 'analysis');
+    my @c = UUT::_frame_check_lines($f->{frameCheck}, 'cycle');
+    is_deeply([ @c[0 .. $#c - 3] ], [ @a[0 .. $#a - 3] ], 'the same section survives finalisation, apart from the line that says where it was made');
+    is_deeply([ (UUT::_frame_check_csv_cells($f->{frameCheck}))[12 .. 15] ], [ '1.20', 0, '0.00', '0.00' ], 'cycle-footprint.csv: pool membership unknown, processor mode unknown, dedicated');
+}
 
 my $good = UUT::_cycle_footprint_frame($frame->({ status => 'agreed', processors => 8, reporters => 1, values => { 8 => 1 } }));
 my %groups;
@@ -377,7 +403,7 @@ like(join(' ', map { s/^\s+//r } @$fp_text), qr/FA \| Shared Processor Pool 7 \|
     ok(@note >= 2 && !(grep { length($_) > 110 } @note) && !(grep { length($_) < 60 } @note[0 .. $#note - 1]),
        'cycle-footprint.txt: the note on reduction reviews is wrapped to the width, with no short line inside it');
 }
-like(join(' ', map { s/^\s+//r } @$fp_text), qr/Takeover check +: known single takeover; standby: 1; requirement known for: 1; largest increment this cycle: 1\.80.*, at target: 1\.80.* Detail +: 1\.3 Shared Capacity Summary, in the rationale of this managed system/,
+like(join(' ', map { s/^\s+//r } @$fp_text), qr/Takeover check +: known single takeover; standby: 1; requirement known for: 1; largest increment this cycle: 1\.80.*, at target: 1\.80.* Detail +: 1\.3 Managed System Shared Processor Capacity Summary, in the rationale of this managed system/,
      'cycle-footprint.txt states the frame check in a few lines and refers to the rationale for the whole');
 # A plan without pool evidence: the footprint is as before.
 my $plain_fp = UUT::_cycle_footprint_frame({ window => { end => '2026-10-31' }, members => $pool_doc->({ poolMember => { pool_id => 7, pool_cpu => 12, current_ent => 3 } })->{members} });
@@ -566,8 +592,8 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     isnt($once, $written, 'plan refresh: the plan is made again');
     like($once, qr/Planning cycle +: C1: final\n/, 'plan refresh: the summary states the cycle as final');
     unlike($once, qr/provisional until the cycle is finalised/, 'plan refresh: nothing still calls the plan provisional');
-    like($once, qr/Made on the finalised plan of the planning cycle\./, 'plan refresh: the frame check is the one made on the final plan');
-    unlike($once, qr/The planning cycle makes it again/, 'plan refresh: and the analysis-time frame check is gone');
+    like($once, qr/Made on the finalised plans of the planning cycle\./, 'plan refresh: the frame check is the one made on the final plan');
+    unlike($once, qr/A planning cycle makes this check again/, 'plan refresh: and the analysis-time frame check is gone');
     is(scalar(() = $once =~ /\n={70}\n(?:CPU and Pool Plan|Pools of the Plan|Default Pool and Frame Check|LPARs of the Plan \(planning profile\)|Cycle Finalisation[^\n]*)\n={70}\n/g), 5,
        'plan refresh: each derived section once, with the record of the finalisation');
     ok(index($once, 'CPU and Pool Plan') < index($once, 'Cycle Finalisation') && index($once, 'Cycle Finalisation') < index($once, "\nRecommended Actions (planning"),
