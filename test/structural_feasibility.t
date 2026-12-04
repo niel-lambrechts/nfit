@@ -25,7 +25,7 @@ my @names = qw(
     _structural_shown_value _structural_tactical_vp _describe_ent_vp_pair
     _collect_structural_findings _structural_csv_tags
     _log_structural_feasibility _structural_pool_lines _resolve_vm_tier_pattern_policy
-    _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _pool_reduction_parts _cycle_action_lines _mgsys_name _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _processor_mode _rationale_detail_purpose _rationale_table _rationale_table_rows _log_recommended_actions _evidence_notes _safe_dig
+    _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _pool_reduction_parts _cycle_action_lines _mgsys_name _pool_names _pool_named_line _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _processor_mode _rationale_detail_purpose _rationale_table _rationale_table_rows _log_recommended_actions _evidence_notes _safe_dig
     _structural_planning_profile _lpar_role_hint _entitlement_totals _entitlement_totals_table _log_entitlement_totals _ha_standby_target
     _cycle_provisional_note
 );
@@ -436,6 +436,25 @@ close $log;
 }
 like(flat($buffer), qr/No action identified by the pool and VP-count checks\. Pool competition for entitlement cuts was not checked \(add --pool-exposure\)\./,
     'without --pool-exposure the skipped check is named');
+
+# Pool names beside the pool ID in Sizing Actions (review of 4 December 2026): from the site configuration, only where certain.
+{
+    my $names = UUT::_pool_names([ [ 44, 44, ' SAP_PRD ' ], [ 44, '44', 'SAP_PRD' ], [ 46, 46, 'A' ], [ 46, 46, 'B' ], [ 24, 25, 'MOVED' ],
+                                   [ 0, 0, 'DefaultPool' ], [ 30, 30, '' ], [ undef, 7, 'X' ] ]);
+    is_deeply($names, { 44 => 'SAP_PRD', 0 => 'DefaultPool' }, 'pool names: one name a pool; two names, another pool ID or none: not named');
+    is_deeply([ map { UUT::_pool_named_line($_, $names) } ('Pool 44: review', 'Pool 44 was at its maximum', 'Pool 46: review', 'x3 (pool 44): review', 'Pool reporting: 2', 'Pool 440: x') ],
+              [ 'Pool 44 (SAP_PRD): review', 'Pool 44 (SAP_PRD) was at its maximum', 'Pool 46: review', 'x3 (pool 44): review', 'Pool reporting: 2', 'Pool 440: x' ],
+              'a line that opens with a named pool gives its name; no other line changes');
+    my $nb = '';
+    open my $nl, '>', \$nb or die;
+    UUT::_log_recommended_actions($nl, $structural, { Status => 'evaluated', AdvisedCuts => [
+        { vm => 'x1', pool => 44, installed => 0.50, proposed => 0.12, competition => 416, full => 423 },
+        { vm => 'x2', pool => 44, installed => 0.50, proposed => 0.11, competition => 398, full => 423 } ], PoolFull => { 24 => 312 }, FrameLow => 0 },
+        undef, undef, { poolNames => { 44 => 'SAP_PRD', 24 => 'WEB' } });
+    close $nl;
+    like(flat($nb), qr/Pool 44 \(SAP_PRD\): review these entitlement cuts together/, 'Sizing Actions: the pool name beside its ID');
+    like(flat($nb), qr/- Pool 24 \(WEB\) was at its maximum in 312 minutes/, 'and in what was observed');
+}
 
 # v10 stage 3.1: with the current-cycle pair resolved, the check reads that
 # pair. The target (0.47) against the Tactical step (12 VPs) is not a finding
