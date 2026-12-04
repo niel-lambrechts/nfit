@@ -25,7 +25,7 @@ my @names = qw(
     _structural_shown_value _structural_tactical_vp _describe_ent_vp_pair
     _collect_structural_findings _structural_csv_tags
     _log_structural_feasibility _structural_pool_lines _resolve_vm_tier_pattern_policy
-    _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _processor_mode _rationale_detail_purpose _rationale_table _rationale_table_rows _log_recommended_actions
+    _pool_units_text _pool_shortfall_action _pool_prerequisites _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _processor_mode _rationale_detail_purpose _rationale_table _rationale_table_rows _log_recommended_actions _evidence_notes _safe_dig
     _structural_planning_profile _lpar_role_hint _entitlement_totals _entitlement_totals_table _log_entitlement_totals _ha_standby_target
     _cycle_provisional_note
 );
@@ -409,6 +409,30 @@ $buffer = '';
 open $log, '>', \$buffer or die;
 is(UUT::_log_recommended_actions($log, { Findings => { Valid => 1, Pools => [], VmFindings => [] } }, undef), 0, 'nothing to do: no actions');
 close $log;
+# The notes of the evidence (review of 4 December 2026): missing pool reporting is an action; impossible CPU readings
+# (D-059) are stated once for each LPAR under data quality.
+{
+    my %map = (
+        ctl   => { Configuration => { pool_id => 0 } },
+        np1   => { Configuration => { pool_id => undef } },
+        np2   => { Configuration => {}, },
+        gone  => { Configuration => {}, Presence => { left => 1 } },
+        bad   => { Configuration => { pool_id => 5, excluded_cpu_samples => 2 } },
+    );
+    my $notes = UUT::_evidence_notes(\%map, [qw(ctl np1 np2 gone bad)], { bad => 1.10 });
+    is(scalar @{ $notes->{actions} }, 1, 'evidence notes: one action for the LPARs without pool observations');
+    like($notes->{actions}[0], qr/^Pool reporting: 2 LPARs have CPU samples and no staged pool observations \(np1, np2\)\. Their allocations are counted for the managed system; their pools cannot be assessed\. For one of them and the reporting control ctl, compare the reporter identity, the processor_pool measurement at its source and the pool-utilisation authority; check that "Allow performance information collection" is enabled for the partition on the HMC, and change it only once its state and relevance are confirmed\.$/,
+         'it names them, a reporting control, what to compare, and the HMC setting to check before any change; an LPAR that left is not named');
+    like($notes->{dataQuality}[0], qr/^bad: 2 CPU readings excluded as impossible \(PhysC or PhysB above 1\.10 cores, more than its virtual processors can consume\)\. The staged data is unchanged; those samples have no reading for CPU \(2 fewer in its coverage\), never zero, and no peak, percentile or protection figure reads them\. A run-queue reading of the same sample is kept\.$/,
+         'impossible readings: once for the LPAR, with the effect on coverage');
+    is_deeply(UUT::_evidence_notes({ a => { Configuration => {} }, b => { Configuration => {} } }, [qw(a b)], {})->{actions}, [], 'no LPAR reports a pool: no action (there is no reporting control)');
+    my $nb = '';
+    open my $nl, '>', \$nb or die;
+    is(UUT::_log_recommended_actions($nl, { Findings => { Valid => 1, Pools => [], VmFindings => [] } }, undef, undef, undef, $notes), 1, 'the action is counted');
+    close $nl;
+    like(flat($nb), qr/1\. Pool reporting: 2 LPARs .* No additional action identified by the pool and VP-count checks\. Data quality \(no action in nFit\): - bad: 2 CPU readings excluded as impossible/,
+         'and written: the action in the list, the data quality after it');
+}
 like(flat($buffer), qr/No action identified by the pool and VP-count checks\. Pool competition for entitlement cuts was not checked \(add --pool-exposure\)\./,
     'without --pool-exposure the skipped check is named');
 
@@ -465,10 +489,11 @@ UUT::_log_entitlement_totals($log, \%map4, [qw(a1 a2 a3 a4 a5)], \@profiles, {},
 close $log;
 like($buffer, qr/^Entitlement Totals$/m, 'totals: section heading written');
 like($buffer, qr/^    All LPARs\s+4\s+4\.25\s+3\.75\s+4\.35$/m, 'totals: all LPARs row');
-like($buffer, qr/^    Excluding standbys\s+3\s+3\.75\s+3\.45\s+4\.05$/m, 'totals: excluding standbys row');
+unlike($buffer, qr/Excluding standbys/, 'totals: by role with a reconciling total, no excluding rows');
 like($buffer, qr/^    Ordinary LPARs\s+2\s+2\.75\s+2\.25\s+2\.25$/m, 'totals: ordinary LPARs (excluding standbys and VIOS)');
-like($buffer, qr/^      Standbys\s+1\s+0\.50\s+0\.30\s+0\.30$/m, 'totals: standby subtotal');
-like($buffer, qr/^      VIOS\s+1\s+1\.00\s+1\.20\s+1\.80$/m, 'totals: VIOS subtotal');
+like($buffer, qr/^    PowerHA standbys\s+1\s+0\.50\s+0\.30\s+0\.30$/m, 'totals: standby subtotal');
+like($buffer, qr/^    VIOS\s+1\s+1\.00\s+1\.20\s+1\.80$/m, 'totals: VIOS subtotal');
+like($buffer, qr/Ordinary LPARs[^\n]*\n    PowerHA standbys[^\n]*\n    VIOS[^\n]*\n    All LPARs\s+4\s+4\.25\s+3\.75\s+4\.35\n/, 'totals: the roles, then the total they add up to');
 like(flat($buffer), qr/1 LPAR without a planning-profile result is counted at the installed entitlement/, 'totals: held LPAR named');
 like(flat($buffer), qr/1 LPAR without an installed entitlement is left out\./, 'totals: unknown installed named');
 like(flat($buffer), qr/The standby-share sensitivity applies where a cluster uses ha_sizing = standby_share\./,
@@ -482,7 +507,7 @@ $buffer = '';
 open $log, '>', \$buffer or die;
 UUT::_log_entitlement_totals($log, \%map5, [qw(a1 a2 a3 a4 a5)], \@profiles, {}, \%roles4);
 close $log;
-like($buffer, qr/^      Standbys\s+1\s+0\.50\s+0\.60\s+0\.60$/m, 'totals: the standby at its floor');
+like($buffer, qr/^    PowerHA standbys\s+1\s+0\.50\s+0\.60\s+0\.60$/m, 'totals: the standby at its floor');
 like(flat($buffer), qr/Standby share sensitivity, target entitlement of the 1 standby sized from a primary \(each at least its own workload\): 20%: 0\.48 \(system 4\.53\); 25%: 0\.60 \(system 4\.65\); 33%: 0\.80 \(system 4\.85\); 50%: 1\.20 \(system 5\.25\)\./,
     'totals: the standby-share sensitivity');
 

@@ -77,11 +77,11 @@ like($text, qr/Shared processor capacity: 20 processing units, as the 2 LPARs of
 like($text, qr/Shortfall: the guarantees exceed the shared processor capacity as installed by 2\.00; this cycle by 1\.30; at the full targets by 0\.50\./, 'pool 0 above the residual balance: a guarantee shortfall');
 my @lines = UUT::_frame_check_lines($c, 'analysis');
 ok(!(grep { /pool 0[^\n]*(?:maximum|exceed)/i } @lines), 'and never a maximum of pool 0 exceeded');
-my ($capacity_row, $total_row, $balance_row) = grep { /^  (?:Shared processor capacity|Shared-processor LPARs|Balance)\b/ } @lines;
+my ($capacity_row, $total_row, $balance_row) = grep { /^  (?:Shared processor capacity|Allocated to shared-processor LPARs|Balance)\b/ } @lines;
 like($capacity_row, qr/^  Shared processor capacity\s+20\.00\s+20\.00\s+20\.00$/, 'the capacity first, in each column');
-like($total_row, qr/^  Shared-processor LPARs\s+5\s+22\.00\s+21\.30\s+20\.50$/, 'then the guarantees of every resident shared-processor LPAR, each once');
+like($total_row, qr/^  Allocated to shared-processor LPARs\s+5\s+22\.00\s+21\.30\s+20\.50$/, 'then the guarantees of every resident shared-processor LPAR, each once');
 like($balance_row, qr/^  Balance \(counting 1 LPAR of unknown processor mode as shared\)\s+-2\.00\s+-1\.30\s+-0\.50$/, 'then the balance, qualified beside the number');
-ok((grep { $_ eq $capacity_row } @lines) && index(join("\n", @lines), 'Measured use') > index(join("\n", @lines), $balance_row), 'the balance before the measured use');
+ok((grep { $_ eq $capacity_row } @lines) && index(join("\n", @lines), 'Measured utilisation') > index(join("\n", @lines), $balance_row), 'the balance before the measured use');
 like($text, qr/User-defined pools \(1\)\s+2\s+3\.00\s+2\.80\s+2\.50 Default pool \(pool 0\)\s+2\s+18\.00\s+17\.50\s+17\.00 Processor mode unknown\s+1\s+1\.00\s+1\.00\s+1\.00/,
      'the compact breakdown by pool, which adds up to the total');
 like($text, qr/Processor mode unknown: 1 LPAR with neither shared nor dedicated processors established \(nopool\)\. Counted as shared in the balance; if it uses dedicated processors, the balance is higher by 1\.00 \/ 1\.00 \/ 1\.00\./,
@@ -90,7 +90,7 @@ like($text, qr/Detail elsewhere: each user-defined pool against its maximum \(Po
 like(join("\n", UUT::_rationale_present(join("\n", @lines), 0)), qr/\(Shared Processor Pool Plan\);\s+the\s+guarantees\s+by\s+role\s+\(LPAR\s+Entitled\s+Capacity\s+Summary\)\./,
      'and both titles take their published names, wherever the line breaks');
 unlike($text, qr/not added up: pool 5 4/, 'no pool maxima repeated here');
-like($text, qr/Measured use of the shared processors: not assessed: not gathered\./, 'measured use: not assessed when not gathered');
+like($text, qr/Measured utilisation of the shared processors: not assessed: not gathered\./, 'measured use: not assessed when not gathered');
 
 # Capacity in conflict or absent: no remainder, said so.
 my $conflict = UUT::_frame_check(\%members, { status => 'conflict', values => { 20 => 1, 24 => 1 } }, undef, $END);
@@ -108,7 +108,7 @@ is_deeply([ map { [ $_->{size}, $_->{highest} ] } @{ $two->{sizes} } ], [ [ 64, 
 like(flat(UUT::_frame_check_lines(UUT::_frame_check({}, $agreed, $two, $END), 'analysis')), qr/the shared total changed in the period, so each total stands alone/,
      'and said so');
 like(flat(UUT::_frame_check_lines(UUT::_frame_check({}, $agreed, $m, $END), 'analysis')),
-     qr/Measured use of the shared processors: highest minute 100\.00 cores, P99 99\.00 cores, of 64; 50\.0% of the period observed; 3 minutes without spare capacity\./, 'the measured-use line');
+     qr/Measured utilisation of the shared processors \(one reading a minute\): highest minute 100\.00 cores, P99 99\.00 cores, of 64; 50\.0% of the analysis period observed; 3 minutes without spare capacity\./, 'the measured-use line');
 is(UUT::_frame_use_summary(undef)->{status}, 'notObserved', 'no frame-level observation: not observed');
 # The readings of the shared total vary in the third decimal: one total of 120, not several.
 my $jitter = UUT::_frame_use_summary({ sizes => { '119.995' => [ pack('f<*', 10, 20), 1 ], '120.004' => [ pack('f<*', 30), 0 ], '119.9965' => [ pack('f<*', 40), 0 ] }, windowMinutes => 4 });
@@ -212,6 +212,22 @@ like($qt, qr/Pool membership unknown\s+1\s+2\.70\s+1\.20\s+1\.00/, 'its EC under
 like($qt, qr/Pool membership unknown: 1 shared-processor LPAR with no Shared Processor Pool ID reported \(nx\)\. Its EC is in the balance; the pool, and so its maximum, cannot be checked\./,
      'named, with what cannot be checked');
 like($qt, qr/ Balance\s+2\.30\s+5\.30\s+6\.00 /, 'no qualifier where the processor mode of every LPAR is established');
+# The change from the current to the cycle allocation: reductions and increases apart, from each LPAR's own pair, then the net.
+{
+    my %qc = (%qa, up => $qa->(pool => 0, mode => 'shared', ent => 1.0, cycle => 1.4, full => 1.4, vps => 3), same => $qa->(pool => 0, mode => 'shared', ent => 0.5));
+    $qc{z0} = { %{ $qc{z0} }, installedVPs => 4 };                    # published 2: two VPs removed
+    $qc{up} = { %{ $qc{up} }, installedVPs => 2 };                    # published 3: one VP added
+    $qc{same} = { %{ $qc{same} }, installedVPs => 2 };
+    my $cc = UUT::_frame_check(\%qc, $cap10, undef, $END);
+    is_deeply($cc->{change}{ec}, { reduced => { Count => 3, EC => -3 }, raised => { Count => 1, EC => 0.4 }, net => -2.6 }, 'EC change: gross reductions, gross increases, net');
+    is_deeply($cc->{change}{vp}, { reduced => { Count => 1, VP => -2 }, raised => { Count => 1, VP => 1 }, net => -1 }, 'VP change likewise; an LPAR without both VP counts is not counted');
+    is(0 + sprintf('%.2f', $cc->{guarantees}{all}{CurrentCycle} - $cc->{guarantees}{all}{Installed}), $cc->{change}{ec}{net}, 'the net is the difference of the totals');
+    my $ct = flat(UUT::_frame_check_lines($cc, 'analysis'));
+    like($ct, qr/Allocation change, current to cycle LPARs EC LPARs VP Reduced 3 -3\.00 1 -2 Raised 1 \+0\.40 1 \+1 Net -2\.60 -1 /, 'the change block: reduced, raised, net');
+    like($ct, qr/An allocation change is a change of guarantee: .* it frees no processor\./, 'and no saving is implied');
+    ok(index($ct, 'Allocation change, current to cycle') < index($ct, 'Measured utilisation'), 'allocation before measured utilisation');
+    unlike(flat(UUT::_frame_check_lines(UUT::_frame_check({ same => $qc{same} }, $cap10, undef, $END), 'analysis')), qr/Allocation change/, 'no change: no block');
+}
 # Processor mode unknown, and dedicated processors, apart.
 my %qm = (%qa, mu => $qa->(nopool => 1, mode => undef, ent => 1.0), dd => $qa->(nopool => 1, mode => 'dedicated', ent => 4.0));
 my $qmc = UUT::_frame_check(\%qm, $cap10, undef, $END);

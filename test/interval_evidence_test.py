@@ -204,7 +204,7 @@ class IntervalEvidenceTest(unittest.TestCase):
     def test_a_full_pool_is_counted_in_intervals(self):
         import rationale_parts
         pools = rationale_parts.section(self.coarse.log, 'Pools of the Plan')
-        self.assertRegex(' '.join(pools.split()), r'Shared Processor Pool 7 \(pool\) Status : Within capacity \(maximum: 4; .*? Measured Use : Median: [\d.]+ cores \| P95: [\d.]+ cores \| '
+        self.assertRegex(' '.join(pools.split()), r'Shared Processor Pool 7 \(pool\) Status : Within capacity \(maximum: 4; .*? Measured Utilisation : Median: [\d.]+ cores \| P95: [\d.]+ cores \| '
                                                   r'P99: [\d.]+ cores \| Peak: [\d.]+ cores \| at its maximum in \d+ of the 15-minute intervals on \d days?\.')
         self.assertNotIn('(longest', pools)
         self.assertIn('Resolution: pool observations arrive every 15 minutes.', self.coarse.flat)

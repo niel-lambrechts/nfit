@@ -183,8 +183,9 @@ class PoolReductionTest(unittest.TestCase):
         import rationale_parts
         pools = rationale_parts.section(log, 'Pools of the Plan')
         self.assertNotIn('\nPool Reduction Candidates\n', log)
-        self.assertEqual(pools.count('    Reduction Review : Candidate (maximum: '), log.count('    Reduction Review : Candidate (maximum: '))
-        self.assertGreater(pools.count('    Reduction Review : Candidate (maximum: '), 0)
+        candidate = re.compile(r'    Reduction Review +: Candidate \(maximum: ')        # the labels of a block share one width
+        self.assertEqual(len(candidate.findall(pools)), len(candidate.findall(log)))
+        self.assertGreater(len(candidate.findall(pools)), 0)
         for block in re.findall(r'(?ms)^  Pool \S+: .*?(?=^  Pool |\Z)', pools):
             self.assertEqual(block.count('    Measured use'), 1, block[:60])
             self.assertLess(block.index('    Measured use'), block.index('    Joint check'), block[:60])

@@ -262,7 +262,7 @@ class CutProtectionTest(unittest.TestCase):
         # The measured use of a pool is stated in its block of the plan (v10 B9).
         self.assertIn('\nPools of the Plan\n', log)
         self.assertNotIn('\nPool Use\n', log)
-        self.assertRegex(' '.join(log.split()), r'Shared Processor Pool 7(?: \(\S+\))? Status : .*?\(maximum: 4; .*? Members : \d LPARs? \| Current EC: [\d.]+ \| Cycle EC: [\d.]+ \| Target EC: [\d.]+ .*? Measured Use : '
+        self.assertRegex(' '.join(log.split()), r'Shared Processor Pool 7(?: \(\S+\))? Status : .*?\(maximum: 4; .*? Allocation \(EC\) : \d LPARs? \| Current: [\d.]+ \| Cycle: [\d.]+ \| Target: [\d.]+ .*? Measured Utilisation : '
                          r'Median: [\d.]+ cores \| P95: [\d.]+ cores \| P99: [\d.]+ cores \| Peak: [\d.]+ cores \| at its maximum for \d+ minutes? on 1 day \(longest \d+\)\. Too seldom to act on\.')
         self.assertRegex(log, r'Pool 7 was at its maximum of 4 in \d+ minutes on 1 day: too seldom to act on\.')
         self.assertNotIn('trial increase of the pool', log + text)

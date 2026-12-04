@@ -21,20 +21,23 @@ close $fh;
 
 my $code = '';
 for my $name (qw(_episode_class _episode_admits _episode_new _episode_add _episode_expected _episode_result _episode_above
-                 _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for))
+                 _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for _cpu_credible_limit))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
 }
 my ($rule)  = $src =~ /^(our %EPISODE_RULE = \(.*?\);)/ms or die "EPISODE_RULE not found\n";
 my ($width) = $src =~ /^(our %WIDTH_EVIDENCE_RULE = \(.*?\);)/ms or die "WIDTH_EVIDENCE_RULE not found\n";
+my ($cpu_rule) = $src =~ /^(my %CPU_LIMIT_RULE = \(.*?\);)/ms or die "CPU_LIMIT_RULE not found\n";
 
 my $harness = qq{
 package UUT;
 use List::Util qw(min max sum0 uniq);
+use Scalar::Util qw(looks_like_number);
 use JSON::PP;
 $rule
 $width
+$cpu_rule
 our (\%EPISODE_WIDTH, \$SYSTEM_CPU_CADENCE, \$DATA_CACHE_FILE, \$STATES);
 \$DATA_CACHE_FILE = '.nfit.cache.data';
 sub _exposure_load_states { return \$STATES; }
@@ -141,15 +144,26 @@ sub accumulate
             # lpar-e: 9.6 from 10:00 for twenty minutes on two days, but for one reading of 0.5 at 10:10.
             my $ev = (($d == 2 || $d == 9) && $m >= 600 && $m < 620) ? ($m == 610 ? 0.5 : 9.6) : 0.4;
             printf {$out} "%s %02d:%02d:45,lpar-e,%.2f,1\n", $date, int($m / 60), $m % 60, $ev;
+            # lpar-f (D-059): the same twenty minutes, but for one impossible reading at 10:10 (469 million cores on 20 VPs).
+            my $fv = (($d == 2 || $d == 9) && $m >= 600 && $m < 620) ? ($m == 610 ? 469240320 : 9.6) : 0.4;
+            printf {$out} "%s %02d:%02d:50,lpar-f,%.2f,1\n", $date, int($m / 60), $m % 60, $fv;
         }
     }
     close $out;
     $UUT::STATES = { map { $_ => [ { start_epoch => $day0 * 86400, end_epoch => ($day0 + 40) * 86400 - 1,
-                                     metadata => { capped => ($_ eq 'lpar-c' ? 1 : 0), virtual_cpus => 20 } } ] } qw(lpar-a lpar-b lpar-c lpar-d lpar-e) };
+                                     metadata => { capped => ($_ eq 'lpar-c' ? 1 : 0), virtual_cpus => 20 } } ] } qw(lpar-a lpar-b lpar-c lpar-d lpar-e lpar-f) };
     $UUT::SYSTEM_CPU_CADENCE = 60;
     my ($from, $to) = (Stamp->new($day0 * 86400), Stamp->new(($day0 + 39) * 86400));
-    my $seconds = UUT::_episode_evidence_before_sizing($dir, $from, $to, [qw(lpar-a lpar-b lpar-c lpar-d lpar-e)], { 'none|0' => [ 5, 15 ], 'online|1' => [15], 'batch|0' => [15] });
+    my $seconds = UUT::_episode_evidence_before_sizing($dir, $from, $to, [qw(lpar-a lpar-b lpar-c lpar-d lpar-e lpar-f)], { 'none|0' => [ 5, 15 ], 'online|1' => [15], 'batch|0' => [15] });
     ok(defined $seconds, 'the pass ran');
+    # An impossible CPU reading (D-059) is no reading: it does not become the level, nor zero, and it does not bridge an episode.
+    my $f15 = UUT::_episode_for('lpar-f', '-p 95 -w 15', 3);
+    ok($f15->{status} eq 'assessed' && !defined $f15->{vps}, 'an impossible reading in the middle: not fifteen consecutive minutes, and never the level');
+    is_deeply([ @{ UUT::_episode_for('lpar-f', '-p 99 -w 5', 1) }{qw(level vps)} ], [ 9.6, 10 ], 'the minutes on either side of it are a five-minute episode at their own level');
+    is($f15->{sampledMinutes}, 40 * 1440 - 2, 'its two minutes are not sampled: the coverage states them');
+    is_deeply([ UUT::_cpu_credible_limit([ { metadata => { virtual_cpus => 2 } }, { metadata => { virtual_cpus => 4 } } ]),
+                UUT::_cpu_credible_limit([ { metadata => { virtual_cpus => 1, proc_type => 'Unknown' } } ]), UUT::_cpu_credible_limit([]) ],
+              [ 4 * 1.05 + 0.05, undef, undef ], 'the bound: the highest VP count of any state, with a margin; a made-up state or none sets no bound');
     my $a = UUT::_episode_for('lpar-a', '-p 95 -w 15 -online -no-weekends');
     is_deeply([ $a->{status}, $a->{level}, $a->{vps}, $a->{stateDays} ], [ 'assessed', 9.6, 10, 40 ], 'the witness of the online profile: the last reading of each minute');
     cmp_ok($a->{coverage}, '>=', 0.99, 'every online weekday minute was sampled');

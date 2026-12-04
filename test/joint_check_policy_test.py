@@ -194,7 +194,7 @@ class JointCheckPolicyTest(unittest.TestCase):
         use = self.provisional['frame']['measuredUse']
         self.assertEqual((use['status'], use['highest'], use['p99'], use['withoutSpare'], use['coverage']), ('observed', 20, 20, 0, 1))
         flat = re.sub(r'\s+', ' ', self.log)
-        self.assertIn('Measured use of the shared processors: highest minute 20.00 cores, P99 20.00 cores, of 64; 100.0% of the period observed; 0 minutes without spare capacity.', flat)
+        self.assertIn('Measured utilisation of the shared processors (one reading a minute): highest minute 20.00 cores, P99 20.00 cores, of 64; 100.0% of the analysis period observed; 0 minutes without spare capacity.', flat)
         # No LPAR of the default pool here: the shared capacity is not assessed, and no remainder is stated.
         self.assertIn('Shared processor capacity: not assessed: no LPAR of the default pool reports it; no balance is given.', flat)
         # The fixed standby's requirement is known from its primary's own target on this frame; one takeover at a time.

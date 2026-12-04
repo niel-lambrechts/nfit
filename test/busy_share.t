@@ -24,7 +24,7 @@ for my $name (qw(_busy_share_add_minute _busy_share_record _exposure_read_cpu_da
     $code .= "$1\n\n";
 }
 eval "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse JSON;\nmy \$research_busy_share = 1;\n"
-   . "my %MEMBER_EXPOSURE_RULES = (pairToleranceCores => 0.01);\n$code\n1;" or die "harness eval failed: $@\n";
+   . "my %MEMBER_EXPOSURE_RULES = (pairToleranceCores => 0.01);\nour \$SYSTEM_CPU_LIMITS = {};\n$code\n1;" or die "harness eval failed: $@\n";
 
 my $T0 = 1788220800;                          # 2026-09-01 00:00 UTC
 my $minute = 0;
@@ -94,5 +94,23 @@ close $out;
 my $minutes = UUT::_exposure_read_cpu_day($path);
 is_deeply($minutes->{lp1}{$T0}, [ 2, 2, 2, 1.2, 2, 10 ], 'two samples: PhysC, PhysB and RunQ summed');
 is_deeply($minutes->{lp1}{ $T0 + 60 }, [ 1, 2, 1, 1, 0, 0 ], 'a sample without a run queue still pairs');
+
+# Impossible CPU readings (D-059): with a bound for the LPAR (2 VPs: 2.15 cores), a reading above it is no sample, and an
+# impossible PhysB beside a valid PhysC is no pair; the PhysC sample stays (a partly missing observation).
+{
+    my ($bad, $bad_path) = tempfile(UNLINK => 1);
+    print {$bad} join("\t", $T0, 'lp2', '469240320.0', '469240448.0', '3'), "\n", join("\t", $T0 + 20, 'lp2', '1.5', '1.0', '2'), "\n",
+                 join("\t", $T0 + 60, 'lp2', '1.2', '469240448.0', '2'), "\n", join("\t", $T0 + 120, 'lp2', '1.1', '', '2'), "\n",
+                 join("\t", $T0 + 180, 'lp2', '469669600.0', '469669632.0', '2'), "\n";
+    close $bad;
+    local $UUT::SYSTEM_CPU_LIMITS = { lp2 => 2.15 };
+    my $m = UUT::_exposure_read_cpu_day($bad_path);
+    is_deeply($m->{lp2}{$T0}, [ 1, 1.5, 1, 1, 1, 2 ], 'the impossible reading of a minute is left out; the valid one stands alone, not averaged with it');
+    is_deeply($m->{lp2}{ $T0 + 60 }, [ 1, 1.2, 0, 0, 1, 2 ], 'an impossible PhysB beside a valid PhysC: a sample, not a pair');
+    is_deeply($m->{lp2}{ $T0 + 120 }, [ 1, 1.1, 0, 0, 1, 2 ], 'PhysC without PhysB: a sample, as before');
+    ok(!exists $m->{lp2}{ $T0 + 180 }, 'a minute whose only reading is impossible is a missing minute, never zero');
+    local $UUT::SYSTEM_CPU_LIMITS = {};
+    is(UUT::_exposure_read_cpu_day($bad_path)->{lp2}{ $T0 + 180 }[0], 1, 'without a bound for the LPAR nothing is excluded');
+}
 
 done_testing();

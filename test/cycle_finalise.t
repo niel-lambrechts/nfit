@@ -37,7 +37,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _coarse_review_text _coarse_review_advisories _coarse_review_action _assess_pool_entitlement_feasibility
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
-                     _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
+                     _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_group_totals _cycle_group_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
                      _plain_day _historic_action _cycle_membership
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
@@ -298,6 +298,47 @@ is_deeply([ @{$text}[0, 1] ], [ 'Estate Processor Allocation Plan', 'Planning cy
 like($all, qr/Model: hybrid-state-decay \(primary view\)\n-+\n  Not analysed in this cycle\.\n.*Model: state-based\n/s, 'hybrid-state-decay comes first, and says so when it was not analysed');
 like($all, qr/^  FA\s+4\s+5\.00\s+6\.00\s+7\.00\s+9\/10\/8\s+final$/m, 'a frame: installed, this cycle and full, in the order of every other table');
 like($all, qr/^  Managed System\s+LPARs\s+Current EC\s+Cycle EC\s+Target EC\s+VP \(Cur\/Cyc\/Tgt\)\s+State$/m, 'and the columns are named so');
+unlike($all, qr/Allocation by group/, 'no managed system has a group: no group subtotals');
+is((split /,/, $frames->[0])[-1], '"Group"', 'frame file: the group is the last column');
+
+# --- Group subtotals (group_name; review of 4 December 2026): a reporting calculation on the footprints ---------
+{
+    my $member = sub
+    {
+        my ($pool, $current, $cycle, $full, $vp_now, $vp_cycle) = @_;
+        return { installedVPs => $vp_now, lastSampled => '2026-10-31', planningProfile => 'P', profiles => { P => { recommendedVPs => $vp_cycle } }, published => { VPs => $vp_cycle },
+                 poolMember => { pool_id => $pool, pool_cpu => 10, processor_mode => 'shared', current_ent => $current, proposed_ent => $full, cycle_ent => $cycle } };
+    };
+    my $plan = sub { my (%m) = @_; return UUT::_cycle_footprint_frame({ window => { end => '2026-10-31' },
+        frame => { sharedProcessors => { status => 'agreed', processors => 10, reporters => 1, values => { 10 => 1 } } }, members => \%m }); };
+    my $fa = $plan->(a1 => $member->(0, 2.00, 1.50, 1.00, 4, 2), a2 => $member->(0, 1.00, 1.40, 1.40, 2, 2));     # -0.50, +0.40; 2 VPs removed
+    my $fb = $plan->(b1 => $member->(0, 3.00, 2.25, 2.00, 4, 4));                                                 # -0.75
+    my $fc = $plan->(c1 => $member->(0, 0.50, 0.80, 0.80, 1, 2));                                                 # +0.30; 1 VP added
+    my @rows = ({ model => 'state-based', frame => 'FA', state => 'final', group => 'DC1', footprint => $fa },
+                { model => 'state-based', frame => 'FB', state => 'standbys unresolved', group => 'DC1', footprint => $fb },
+                { model => 'state-based', frame => 'FD', state => 'not analysed', group => 'DC1' },
+                { model => 'state-based', frame => 'FC', state => 'final', footprint => $fc });
+    my $t = UUT::_cycle_group_totals(\@rows);
+    is_deeply($t->{groups}[0], { name => 'DC1', frames => 3, counted => 2, final => 1, lpars => 3, Installed => 6, CurrentCycle => 5.15, Full => 4.4,
+                                 reduced => -1.25, raised => 0.4, net => -0.85, vpNet => -2 }, 'group subtotal: allocations and their changes added; its coverage counted');
+    is_deeply([ $t->{groups}[1]{name}, $t->{groups}[1]{Installed}, $t->{groups}[1]{net}, $t->{groups}[1]{vpNet} ], [ undef, 0.5, 0.3, 1 ], 'a managed system without a group stands apart');
+    foreach my $field (qw(frames counted final lpars Installed CurrentCycle Full reduced raised net vpNet))
+    {
+        is(0 + sprintf('%.2f', List::Util::sum(map { $_->{$field} } @{ $t->{groups} })), $t->{estate}{$field}, "the groups add up to the estate: $field");
+    }
+    is(0 + sprintf('%.2f', $t->{estate}{CurrentCycle} - $t->{estate}{Installed}), $t->{estate}{net}, 'and the net change is the difference of the totals');
+    my ($gf, undef, $gt) = UUT::_cycle_footprint_lines('C1', \@rows, ['h']);
+    my $g = join("\n", @$gt);
+    like($g, qr/1\.1 Estate Summary\n.*Allocation by group of managed systems.*\n\s+Group\s+Systems\s+LPARs\s+Current EC\s+Cycle EC\s+Target EC\s+EC reduced\s+EC raised\s+EC net\s+VP net\s+State\n  DC1\s+2 of 3\s+3\s+6\.00\s+5\.15\s+4\.40\s+-1\.25\s+\+0\.40\s+-0\.85\s+-2\s+1 of 3 final\n  \(no group\)\s+1 of 1\s+1\s+0\.50\s+0\.80\s+0\.80\s+0\.00\s+\+0\.30\s+\+0\.30\s+\+1\s+final\n  Estate\s+3 of 4\s+4\s+6\.50\s+5\.95\s+5\.20\s+-1\.25\s+\+0\.70\s+-0\.55\s+-1\s+2 of 4 final\n/s,
+         'the subtotals in 1.1: each group, the managed systems without one, and the estate');
+    ok(index($g, 'Allocation by group') < index($g, '2.1 Managed System Summary'), 'above the detail of the managed systems');
+    like($g =~ s/\s+/ /gr, qr/A subtotal adds allocations and their changes only: it is not a capacity statement\. Balances, shortfalls, prerequisites and measured utilisation stay with their managed systems \(2\.1\): a balance on one cannot cover a shortfall on another, and measured peaks of managed systems are not added/,
+         'and what a subtotal is not');
+    like($gf->[1], qr/,"DC1"$/, 'frame file: the group of the managed system');
+    # A frame that clocks in later: the same calculation gives the refreshed subtotal and coverage.
+    my $later = UUT::_cycle_group_totals([ @rows[0, 1], { model => 'state-based', frame => 'FD', state => 'final', group => 'DC1', footprint => $fc }, $rows[3] ]);
+    is_deeply([ @{ $later->{groups}[0] }{qw(counted frames final Installed)} ], [ 3, 3, 2, 6.5 ], 'a later finalisation with one more frame: subtotal and coverage follow');
+}
 like($all, qr/of which VIOS\s+1\s+1\.00\s+1\.50\s+2\.00/, 'VIOS shown as part of the frame, not added to it');
 like($all, qr/Standbys across managed systems: 1 set, 2 UNRESOLVED/, 'unresolved standbys are stated on their frame');
 like(join(' ', map { s/^\s+//r } @$text), qr/Not counted: 1 LPAR last sampled before the analysis end \(48 days earlier\), installed entitlement 19\.00\. It is marked \[HISTORIC\] in the CSV: its figures are a record, not an action for this frame\. Of these, 0 moved to another frame analysed and 1 is seen on no other frame analysed \(not confirmed as moved or removed\)\./, 'the LPAR that left is named as not counted');
@@ -613,10 +654,10 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     {
         skip 'no user-defined pool in this fixture', 3 unless (defined $pool_id);
         like($once, qr/\n  Shared Processor Pool \Q$pool_id\E\n    Status +: /, 'plan refresh: the pool has its block');
-        is(scalar(() = ($once =~ s/\s+/ /gr) =~ /Measured Use : Median: 1\.00 cores \| P95: 2\.00 cores \| P99: 2\.50 cores \| Peak: 2\.70 cores \(never at its maximum\)/g), 1,
+        is(scalar(() = ($once =~ s/\s+/ /gr) =~ /Measured Utilisation : Median: 1\.00 cores \| P95: 2\.00 cores \| P99: 2\.50 cores \| Peak: 2\.70 cores \(never at its maximum\)/g), 1,
            'plan refresh: its measured use is carried over as written');
         like(join(' ', map { s/^\s+//r } @{ UUT::_plan_pool_measured($once =~ /(\n={70}\nPools of the Plan\n.*?)(?=\n={70}\n)/s ? $1 : '')->{$pool_id} // [] }),
-             qr/^Measured Use +: Median: 1\.00 cores \| P95: 2\.00 cores \| P99: 2\.50 cores \| Peak: 2\.70 cores \(never at its maximum\)$/, 'plan refresh: and can be read again');
+             qr/^Measured Utilisation +: Median: 1\.00 cores \| P95: 2\.00 cores \| P99: 2\.50 cores \| Peak: 2\.70 cores \(never at its maximum\)$/, 'plan refresh: and can be read again');
     }
     # A rationale written before the plan existed keeps its text, with the record at its end.
     is(UUT::_plan_refresh_text("OLD\n", $final->{doc}, \@record), "OLD\n" . $block->(@record), 'plan refresh: an earlier rationale gets the record at its end');
@@ -638,17 +679,17 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     my @lines = UUT::_plan_pool_lines($doc, $footprint, { 5 => ['    Measured use (cores): median 1.00, P95 1.50, P99 2.00, peak 2.20; never at its maximum.'] });
     my $text = join("\n", @lines);
     my $flat = $text =~ s/\s+/ /gr;
-    like($flat, qr/Shared Processor Pool 5 Status : Within capacity \(maximum: 8; minimum pool size required this cycle: 3, at target: 3\) Members : 2 LPARs \| Current EC: 4\.00 \| Cycle EC: 3\.00 \| Target EC: 3\.00 Measured Use : Median: 1\.00 cores \| P95: 1\.50 cores \| P99: 2\.00 cores \| Peak: 2\.20 cores \(never at its maximum\)/,
+    like($flat, qr/Shared Processor Pool 5 Status : Within capacity \(maximum: 8; minimum pool size required this cycle: 3, at target: 3\) Allocation \(EC\) : 2 LPARs \| Current: 4\.00 \| Cycle: 3\.00 \| Target: 3\.00 \| Change, current to cycle: -1\.00 Measured Utilisation : Median: 1\.00 cores \| P95: 1\.50 cores \| P99: 2\.00 cores \| Peak: 2\.20 cores \(never at its maximum\)/,
          'pool block: the verdict, then the measured use as the analysis wrote it');
     like($flat, qr/Joint Check : Complete \(EC reductions replayed together: 2; contested LPAR-minutes observed: 3; no exposure this cycle or at target, in or outside profile hours\)/,
          'pool block: a joint check that found nothing is one sentence, with what it rests on');
     like($text, qr/\n    Joint Check      : See below \(EC reductions: 2\)\n      Evidence complete: every one of them was read\.\n      This cycle's entitlements:\n        In profile hours     : 12 pool-minutes on 1 day; 12 LPAR-minutes; 6\.00 core-minutes\./s,
          'pool block: an exposure is stated in full, under the pool');
-    like($flat, qr/Shared Processor Pool 6 .*? Measured Use : Not observed \(no pool observations for this pool in this analysis\)/, 'pool block: no measured use is said, not left out');
+    like($flat, qr/Shared Processor Pool 6 .*? Measured Utilisation : Not observed \(no pool observations for this pool in this analysis\)/, 'pool block: no measured use is said, not left out');
     like($flat, qr/Shared Processor Pool 7 .*? Joint Check : Not applicable \(no LPAR of this pool has an EC reduction\) Reduction Review : None \(pool size needed: 8\)/, 'pool block: no reduction of entitlements, and no lower maximum');
     like($flat, qr/Shared Processor Pool 9 .*? Reduction Review : None \(measured use needs: 11, above the maximum: 8\)/, 'pool block: measured use above the maximum is said as that, not as "11 needed" (v10 B9c)');
     like($flat, qr/Shared Processor Pool 5 .*? Reduction Review : Not assessed \(no pool observations in this analysis\)/, 'pool block: a reduction that was not assessed is said');
-    like($flat, qr/Default Shared Processor Pool \(ID 0\) Status : No maximum of its own \(its limit is the shared capacity of the managed system: Default Pool and Frame Check\) Members : 4 LPARs \| Current EC: 6\.00 \| Cycle EC: 5\.50 \| Target EC: 5\.00 Joint Check : Not applicable \(no LPAR of this pool has an EC reduction\) *$/,
+    like($flat, qr/Default Shared Processor Pool \(ID 0\) Status : No maximum of its own \(its limit is the shared capacity of the managed system: Default Pool and Frame Check\) Allocation \(EC\) : 4 LPARs \| Current: 6\.00 \| Cycle: 5\.50 \| Target: 5\.00 \| Change, current to cycle: -0\.50 Joint Check : Not applicable \(no LPAR of this pool has an EC reduction\) *$/,
          'pool block: the default pool refers to the frame for its limit and states its joint check');
     $doc->{jointCheck}{results}{0} = { %{ $result->(0) }, completeness => { assessed => 1, members => 2, notAssessed => { a2 => 'not an uncapped shared-pool LPAR in its current configuration state' } } };
     like(join("\n", UUT::_plan_pool_lines($doc, $footprint, {})), qr/\n  Default Shared Processor Pool \(ID 0\)\n.*\n    Joint Check      : See below \(EC reductions: 2\)\n      Evidence incomplete: 1 of 2 assessed\. What follows is for the LPARs assessed; for the others it is not known\.\n        Not assessed: a2 \(not an uncapped shared-pool LPAR in its current configuration state\)\./s,
@@ -663,7 +704,7 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     my $flat = sub { my ($t) = @_; $t =~ s/\s+/ /g; return $t; };
     my $groups = sub { my ($cycle, $target) = @_; return { All => { Count => 3, Installed => 6.00, CurrentCycle => $cycle, Target => $target },
         ExclStandby => { Count => 2, Installed => 4.00, CurrentCycle => 3.00, Target => 3.00 }, Standby => { Count => 1, Installed => 2.00, CurrentCycle => $cycle - 3, Target => $target - 3 },
-        Vios => { Count => 0 }, ExclStandbyVios => { Count => 2 } }; };
+        Vios => { Count => 0 }, ExclStandbyVios => { Count => 2, Installed => 4.00, CurrentCycle => 3.00, Target => 3.00 } }; };
     my $written = join("\n", '', $R, 'Entitlement Totals', $R, '  Entitled Capacity (EC), by role.', '',
         '  Provisional: 1 PowerHA standby floor is set when the planning cycle is finalised; these figures can', '  rise then (see Cycle Finalisation).', '',
         UUT::_entitlement_totals_table($groups->(3.50, 3.50)), '', '  Standby share sensitivity, target entitlement of the 1 standby: 25%: 0.50.', '',
@@ -676,7 +717,10 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     like($flat->($final), qr/Entitlement Totals =+ Entitled Capacity \(EC\), by role\. Finalised: 1 PowerHA standby floor was set at the finalisation of the planning cycle \(see Cycle Finalisation\)\. The totals below are the final figures\. The standby share sensitivity below was calculated before the finalisation\./,
          'the Entitlement Totals say so, and which of their lines is of the analysis');
     like($final, qr/^\s+All LPARs\s+3\s+6\.00\s+3\.90\s+3\.90$/m, 'and their table is made again from the final groups');
-    like($final, qr/^\s+Standbys\s+1\s+2\.00\s+0\.90\s+0\.90$/m, 'the standbys among them');
+    like($final, qr/^\s+PowerHA standbys\s+1\s+2\.00\s+0\.90\s+0\.90$/m, 'the standbys among them');
+    like($final, qr/^\s+Ordinary LPARs\s+2\s+4\.00\s+3\.00\s+3\.00\n\s+PowerHA standbys[^\n]*\n\s+All LPARs\s+3\s+6\.00\s+3\.90\s+3\.90$/m, 'by role, then the total the roles add up to');
+    like(join("\n", UUT::_entitlement_totals_table({ All => { Count => 3, Installed => 6, CurrentCycle => 3.9, Target => 3.9 }, Standby => { Count => 1, Installed => 2, CurrentCycle => 0.9, Target => 0.9 } })),
+         qr/Ordinary LPARs\s+2\s+4\.00\s+3\.00\s+3\.00/, 'groups that hold the total and the roles only: the ordinary LPARs are what remains');
     like($flat->($final), qr/Each LPAR against its VP count\. Finalised: 1 PowerHA standby floor was set .*? The checks of this section were made before it: for nodeA the CSV, the LPAR table and Cycle Finalisation hold the final figures\. No finding\./,
          'the checks made before it name the LPAR whose figures changed');
     like($flat->($final), qr/nodeA: before finalisation - superseded \(final figures: Cycle Finalisation\)\. 25% of the primary's installed 2\.00 limits a cut to 0\.50\./,

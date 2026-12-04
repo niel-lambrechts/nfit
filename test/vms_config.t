@@ -18,7 +18,7 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $name (qw(parse_vms_config _ha_clusters _report_vms_config _vms_config_settings _vms_config_global _vms_config_mgsys
+for my $name (qw(parse_vms_config _vms_config_group _ha_clusters _report_vms_config _vms_config_settings _vms_config_global _vms_config_mgsys
                  _vms_config_defaults _policy_setting))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -137,6 +137,19 @@ is_deeply($c->{mgsys}, { FRAME_B => { ha_sizing => 'independent', vios_takeover_
           'the defaults of each managed system; MGSYS in any letter case, the name as written');
 is_deeply($c->{global}, { ha_sizing => 'standby_share', standby_share => 0.25 }, '[GLOBAL] is not changed by them');
 ok(!exists $c->{vms}{'MGSYS:FRAME_B'}, 'a managed-system stanza is not an LPAR');
+
+# --- group_name: a reporting label, the default in [GLOBAL] and one managed system's in its stanza -------------
+{
+    my $g = cfg("[GLOBAL]\ngroup_name = Site  A\nha_sizing = standby_share\n[MGSYS:FRAME_B]\ngroup_name = Non-Prod\n[MGSYS:FRAME_C]\nvios_sizing = combined\n[lp1]\ngroup_name = x\n");
+    is_deeply($g->{groups}, { global => 'Site A', mgsys => { FRAME_B => 'Non-Prod' } }, 'group_name: read from [GLOBAL] and from a managed-system stanza');
+    is_deeply([ $g->{errors} // [], scalar(grep { /unknown setting 'group_name'/ } @{ $g->{warnings} }) ], [ [], 1 ], 'no error; in an LPAR stanza it is an unknown setting');
+    ok(!exists $g->{global}{group_name} && !exists(($g->{mgsys}{FRAME_B} // {})->{group_name}), 'kept apart from the sizing defaults');
+    local $UUT::vms_config = $g;
+    is_deeply([ map { UUT::_vms_config_group($_) } 'FRAME_B', 'FRAME_C', 'FRAME_Z', undef ], [ 'Non-Prod', 'Site A', 'Site A', 'Site A' ],
+              'the group of a managed system: its own, else the default');
+    local $UUT::vms_config = cfg("[MGSYS:FRAME_B]\ngroup_name = DC1\n");
+    is_deeply([ map { UUT::_vms_config_group($_) } 'FRAME_B', 'FRAME_C' ], [ 'DC1', undef ], 'without a default, a managed system without a group has none');
+}
 is_deeply($c->{clusters}, [ [qw(n1 n2)] ], 'clusters as before');
 
 $c = cfg("[MGSYS:FRAME_B]\nha_peer = n2\ntier = P\nha_role = standby\nha_sizing = sometimes\n[MGSYS:]\nha_sizing = independent\n"

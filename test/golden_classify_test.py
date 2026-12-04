@@ -443,6 +443,24 @@ class PoolEvidenceStaging(unittest.TestCase):
         self.assertEqual(golden.protection_summary(unavailable), 'cut protection: not run (the CPU cache declares no PhysB column)')
 
 
+class PublishedSectionNames(unittest.TestCase):
+    """A stored rationale carries the published titles: a change in a section whose text a release may change is
+    intended under either title; the detail of an LPAR never is."""
+
+    def test_published_titles_are_classified_as_the_working_ones(self):
+        golden = _load_golden()
+        R = '=' * 70
+        def log(capacity, detail, term):
+            return '\n'.join([R, '1.3 Managed System Shared Processor Capacity Summary', R, '  Balance %s' % capacity, '',
+                              '#' * 70, '# 5. LPAR Detail: vm_a', '#' * 70, '  Detail %s' % detail, '',
+                              '6. Terminology & Abbreviations Reference', '-' * 70, '  Term  %s' % term, ''])
+        c = golden.classify_log(log('1.00', 'a', 'x'), log('2.00', 'a', 'y'))
+        self.assertEqual((c['intended'], c['other']), (4, 0))
+        c = golden.classify_log(log('1.00', 'a', 'x'), log('1.00', 'b', 'x'))
+        self.assertEqual((c['intended'], c['other']), (0, 2))
+        self.assertIn('Rationale for VM', c['sections'])
+
+
 class RunDateStamp(unittest.TestCase):
     """The run date in the names of the rationale and profiles file is volatile:
     a run that crosses midnight agrees with its cached repeat, and a baseline

@@ -218,25 +218,25 @@ is_deeply([ @{$n}{qw(pools pool_holds pool_short pool_unknown pool_candidates)} 
 my $summary = flat(UUT::_plan_summary_lines($doc, $footprint, $records));
 like($summary, qr/CPU and Pool Plan =+ Period : 2026-09-01 to 2026-09-30; model hybrid-state-decay Planning cycle : C1: provisional until the cycle is finalised \(1 PowerHA standby floor set then\) LPARs : 7 analysed; 1 no longer on the managed system \(not counted\)/,
      'summary: period, model, cycle state and LPARs, each under its label');
-like($summary, qr/Shared capacity : SHORTFALL: the guaranteed entitlements exceed the shared capacity of 12 by 0\.50 this cycle Scope of that check : the Entitled Capacity \(EC\) of the LPARs analysed against the shared capacity the managed system reports;/,
+like($summary, qr/Allocation balance : SHORTFALL: the allocations exceed the shared processor capacity of 12 by 0\.50 at the cycle allocation Scope of that check : the allocations \(EC\) of the shared-processor LPARs on the managed system against the shared processor capacity it reports;/,
      'summary: the shared-capacity check, with its scope');
 unlike($summary, qr/can be configured/, 'the plan never says it can be configured');
 like($summary, qr/EC change : raised: 1; reduced: 3; unchanged: 3 \(LPARs; Cycle EC against Current EC\) VP change : added: 1; removed: 1; unchanged: 5 \(LPARs; Cycle VP against Current VP\) For attention : held: 1; for review: 1; not assessed: 2; not applicable: 0 /,
      'summary: the counts of the records, each beside its name');
 like($summary, qr/Shared Processor Pools : user-defined: 3; within capacity: 1; short: 1; maximum not known: 1; reduction candidates for review: 1 /, 'summary: the pools');
-like($summary, qr/Entitled Capacity : Current EC: 14\.00 \| Cycle EC: 12\.50 \| Target EC: 10\.70 \(processing units\)/, 'summary: the entitlement of the LPARs analysed');
+like($summary, qr/Allocation \(EC\) : Current allocation: 14\.00 \| Cycle allocation: 12\.50 \| Target allocation: 10\.70 \(processing units\)/, 'summary: the entitlement of the LPARs analysed');
 is(scalar(grep { /^  \S.{0,21} : / } UUT::_plan_summary_lines($doc, $footprint, $records)), 11, 'summary: eleven labelled lines, their colons in one column');
 my @summary_lines = UUT::_plan_summary_lines($doc, $footprint, $records);
 is(scalar(grep { $_ eq '' } @summary_lines[1 .. $#summary_lines - 1]), 0, 'the summary is one block without an empty line');
 is($summary_lines[-1], '', 'and ends with one');
 
 is(UUT::_plan_capacity_text({ %$footprint, uncommitted => { CurrentCycle => 1.25, Full => 3.00 }, modeUnknown => { Count => 2 } }),
-   'within the assessed capacity: 1.25 of 12 remains this cycle, 3.00 at the full recommendation; counting 2 LPARs of unknown processor mode as shared',
+   'within the shared processor capacity: balance 1.25 of 12 at the cycle allocation, 3.00 at the target allocation; counting 2 LPARs of unknown processor mode as shared',
    'within, with the qualifier beside the balance');
 is(UUT::_plan_capacity_text({ %$footprint, uncommitted => { CurrentCycle => 1.25, Full => 3.00 }, poolUnknown => { Count => 2 } }),
-   'within the assessed capacity: 1.25 of 12 remains this cycle, 3.00 at the full recommendation', 'pool membership unknown: counted, so no qualifier');
+   'within the shared processor capacity: balance 1.25 of 12 at the cycle allocation, 3.00 at the target allocation', 'pool membership unknown: counted, so no qualifier');
 is(UUT::_plan_capacity_text({ %$footprint, uncommitted => { CurrentCycle => -5.45, Full => -4.84 } }),
-   'SHORTFALL: the guaranteed entitlements exceed the shared capacity of 12 by 5.45 this cycle and by 4.84 at the full recommendation', 'a shortfall this cycle and in full');
+   'SHORTFALL: the allocations exceed the shared processor capacity of 12 by 5.45 at the cycle allocation and by 4.84 at the target allocation', 'a shortfall this cycle and in full');
 is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the default pool reports the shared capacity of the frame' }),
    'not assessed (no LPAR of the default pool reports the shared capacity of the frame)', 'not assessed, with the reason');
 
@@ -254,7 +254,7 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     is_deeply([ sort keys %$blocks ], [ sort keys %{ $doc->{members} } ], 'a summary for each LPAR of the plan, the historic one too');
     my @mixed = @{ $blocks->{mixed}{summary} };
     is($mixed[0], 'Summary (planning profile G3; tier G3)', 'summary: the planning profile and the tier');
-    like($mixed[1], qr/^\s+Current\s+Cycle\s+Target$/, 'summary: the three columns');
+    like($mixed[1], qr/^  Allocation\s+Current\s+Cycle\s+Target$/, 'summary: the three columns, named as allocation');
     like($mixed[2], qr/^  Entitled Capacity \(EC\)\s+2\.00\s+1\.50\s+1\.20$/, 'summary: the entitlement, installed, this cycle (the CSV) and full');
     like($mixed[3], qr/^  Virtual Processors \(VP\)\s+2\s+4\s+4$/, 'summary: the VPs likewise');
     is(length($mixed[1]), length($mixed[2]), 'summary: the figures stand under their headings');
@@ -290,7 +290,7 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
 {
     # A shortfall of the frame is the first of the recommended actions; where there is none, nothing is placed.
     my @frame = UUT::_plan_frame_action_lines($footprint);
-    like(flat(@frame), qr/^ ?Frame: SHORTFALL: the guaranteed entitlements exceed the shared capacity of 12 by 0\.50 this cycle\. Resolve before applying the plan: more shared capacity, or fewer or smaller guarantees\. No figure has been reduced to fit \(Default Pool and Frame Check\)\.$/,
+    like(flat(@frame), qr/^ ?Frame: SHORTFALL: the allocations exceed the shared processor capacity of 12 by 0\.50 at the cycle allocation\. Resolve before applying the plan: more shared capacity, or fewer or smaller allocations\. No figure has been reduced to fit \(Default Pool and Frame Check\)\.$/,
          'frame action: the shortfall, what to do, and that no figure was reduced');
     is_deeply([ UUT::_plan_frame_action_lines({ %$footprint, uncommitted => { CurrentCycle => 1, Full => 2 } }) ], [], 'frame action: none where the entitlements are within the capacity');
     is_deeply([ UUT::_plan_frame_action_lines({ assessment => 'not assessed: x' }) ], [], 'frame action: none where the capacity is not assessed');

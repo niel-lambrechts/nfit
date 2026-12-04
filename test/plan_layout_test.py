@@ -116,7 +116,7 @@ class PlanLayoutTest(unittest.TestCase):
                           sum('not applicable:' in s for s in status.values())])
         self.assertEqual((up, down), (1, 2))                                           # the VIOS raised to its partner is an increase, not a cut
         self.assertIn('Shared Processor Pools : user-defined: 1; within capacity: 1; short: 0; reduction candidates for review: 1 ', summary)
-        self.assertRegex(summary, r'Shared capacity : not assessed \(no LPAR of the default Shared Processor Pool reports the shared capacity of the managed system\) Scope of that check : ')
+        self.assertRegex(summary, r'Allocation balance : not assessed \(no LPAR of the default Shared Processor Pool reports the shared capacity of the managed system\) Scope of that check : ')
         self.assertNotIn('can be configured', summary)                                # a check with a scope, never that verdict
         # Each row is the CSV row.
         for vm, m in rows.items():
@@ -125,7 +125,7 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertRegex(status['viosB'], r'^raise entitlement; VIOS, match_larger with viosA$')
         self.assertRegex(status['viosA'], r'^reduce entitlement and VPs; more in later cycles; VIOS, match_larger with viosB$')
         total = sum(float(r['Cycle EC']) for r in self.rows.values())
-        self.assertIn('Entitled Capacity : Current EC: 4.50 | Cycle EC: %.2f | Target EC:' % total, summary)
+        self.assertIn('Allocation (EC) : Current allocation: 4.50 | Cycle allocation: %.2f | Target allocation:' % total, summary)
 
     def test_each_lpar_opens_with_its_summary_and_its_planning_profile(self):
         # v10 B9b: under each banner the resolved recommendation, as the LPAR table and the CSV state it; then the planning profile in full.
@@ -134,7 +134,7 @@ class PlanLayoutTest(unittest.TestCase):
         details = dict(re.findall(r'\n#{70}\n# Rationale for VM: (\S+)\n#{70}\n(.*?)(?=\n#{70}\n# Rationale for VM: |\nKey Terminology Reference)', self.log, re.S))
         self.assertEqual(sorted(details), ['app', 'viosA', 'viosB'])
         for vm, detail in details.items():
-            m = re.match(r'\nSummary \(planning profile (\S+?)[;)].*\n +Current +Cycle +Target\n'
+            m = re.match(r'\nSummary \(planning profile (\S+?)[;)].*\n  Allocation +Current +Cycle +Target\n'
                          r'  Entitled Capacity \(EC\) +(\S+) +(\S+) +(\S+)\n  Virtual Processors \(VP\) +(\S+) +(\S+) +(\S+)\n', detail)
             self.assertIsNotNone(m, detail[:400])
             row = rows[vm]
@@ -210,8 +210,8 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertEqual([b[0] for b in blocks], ['20'])
         block = ' '.join(blocks[0][1].split())
         self.assertRegex(block, r'^Status : Within capacity \(maximum: 32; minimum pool size required this cycle: \d+, at target: \d+\) '
-                                r'Members : 3 LPARs \| Current EC: 4\.50 \| Cycle EC: \d\.\d\d \| Target EC: \d\.\d\d '
-                                r'Measured Use : Median: [\d.]+ cores \| P95: [\d.]+ cores \| P99: [\d.]+ cores \| Peak: [\d.]+ cores \(never at its maximum\) '
+                                r'Allocation \(EC\) : 3 LPARs \| Current: 4\.50 \| Cycle: \d\.\d\d \| Target: \d\.\d\d \| Change, current to cycle: [-+]?\d\.\d\d '
+                                r'Measured Utilisation : Median: [\d.]+ cores \| P95: [\d.]+ cores \| P99: [\d.]+ cores \| Peak: [\d.]+ cores \(never at its maximum\) '
                                 r'Joint Check : Complete \(EC reductions replayed together: 2; contested LPAR-minutes observed: 0; no exposure this cycle or at target, '
                                 r'in or outside profile hours\) Reduction Review : Candidate \(maximum: 32 to \d+ processing units; conditional\) For planner review, not an instruction')
         # The pool is named in no other section of the plan but the actions, which refer to its block.
