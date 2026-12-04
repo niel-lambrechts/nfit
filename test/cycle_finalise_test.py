@@ -222,6 +222,27 @@ class CycleFinaliseTests(unittest.TestCase):
         self.assertEqual(finalise(root).returncode, 0)
         self.assertEqual({name: P.text(os.path.join(cycle, name), 'rb') for name in before}, before)
 
+    def test_names_and_groups_of_nfit_vms_cfg_reach_the_cycle_reports(self):
+        # A finalisation reads nfit.vms.cfg for the names and groups of the managed systems (QA check-in, 4 December 2026).
+        root = tempfile.mkdtemp(prefix='finalise-names-')
+        try:
+            _, last = H.build(root, True, P.SHARE + '[MGSYS:SYSHA1]\nname = HA-ONE\ngroup_name = DC North\n')
+            runs = [P.analyse(root, serial, last) for serial in ('SYSHA1', 'SYSHA2')]
+            self.assertTrue(all(r.returncode == 0 for r in runs), runs[-1].stderr[-600:])
+            self.assertEqual(finalise(root).returncode, 0)
+            cycle = os.path.join(root, 'cycle')
+            with open(os.path.join(cycle, 'cycle-footprint.csv')) as fh:
+                frames = {r['System']: r for r in csv.DictReader(fh)}
+            self.assertEqual([(frames[f]['Group'], frames[f]['System Name']) for f in ('SYSHA1', 'SYSHA2')], [('DC North', 'HA-ONE'), ('', '')])
+            with open(os.path.join(cycle, 'cycle-pools.csv')) as fh:
+                self.assertIn(('DC North', 'HA-ONE', 'SYSHA1'), {(r['Group'], r['System Name'], r['System']) for r in csv.DictReader(fh)})
+            text = P.text(os.path.join(cycle, 'cycle-footprint.txt'))
+            self.assertRegex(text, r'(?m)^  HA-ONE +2 ')
+            self.assertRegex(text, r'(?m)^    Serial number +: SYSHA1$')
+            self.assertIn('Allocation by group of managed systems', text)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
     def test_the_plan_of_every_frame_is_final_after_finalisation(self):
         # v10 B9: no rationale of the cycle still calls its plan provisional, also on the frame where no figure changed;
         # the frame check of each is the one made on the finalised plans, as in the footprint.
