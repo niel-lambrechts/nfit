@@ -175,7 +175,7 @@ my $doc = { window => { start => '2026-09-01', end => '2026-09-30' }, model => '
     members => {
         mixed => $member->(ent => 2.00, vp => 2, cycle => 1.50, cyclevp => 4, full => 1.20, fullvp => 4, cp => 'noCompetition'),       # less entitlement, more VPs
         down  => $member->(ent => 3.00, vp => 4, cycle => 2.00, cyclevp => 3, full => 2.00, fullvp => 2, cp => 'insufficient'),
-        blind => $member->(ent => 1.00, vp => 2, cycle => 0.60, full => 0.60),                                                         # a cut with no cut protection record
+        blind => $member->(ent => 1.00, vp => 2, cycle => 0.60, full => 0.60),                                                         # a cut with no reduction protection record
         same  => $member->(ent => 1.00, vp => 1, cycle => 1.00, full => 1.00, comments => '[POOL_SHORTFALL] note', review => 3),
         held  => $member->(ent => 4.00, vp => 4, cycle => 4.00, full => 2.50, fullvp => 3, status => 'HOLD', levelHold => 1, cp => 'bound'),
         vios  => $member->(ent => 1.00, vp => 2, cycle => 1.40, full => 1.40, own => 0.50, estate => 'vios',
@@ -189,9 +189,9 @@ is_deeply($r{mixed}{change}, { entitlement => 'reduce', vps => 'increase' }, 'an
 is_deeply($r{mixed}{further}, { entitlement => 'reduce', vps => 'none' }, 'what later cycles still change is kept apart from this cycle');
 is(UUT::_plan_lpar_status_text($r{mixed}), 'reduce entitlement, add VPs; more in later cycles', 'the status shows both changes');
 is_deeply([ $r{mixed}{installed}, $r{mixed}{cycle}, $r{mixed}{full} ], [ [2, 2], [1.5, 4], [1.2, 4] ], 'installed, this cycle (the CSV) and full');
-is(UUT::_plan_lpar_status_text($r{down}), 'reduce entitlement and VPs; more in later cycles; not assessed: cut protection: pool evidence insufficient; not assessed: protected level not known',
+is(UUT::_plan_lpar_status_text($r{down}), 'reduce entitlement and VPs; more in later cycles; not assessed: reduction protection: pool evidence insufficient; not assessed: protected level not known',
    'missing evidence is stated, never counted as clean');
-is_deeply($r{blind}{evidence}, ['cut protection not evaluated for its own target'], 'a reduction without a cut protection record is not assessed');
+is_deeply($r{blind}{evidence}, ['reduction protection not evaluated for its own target'], 'a reduction without a reduction protection record is not assessed');
 is(UUT::_plan_lpar_status_text($r{same}), 'no change; review: its pool is short at its maximum; review: a VP increase is under review', 'an unchanged LPAR can still need review');
 is_deeply($r{held}{held}, { reason => 'for its protected level' }, 'a change held, with its reason');
 is(UUT::_plan_lpar_status_text($r{held}), 'no change; more in later cycles; held for its protected level', 'held is shown beside the change');
@@ -305,12 +305,12 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     like($file, qr/SUMMARY\n$rule\nRecommended Actions[^\n]*\n$rule\n  Frame: SHORTFALL/, 'frame action: in the file, at the head of the actions');
     is(scalar(() = $file =~ /Frame: SHORTFALL/g), 1, 'and stated there once');
 
-    # A capped LPAR: cut protection does not apply to it. Not a gap in the evidence, and counted apart.
+    # A capped LPAR: reduction protection does not apply to it. Not a gap in the evidence, and counted apart.
     my $capped_doc = { %$doc, members => { %{ $doc->{members} }, capd => { %{ $member->(ent => 1.00, vp => 2, cycle => 0.60, full => 0.60) }, capped => 1 } } };
     my %c = map { ($_->{lpar} => $_) } @{ UUT::_plan_lpar_records($capped_doc) };
     is_deeply([ $c{capd}{na}, $c{capd}{evidence} ], [ [ 'reduction protection (capped: never uses CPU above its entitlement)' ], [] ], 'capped: not applicable, with its cause; nothing "not assessed"');
     is(UUT::_plan_lpar_status_text($c{capd}), 'reduce entitlement; not applicable: reduction protection (capped: never uses CPU above its entitlement)', 'capped: the status says so');
-    is_deeply($c{blind}{evidence}, ['cut protection not evaluated for its own target'], 'an uncapped LPAR without a record is still not assessed');
+    is_deeply($c{blind}{evidence}, ['reduction protection not evaluated for its own target'], 'an uncapped LPAR without a record is still not assessed');
     my $cn = UUT::_plan_counts(UUT::_plan_lpar_records($capped_doc), $footprint);
     is_deeply([ @{$cn}{qw(evidence na)} ], [ 2, 1 ], 'capped: counted as not applicable, apart from what was not assessed');
     like(flat(UUT::_plan_summary_lines($capped_doc, $footprint, UUT::_plan_lpar_records($capped_doc))), qr/For attention : 1 LPAR for review before the change; 2 not assessed \(evidence missing\); 1 reduction held back; 1 check not applicable /, 'and the summary states both counts');

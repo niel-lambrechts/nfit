@@ -444,13 +444,13 @@ class PoolEvidenceStaging(unittest.TestCase):
         golden = _load_golden()
         evaluated = ('Cut Protection\n' + '=' * 70 + '\n  ...\n'
                      '  Summary: 3 planning-profile cuts, 2 limited by the protected level; 0.11 cores of entitlement kept.\n')
-        self.assertEqual(golden.protection_summary(evaluated), 'cut protection: 3 cut(s), 2 limited')
+        self.assertEqual(golden.protection_summary(evaluated), 'reduction protection: 3 cut(s), 2 limited')
         missing = ('Cut Protection\n' + '=' * 70 + '\n  Recorded, not applied.\n\n'
                    '  Not evaluated: the cache holds no pool observations.\n')
-        self.assertEqual(golden.protection_summary(missing), 'cut protection: not evaluated (the cache holds no pool observations)')
-        self.assertEqual(golden.protection_summary('no such section'), 'cut protection: section absent')
+        self.assertEqual(golden.protection_summary(missing), 'reduction protection: not evaluated (the cache holds no pool observations)')
+        self.assertEqual(golden.protection_summary('no such section'), 'reduction protection: section absent')
         unavailable = '  Pool competition for entitlement cuts could not be checked: the CPU cache declares no PhysB column.\n'
-        self.assertEqual(golden.protection_summary(unavailable), 'cut protection: not run (the CPU cache declares no PhysB column)')
+        self.assertEqual(golden.protection_summary(unavailable), 'reduction protection: not run (the CPU cache declares no PhysB column)')
 
 
 class PublishedSectionNames(unittest.TestCase):

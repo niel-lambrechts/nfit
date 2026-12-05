@@ -5,9 +5,9 @@ On three nights the pool is at its maximum for half an hour while all are busy.
   online  3.00 on 4 VPs, sized on its online hours (an O profile): its night-time
           busy work of 1.20 is above its reduced entitlement. Exposed outside its
           profile hours only: named, its profile unchanged, no hold.
-  night   4.00 on 6 VPs and pair 2.00 on 3 VPs, sized on all hours: cut protection
+  night   4.00 on 6 VPs and pair 2.00 on 3 VPs, sized on all hours: reduction protection
           puts their contested level into the target, so the replay finds nothing
-          in profile hours. With cut protection switched off the same minutes show
+          in profile hours. With reduction protection switched off the same minutes show
           both exposed together.
   idle    0.50 on 1 VP, nearly idle.
 
@@ -143,7 +143,7 @@ class JointCheckTest(unittest.TestCase):
     def test_exposure_outside_profile_hours_is_reported_apart_and_named(self):
         r = self.result('protected')
         for level in ('cycle', 'target'):
-            self.assertEqual(r[level]['profileHours']['poolMinutes'], 0)                                    # cut protection holds in profile hours
+            self.assertEqual(r[level]['profileHours']['poolMinutes'], 0)                                    # reduction protection holds in profile hours
             other = r[level]['otherHours']
             self.assertEqual((other['poolMinutes'], other['lparMinutes'], other['mostTogether'], other['longestEpisode'], other['days']), (90, 90, 1, 30, 3))
             self.assertEqual(list(other['members']), ['online'])

@@ -50,8 +50,9 @@ class VocabularyCache(unittest.TestCase):
     def test_the_nfit_version_stamp_is_not_an_address(self):
         # "nFit 9.26.219.0" is the program's version; the same dotted quad elsewhere is still an address.
         quad = '.'.join(('9', '26', '219', '0'))    # built here, so that the audit of this file finds no address
-        out = run(self.root, 'Analysis end 2026-10-31; nFit %s.\nhost at %s\n' % (quad, quad), self.secret).stdout
+        out = run(self.root, 'Analysis end 2026-10-31; nFit %s.\n  - nfit-profile Version   : %s\nhost at %s\n' % (quad, quad, quad), self.secret).stdout
         self.assertIn('nFit %s.' % quad, out)
+        self.assertIn('nfit-profile Version   : %s' % quad, out)
         self.assertRegex(out, r'host at ip_[0-9a-f]{6}')
 
     def test_pool_names_of_the_vm_configuration_are_redacted(self):

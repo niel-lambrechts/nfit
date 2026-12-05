@@ -1,4 +1,4 @@
-"""Cut protection (v10 stage 3.3) on the member-exposure fixture.
+"""Reduction protection (v10 stage 3.3) on the member-exposure fixture.
 
 The standard run records, for each profile of an LPAR with a cut, the exact
 protection bound from its contested minutes, raises each cut to the bound in

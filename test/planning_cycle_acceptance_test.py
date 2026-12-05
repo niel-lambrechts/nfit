@@ -80,13 +80,13 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
         table = ('LPARs of the Plan\n'
                  '  LPAR    Pool  Installed  This cycle  Full    Status\n'
                  '  vm_a    4     1.00 / 2   0.80 / 2    0.80 / 1  reduce entitlement; review: a VP increase\n'
-                 '                                                   under review; not applicable: cut protection\n'
+                 '                                                   under review; not applicable: reduction protection\n'
                  '                                                   (capped LPAR: it cannot borrow from the pool)\n'
                  '  vm_b    4     1.00 / 2   1.00 / 2    1.00 / 2  no change\n'
                  '  Not on the frame at the analysis end (1, not counted): vm_c.')
         rows = self.module.table_rows(table, {'vm_a': 1, 'vm_b': 1})
         self.assertEqual(sorted(rows), ['vm_a', 'vm_b'])
-        self.assertEqual(rows['vm_a'][1], 'reduce entitlement; review: a VP increase under review; not applicable: cut protection '
+        self.assertEqual(rows['vm_a'][1], 'reduce entitlement; review: a VP increase under review; not applicable: reduction protection '
                                           '(capped LPAR: it cannot borrow from the pool)')
         self.assertEqual(rows['vm_b'][1], 'no change')                                         # the note after the table is not a continuation
         self.assertEqual(rows['vm_a'][0].group(5), '0.80')

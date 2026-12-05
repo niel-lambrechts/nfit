@@ -328,7 +328,7 @@ is_deeply([ @{$text}[0, 1] ], [ 'Estate Processor Allocation Plan', 'Planning cy
 like($all, qr/Model: hybrid-state-decay \(primary view\)\n-+\n  Not analysed in this cycle\.\n.*Model: state-based\n/s, 'hybrid-state-decay comes first, and says so when it was not analysed');
 like($all, qr/^  FA\s+4\s+5\.00\s+6\.00\s+7\.00\s+9\/10\/8\s+final$/m, 'a frame: installed, this cycle and full, in the order of every other table');
 like($all, qr/^  Managed System\s+LPARs\s+Current EC\s+Cycle EC\s+Target EC\s+VP \(Cur\/Cyc\/Tgt\)\s+State$/m, 'and the columns are named so');
-unlike($all, qr/Allocation by group/, 'no managed system has a group: no group subtotals');
+unlike($all, qr/Managed System Group Actions/, 'no managed system has a group: no group subtotals');
 my @frame_head = map { s/^"|"$//gr } split /,/, $frames->[0];
 is_deeply([ @frame_head[0 .. 5] ], [ 'Cycle', 'Model', 'Group', 'System Name', 'System', 'State' ], 'frame file: which managed system comes first: group, name, serial, state');
 is_deeply([ grep { /Uncommitted|Spare (?:Cycle|Target)/ } @frame_head ], [], 'frame file: a balance is called a balance');
@@ -370,11 +370,10 @@ is(scalar(Text::ParseWords::parse_line(',', 0, $frames->[1])), scalar(@frame_hea
     is(0 + sprintf('%.2f', $t->{estate}{CurrentCycle} - $t->{estate}{Installed}), $t->{estate}{net}, 'and the net change is the difference of the totals');
     my ($gf, undef, $gt) = UUT::_cycle_footprint_lines('C1', \@rows, ['h']);
     my $g = join("\n", @$gt);
-    like($g, qr/1\.1 Estate Summary\n.*Allocation by group of managed systems.*\n\s+Group\s+Systems\s+LPARs\s+Current EC\s+Cycle EC\s+Target EC\s+EC reduced\s+EC raised\s+EC net\s+VP net\s+State\n  DC1\s+2 of 3\s+3\s+6\.00\s+5\.15\s+4\.40\s+-1\.25\s+\+0\.40\s+-0\.85\s+-2\s+1 of 3 final\n  \(no group\)\s+1 of 1\s+1\s+0\.50\s+0\.80\s+0\.80\s+0\.00\s+\+0\.30\s+\+0\.30\s+\+1\s+final\n  Estate\s+3 of 4\s+4\s+6\.50\s+5\.95\s+5\.20\s+-1\.25\s+\+0\.70\s+-0\.55\s+-1\s+2 of 4 final\n/s,
+    like($g, qr/1\.1 Estate Summary\n.*Recommended Managed System Group Actions:.*\n\s+Group\s+Systems\s+LPARs\s+Current EC\s+Cycle EC\s+Target EC\s+EC reduced\s+EC raised\s+EC net\s+VP net\n  DC1\s+2 of 3\s+3\s+6\.00\s+5\.15\s+4\.40\s+-1\.25\s+\+0\.40\s+-0\.85\s+-2\n  \(no group\)\s+1 of 1\s+1\s+0\.50\s+0\.80\s+0\.80\s+0\.00\s+\+0\.30\s+\+0\.30\s+\+1\n  Estate\s+3 of 4\s+4\s+6\.50\s+5\.95\s+5\.20\s+-1\.25\s+\+0\.70\s+-0\.55\s+-1\n/s,
          'the subtotals in 1.1: each group, the managed systems without one, and the estate');
-    ok(index($g, 'Allocation by group') < index($g, '2.1 Managed System Summary'), 'above the detail of the managed systems');
-    like($g =~ s/\s+/ /gr, qr/A subtotal adds allocations and their changes only: it is not a capacity statement\. Balances, shortfalls, prerequisites and measured utilisation stay with their managed systems \(2\.1\): a balance on one cannot cover a shortfall on another, and measured peaks of managed systems are not added/,
-         'and what a subtotal is not');
+    ok(index($g, 'Recommended Managed System Group Actions') < index($g, 'Recommended Managed System Actions'), 'the groups above the managed systems');
+    unlike($g, qr/A subtotal adds|of those expected in the group|EC in processing units; changes are/, 'no static note under the group table');
     like($gf->[1], qr/^"C1","[^"]+","DC1","",/, 'frame file: the group of the managed system, before its name (none set here)');
     # The headline of the estate plan (review of 5 December 2026): the change from today, how it is made up, and what stands
     # before it; the same totals as the group table.
@@ -389,7 +388,7 @@ is(scalar(Text::ParseWords::parse_line(',', 0, $frames->[1])), scalar(@frame_hea
     is(sprintf('%.2f', $t->{estate}{reduced} + $t->{estate}{raised}), sprintf('%.2f', $t->{estate}{net}), 'released plus allocated is the net change');
     like($h =~ s/\s+/ /gr, qr/No pool limit changes this cycle\./, 'no pool adjustment: said plainly');
     like($h, qr/^Capacity requiring attention\n  2 managed systems are not final in this cycle\.$/m, 'what stands before the plan: frames not final');
-    ok(index($g, 'The plan would reduce') > index($g, '1.1 Estate Summary') && index($g, 'The plan would reduce') < index($g, 'Allocation by group'),
+    ok(index($g, 'The plan would reduce') > index($g, '1.1 Estate Summary') && index($g, 'The plan would reduce') < index($g, 'Recommended Managed System Group Actions'),
        'the headline opens 1.1, before the tables');
     ok(!(grep { length($_) > 110 } @head), 'within the line width');
     # With pool verdicts and a frame short of shared capacity.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ==============================================================================
-# Tests for event-window cut protection in a seasonal run (v10 stage 3.6):
+# Tests for event-window reduction protection in a seasonal run (v10 stage 3.6):
 # the evidence of the event's own past windows, read from the ContestedBusy
 # history, enters the sizing chain of a seasonal model.
 #
@@ -243,9 +243,9 @@ class EventWindowTests(unittest.TestCase):
         run, reason = self.no_history, 'history holds no contested record'
         self.assertIn('Event-window evidence not used: ' + reason, run['stderr'])
         self.assertIn('Not used: ' + reason, run['log'])
-        self.assertIn('The event is sized without cut protection, as before.', run['log'])
+        self.assertIn('The event is sized without reduction protection, as before.', run['log'])
         # The same day's event with and without history differs only by the evidence: without it, the
-        # figures are those of the run with cut protection switched off.
+        # figures are those of the run with reduction protection switched off.
         for vm in ('vmA', 'vmB', 'vmS', 'vmX'):
             self.assertEqual(self.figures(self.no_history, vm), self.figures(self.switched_off, vm), vm)
 

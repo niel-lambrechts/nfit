@@ -220,7 +220,7 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertNotRegex(elsewhere, r'(?m)^\s*(?:Shared Processor )?Pool 20\b')
         # The methods are in Key Terminology, not in the plan.
         self.assertNotIn('It is not a simulation of how PowerVM dispatches', rp.plan(self.log))
-        self.assertIn('Protected level (measured by cut protection in profile hours), against the final figures:', rp.section(self.log, 'LPARs of the Plan'))
+        self.assertIn('Protected level (measured by reduction protection in profile hours), against the final figures:', rp.section(self.log, 'LPARs of the Plan'))
 
     def test_clean_results_are_counted_and_listed_with_v(self):
         # Without -v: a reduction with no objection, a cut with no pool competition and an LPAR with nothing observed near a

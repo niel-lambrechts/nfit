@@ -310,7 +310,7 @@ class CycleFinaliseTests(unittest.TestCase):
         self.assertNotIn('Cycle Finalisation (planning cycle', P.text(outputs(root, 'SYSHA2')['rationale']))   # no figure of that frame changed
         # The footprint leads with the frames and what needs attention.
         footprint = P.text(os.path.join(root, 'cycle', 'cycle-footprint.txt'))
-        self.assertIn('Managed systems and what needs attention (EC in processing units; Balance = shared capacity less the Cycle EC):', footprint)
+        self.assertIn('Recommended Managed System Actions (Balance = shared capacity less the Cycle EC):', footprint)
         self.assertRegex(footprint, r'\n  SYSHA1\s+\d+\s+\d+\.\d\d\s+\d+\.\d\d\s+\d+\.\d\d\s+[+-]\d+\.\d\d  none\n')
 
     def test_a_second_finalisation_changes_nothing(self):
