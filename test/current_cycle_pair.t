@@ -264,14 +264,14 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
     is($held->{TargetEnt}, 0.12, '  and the target is as calculated');
     ok((grep { $_ eq 'COARSE_EVIDENCE' } @{ $held->{Binding} }), '  bound by the coarse evidence');
     is(UUT::_current_cycle_action_text($held, 0.50, 1, 7),
-       'No change. Hold the cut to 0.12: 15-minute data cannot assess brief pool competition. Obtain finer evidence or authorise a monitored trial.',
+       'No change. Hold back the reduction to 0.12: 15-minute data cannot show brief periods when the pool was full. Obtain finer evidence or authorise a monitored trial.',
        '  the action names the target and what would release the cut');
 
     # With a VP reduction staged: the VPs follow the entitlement that is kept.
     $held = UUT::_resolve_current_cycle_pair({ target_ent => 0.60, target_vp => 1, step_vp => 3, current_ent => 2.00, current_vp => 4, hold_cut => 15 });
     is_deeply([ $held->{Ent}, $held->{VP}, $held->{Status} ], [ 2.00, 3, 'STAGED' ], 'held with a VP step: 2.00 on 3 VPs');
     like(UUT::_current_cycle_action_text($held, 2.00, 4, 0),
-         qr/^Reduce VPs 4 to 3\. Hold the cut: 15-minute data cannot assess brief pool competition\. Obtain finer evidence or authorise a monitored trial\. Target 0\.60 entitlement on 1 VP over later cycles\./,
+         qr/^Reduce VPs 4 to 3\. Hold back the reduction: 15-minute data cannot show brief periods when the pool was full\. Obtain finer evidence or authorise a monitored trial\. Target 0\.60 entitlement on 1 VP over later cycles\./,
          '  the staged target follows the hold');
     $held = UUT::_resolve_current_cycle_pair({ target_ent => 0.60, target_vp => 1, step_vp => 1, current_ent => 2.00, current_vp => 4, hold_cut => 15 });
     is($held->{VP}, 2, 'the VPs are not cut below what the kept entitlement needs');
@@ -296,11 +296,11 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
     is($normal->{TargetEnt}, $strict->{TargetEnt}, '  the target is the same under both policies');
     is($strict->{Ent}, 2.00, 'strict: the cut is held');
     my $text = UUT::_current_cycle_action_text($normal, 2.00, 2, 7);
-    like($text, qr/15-minute data cannot assess brief pool competition\./, 'normal planning: the action states what the data could not show');
-    unlike($text, qr/Hold the cut/, '  without holding the cut');
+    like($text, qr/15-minute data cannot show brief periods when the pool was full\./, 'normal planning: the action states what the data could not show');
+    unlike($text, qr/Hold back the reduction/, '  without holding the cut');
     unlike(UUT::_current_cycle_action_text($plain, 2.00, 2, 7), qr/cannot assess/, 'fine evidence: no such sentence');
     my $held = UUT::_current_cycle_action_text($strict, 2.00, 2, 7);
-    is(scalar(() = $held =~ /cannot assess brief pool competition/g), 1, 'strict: the sentence appears once');
+    is(scalar(() = $held =~ /cannot show brief periods when the pool was full/g), 1, 'strict: the sentence appears once');
     # A rise carries no note.
     my $up = UUT::_resolve_current_cycle_pair({ target_ent => 1.00, target_vp => 2, step_vp => 2, current_ent => 0.50, current_vp => 2, coarse_note => 15 });
     unlike(UUT::_current_cycle_action_text($up, 0.50, 2, 7), qr/cannot assess/, 'a rise carries no resolution note');
@@ -313,7 +313,7 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
 
 # --- The coarse-data review advisory (normal planning) ---
 {
-    my $note = '15-minute data cannot assess brief pool competition.';
+    my $note = '15-minute data cannot show brief periods when the pool was full.';
     my $cut  = "Reduce entitlement from 1.00 to 0.40. $note";
     my $pool = sub
     {
@@ -326,7 +326,7 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
     is_deeply([ sort keys %$got ], ['a'], 'advisory: the LPAR whose entitlement is cut on coarse evidence, not its unchanged neighbour');
     is($got->{a}{Pool}, 7, '  names the pool');
     is(UUT::_coarse_review_action($cut, $got->{a}),
-       'Reduce entitlement from 1.00 to 0.40. Review cut: 15-minute data may hide brief competition; member guarantees total 62% of the pool maximum.',
+       'Reduce entitlement from 1.00 to 0.40. Review the reduction: 15-minute data may hide brief periods when the pool was full; the members\' entitlements total 62% of the pool maximum.',
        '  the review sentence replaces the general one');
     is(UUT::_coarse_review_action('No change.', $got->{a}), 'No change.', '  an action without the general sentence is left alone');
 
@@ -337,7 +337,7 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
     is(scalar(keys %{ UUT::_coarse_review_advisories($pool->(), \%actions, 1) }), 0, 'a run limited to named LPARs: no advisory (membership incomplete)');
     is(scalar(keys %{ UUT::_coarse_review_advisories({ Valid => 0, Pools => $pool->()->{Pools} }, \%actions, 0) }), 0, 'no valid pool check: no advisory');
 
-    my %other = (a => 'No change. Hold the cut to 0.40: 15-minute data cannot assess brief pool competition. Obtain finer evidence or authorise a monitored trial.');
+    my %other = (a => 'No change. Hold back the reduction to 0.40: 15-minute data cannot show brief periods when the pool was full. Obtain finer evidence or authorise a monitored trial.');
     is(scalar(keys %{ UUT::_coarse_review_advisories($pool->(), \%other, 0) }), 0, 'strict: a held cut carries no review advisory');
     %other = (a => "Reduce entitlement from 1.00 to 0.80. Reduction limited to 0.80 (the profile alone gives 0.40): busy demand and a full pool 7 were observed in 3 of the 15-minute intervals over 2 days; whether they overlapped within the interval is not known. $note");
     is(scalar(keys %{ UUT::_coarse_review_advisories($pool->(), \%other, 0) }), 0, 'measured competition already reported: not duplicated');

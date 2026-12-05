@@ -144,7 +144,7 @@ class JointCheckPolicyTest(unittest.TestCase):
         level = self.check(self.provisional)['protectedLevel']['quiet']['target']
         self.assertEqual((level['outcome'], level['policy']), ('belowByPolicy', 'fixed standby entitlement'))
         self.assertGreaterEqual(level['required'], 0.40)
-        self.assertRegex(self.log, r'quiet, the full target: \d\.\d\d below its protected level of \d\.\d\d, by policy \(fixed standby entitlement\)\. '
+        self.assertRegex(self.log, r'quiet, at target: \d\.\d\d below its protected level of \d\.\d\d, by policy \(fixed standby entitlement\)\. '
                                    r'Reported; the policy is not reversed\.')
 
     def test_its_exposure_is_still_reported(self):

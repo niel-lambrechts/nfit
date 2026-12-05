@@ -47,6 +47,13 @@ class VocabularyCache(unittest.TestCase):
         self.assertRegex(out, r'^frame sys_[0-9a-f]{6} \(sys_[0-9a-f]{6}\) in grp_[0-9a-f]{6}; default grp_[0-9a-f]{6}; LPAR vm_[0-9a-f]{6}$')
         self.assertNotIn('MGSYS', out)
 
+    def test_the_nfit_version_stamp_is_not_an_address(self):
+        # "nFit 9.26.219.0" is the program's version; the same dotted quad elsewhere is still an address.
+        quad = '.'.join(('9', '26', '219', '0'))    # built here, so that the audit of this file finds no address
+        out = run(self.root, 'Analysis end 2026-10-31; nFit %s.\nhost at %s\n' % (quad, quad), self.secret).stdout
+        self.assertIn('nFit %s.' % quad, out)
+        self.assertRegex(out, r'host at ip_[0-9a-f]{6}')
+
     def test_pool_names_of_the_vm_configuration_are_redacted(self):
         # procpool_name of config-all*.csv: shown by nfit-profile beside the pool ID; the default pool's name stays readable.
         (self.root / 'config-all.csv').write_text('hostname,serial,procpool_id,procpool_name\nlparq2,X,6,KESTREL_SAP_PRD\nlparq3,X,0,DefaultPool\n')

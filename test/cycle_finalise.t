@@ -38,7 +38,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
                      _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_group_totals _cycle_group_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
-                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _pool_verdict _pool_use_cells _pool_use_record _cycle_estate_headline
+                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _pool_verdict _thousands _pool_use_cells _pool_use_record _cycle_estate_headline
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold
@@ -268,7 +268,7 @@ is_deeply($fp->{uncommitted}, { Installed => 3, Full => 1, CurrentCycle => 2 }, 
 is($fp->{assessment}, 'the entitlements of the LPARs analysed are within the shared capacity reported', 'within: stated of the LPARs analysed, no frame verdict');
 is_deeply([ map { [ @{$_}{qw(Pool Default Maximum Installed Full CurrentCycle MinFull MinCurrentCycle Status)} ] } @{ $fp->{pools} } ],
           [ [ 0, 1, 8, 1, 2, 1.5, undef, undef, 'the default pool: its limit is the shared capacity of the frame' ],
-            [ 5, 0, 4, 3.5, 4.5, 4, 5, 4, 'below the full requirement' ] ],
+            [ 5, 0, 4, 3.5, 4.5, 4, 5, 4, 'below the target\'s entitlements' ] ],
           'pools: the default pool against the shared capacity; a user pool with its maximum and the maximum each basis needs');
 $fp = UUT::_cycle_footprint_frame($frame->({ status => 'agreed', processors => 6, reporters => 1, values => { 6 => 1 } }, v1 => 3));
 is($fp->{assessment}, 'the full requirement exceeds it by 2.00', 'an excess is named with its size, per basis');
@@ -529,7 +529,7 @@ like($pool_csv->[0], qr/^"Cycle","Model","Group","System Name","System","Pool ID
 my ($pool_row) = grep { /,"FA","7",/ } @$pool_csv;
 like($pool_row, qr/,"Reduction candidate","12","4","-8","The smallest maximum that holds the known takeover provision is 4; a candidate for review, not an instruction\.","Reduce the members' entitlements first: installed they total 7\.00, so the maximum cannot go below 7 until then; confirm the pool reserve/,
      'a conditional reduction: verdict, sizes, reason and the prerequisites kept apart');
-like(join(' ', map { s/^\s+//r } @$fp_text), qr/FA \| Shared Processor Pool 7 \| maximum: 12 \| .* \| holds this cycle and the full requirement \| Reduction candidate, 12 to 4, on conditions Reduction candidates are for the planner, never an instruction\. The reasons and the conditions of each verdict are in cycle-pools\.csv \(Reason, Prerequisites\), with the measured utilisation of each pool, and in 2\. Shared Processor Pool Plan of each rationale\./,
+like(join(' ', map { s/^\s+//r } @$fp_text), qr/FA \| Shared Processor Pool 7 \| maximum: 12 \| .* \| holds this cycle's and the target's entitlements \| Reduction candidate, 12 to 4, on conditions Reduction candidates are for the planner, never an instruction\. The reasons and the conditions of each verdict are in cycle-pools\.csv \(Reason, Prerequisites\), with the measured utilisation of each pool, and in 2\. Shared Processor Pool Plan of each rationale\./,
      'cycle-footprint.txt carries the candidate as a review item, in one line, and says where its conditions are');
 # --- Pool verdicts (cycle-pools.csv, review of 5 December 2026): the size proposed apart from the authority to act on it ---
 {
@@ -817,7 +817,7 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
         cycle => { profileHours => $scope->($exposed), otherHours => $scope->(0) }, target => { profileHours => $scope->($exposed), otherHours => $scope->(0) } }; };
     my $doc = { jointCheck => { results => { 5 => $result->(0), 6 => $result->(12) }, evidence => { 5 => { support => { a1 => { contested => 3 } } } }, protectedLevel => {} } };
     my $pool = sub { return { Pool => $_[0], Default => 0, Maximum => 8, Count => 2, Installed => 4, CurrentCycle => 3, Full => 3, MinFull => 3, MinCurrentCycle => 3,
-                              Status => 'holds this cycle and the full requirement', @_[1 .. $#_] }; };
+                              Status => "holds this cycle's and the target's entitlements", @_[1 .. $#_] }; };
     my $footprint = { pools => [ { Pool => 0, Default => 1, Count => 4, Installed => 6, CurrentCycle => 5.5, Full => 5 }, $pool->(5), $pool->(6), $pool->(7, Reduction => { verdict => 'none', needed => 8, pool => 7 }),
                                  $pool->(9, Reduction => { verdict => 'none', needed => 11, pool => 9 }) ] };
     my @lines = UUT::_plan_pool_lines($doc, $footprint, { 5 => ['    Measured use (cores): median 1.00, P95 1.50, P99 2.00, peak 2.20; never at its maximum.'] });
@@ -825,7 +825,7 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     my $flat = $text =~ s/\s+/ /gr;
     like($flat, qr/Shared Processor Pool 5 Verdict : Not assessed Check : Within capacity \(maximum: 8; minimum pool size required this cycle: 3, at target: 3\) Allocation \(EC\) : 2 LPARs \| Current: 4\.00 \| Cycle: 3\.00 \| Target: 3\.00 \| Change, current to cycle: -1\.00 Measured Utilisation : Median: 1\.00 cores \| P95: 1\.50 cores \| P99: 2\.00 cores \| Peak: 2\.20 cores \(never at its maximum\)/,
          'pool block: the verdict, then the measured use as the analysis wrote it');
-    like($flat, qr/Joint Check : Complete \(EC reductions replayed together: 2; contested LPAR-minutes observed: 3; no exposure this cycle or at target, in or outside profile hours\)/,
+    like($flat, qr/Joint Check : Complete \(EC reductions replayed together: 2; LPAR-minutes with the pool full while others were busy: 3; no exposure this cycle or at target, in or outside profile hours\)/,
          'pool block: a joint check that found nothing is one sentence, with what it rests on');
     like($text, qr/\n    Joint Check      : See below \(EC reductions: 2\)\n      Evidence complete: every one of them was read\.\n      This cycle's entitlements:\n        In profile hours     : 12 pool-minutes on 1 day; 12 LPAR-minutes; 6\.00 core-minutes\./s,
          'pool block: an exposure is stated in full, under the pool');

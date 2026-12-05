@@ -134,8 +134,8 @@ class IntervalEvidenceTest(unittest.TestCase):
                                  r'15-minute intervals over \d days?; whether they overlapped within the interval is not known\.')
         self.assertNotIn('minutes over', action)
         self.assertEqual(self.coarse.rows['vmA']['Cycle EC'], '2.00')
-        self.assertRegex(self.coarse.flat, r'Cut protection : profile \d\.\d\d limited to 2\.00 \(share 0\.\d\d\); busy demand and pool pressure in '
-                                           r'\d+ of the 15-minute intervals over \d days? in pool 7; overlap within an interval is unknown')
+        self.assertRegex(self.coarse.flat, r'Reduction protection : \d\.\d\d from the profile, held at 2\.00 \(tier share 0\.\d\d\); busy demand and a full pool 7 observed in '
+                                           r'\d+ of the 15-minute intervals over \d days?; whether they overlapped within an interval is not known')
 
     def test_a_cut_is_held_and_its_target_kept(self):
         # The standby's own-workload target is well below its installed 1.50. With 15-minute pool evidence the
@@ -143,22 +143,22 @@ class IntervalEvidenceTest(unittest.TestCase):
         row = self.coarse.rows['vmS']
         self.assertEqual(row['Cycle EC'], '1.50')
         self.assertLess(float(row[row['Planning Profile'] + ' EC']), 1.5)
-        self.assertRegex(row['Action'], r'^No change\. Hold the cut to \d\.\d\d: 15-minute data cannot assess brief pool competition\. '
+        self.assertRegex(row['Action'], r'^No change\. Hold back the reduction to \d\.\d\d: 15-minute data cannot show brief periods when the pool was full\. '
                                                r'Obtain finer evidence or authorise a monitored trial\.$')
-        self.assertNotIn('Hold the cut', self.coarse.rows['vmX']['Action'])       # a dedicated LPAR has no pool evidence
+        self.assertNotIn('Hold back the reduction', self.coarse.rows['vmX']['Action'])       # a dedicated LPAR has no pool evidence
 
     def test_normal_planning_applies_the_cut_and_says_what_the_data_could_not_show(self):
         strict, normal = self.coarse.rows['vmS'], self.normal.rows['vmS']
         profile = normal['Planning Profile']
         self.assertEqual(normal[profile + ' EC'], strict[profile + ' EC'])                               # the target does not depend on the policy
         self.assertLess(float(normal['Cycle EC']), 1.5)
-        self.assertNotIn('Hold the cut', normal['Action'])
+        self.assertNotIn('Hold back the reduction', normal['Action'])
         # Pool 9 holds 1.50 of guarantees under a maximum of 2: the cut is marked for review, in place of the general sentence.
-        self.assertEqual(normal['Action'].count('Review cut: 15-minute data may hide brief competition; member guarantees total 75% of the pool maximum.'), 1)
-        self.assertNotIn('cannot assess brief pool competition', normal['Action'])
-        self.assertNotIn('Review cut', strict['Action'])                          # a held cut needs no review advisory
-        self.assertIn('Pool 9 (pool): review the entitlement cut of vmS before applying it. 15-minute data may hide brief competition; member guarantees '
-                      'total 75% of the pool maximum. Pools not listed here are not shown to be free of it.', self.normal.flat)
+        self.assertEqual(normal['Action'].count('Review the reduction: 15-minute data may hide brief periods when the pool was full; the members\' entitlements total 75% of the pool maximum.'), 1)
+        self.assertNotIn('cannot show brief periods when the pool was full', normal['Action'])
+        self.assertNotIn('Review the reduction', strict['Action'])                          # a held cut needs no review advisory
+        self.assertIn('Pool 9 (pool): review the entitlement reduction of vmS before applying it. 15-minute data may hide brief periods when the pool was full; the members\' entitlements '
+                      'total 75% of the pool maximum. Pools not listed here are not shown to be free of such periods.', self.normal.flat)
         self.assertNotIn('review the entitlement cut', self.coarse.flat)
         self.assertEqual(self.normal.members['vmS'].get('coarseReview'), {'pool': 9, 'share': 0.75})
         self.assertNotIn('NFIT_COARSE', normal.get('Flags', ''))                   # no comment tag for the indicator
@@ -175,7 +175,7 @@ class IntervalEvidenceTest(unittest.TestCase):
     def test_five_minute_data_is_coarse_and_named_as_five_minutes(self):
         row = self.five.rows['vmS']
         self.assertLess(float(row['Cycle EC']), 1.5)
-        self.assertIn('Review cut: 5-minute data may hide brief competition; member guarantees total 75% of the pool maximum.', row['Action'])
+        self.assertIn('Review the reduction: 5-minute data may hide brief periods when the pool was full; the members\' entitlements total 75% of the pool maximum.', row['Action'])
         self.assertNotIn('15-minute', row['Action'])
         self.assertTrue(all('resolution' in g for g in self.five.gates('vmA') if g.startswith('applied (legacy')) or not self.five.gates('vmA'))
 
@@ -183,13 +183,13 @@ class IntervalEvidenceTest(unittest.TestCase):
         # Coarse LPAR samples with no pool observations at all: the uncapped shared-pool LPAR's cut is held as well.
         row = self.no_pool.rows['vmS']
         self.assertEqual(row['Cycle EC'], '1.50')
-        self.assertIn('Hold the cut', row['Action'])
-        self.assertIn('15-minute data cannot assess brief pool competition', row['Action'])
-        self.assertNotIn('Hold the cut', self.no_pool.rows['vmX']['Action'])      # dedicated: not a shared-pool LPAR
+        self.assertIn('Hold back the reduction', row['Action'])
+        self.assertIn('15-minute data cannot show brief periods when the pool was full', row['Action'])
+        self.assertNotIn('Hold back the reduction', self.no_pool.rows['vmX']['Action'])      # dedicated: not a shared-pool LPAR
         # One-minute samples without pool observations keep the established path: the cut is applied.
         fine = self.fine_no_pool.rows['vmS']
         self.assertLess(float(fine['Cycle EC']), 1.5)
-        self.assertNotIn('Hold the cut', fine['Action'])
+        self.assertNotIn('Hold back the reduction', fine['Action'])
 
     def test_pool_observations_offset_from_the_lpar_samples_are_still_matched(self):
         # The same data with the pool read three minutes later: exact-minute pairing would find nothing.

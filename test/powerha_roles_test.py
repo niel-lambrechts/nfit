@@ -206,7 +206,7 @@ class PowerHASizingTests(unittest.TestCase):
     def test_standby_floor_with_the_primary_installed_as_fallback(self):
         r = rows(self.fallback['csv'])['hanodeA']
         self.assertTrue(r['Action'].startswith('PowerHA standby for hanodeB (inferred): unresolved, the managed system of its primary has not been '
-                                                      'analysed alongside it. 25% of its installed 1.50 limits a cut to 0.38 and adds no increase.'),
+                                                      'analysed alongside it. Its entitlement is not reduced below 0.38 (25% of the primary\'s installed 1.50) and not increased.'),
                         r['Action'])
         self.assertIn('Takeover capacity not verified: analyse hanodeB with the same settings.', r['Action'])
         self.assertGreaterEqual(float(r['Cycle EC']), 0.38 - 1e-9)
@@ -216,7 +216,7 @@ class PowerHASizingTests(unittest.TestCase):
     def test_a_fallback_never_raises_a_standby(self):
         r = rows(self.fallback_low['csv'])['hanodeA']
         own = float(r[r['Planning Profile'] + ' EC'])
-        self.assertIn('limits a cut to 0.20 and adds no increase', r['Action'])
+        self.assertIn('not reduced below 0.20', r['Action'])
         # Installed 0.20, the share of the primary's installed entitlement 0.38: nothing above the larger of installed and own workload.
         self.assertLessEqual(float(r['Cycle EC']), max(0.20, own) + 0.005)
 

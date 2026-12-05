@@ -21,7 +21,7 @@ for my $constant (qw($POOL_TRIAL_MIN_MINUTES $POOL_TRIAL_MIN_DAYS))
     $src =~ /^(my \Q$constant\E\s*=.*?;)/m or die "could not extract $constant\n";
     $code .= "$1\n";
 }
-for my $name (qw(_share_text _pool_use_findings _pool_use_resolve _pool_use_report _pool_quantile _pool_units_text _evidence_count_text _rationale_wrap))
+for my $name (qw(_share_text _thousands _pool_use_findings _pool_use_resolve _pool_use_report _pool_quantile _pool_units_text _evidence_count_text _rationale_wrap))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n\n";

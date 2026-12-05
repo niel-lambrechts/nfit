@@ -370,7 +370,7 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         member = P.load(F.outputs(root, 'SYSHA1')['plan'])['members']['hanodeA']
         proof = member['roleEvidence']
         self.assertEqual(proof['role']['effective'], 'standby')
-        self.assertIn('supplementary', proof['role']['source'])
+        self.assertIn('not timestamped', proof['role']['source'])
         self.assertFalse(proof['ownWorkload']['assessed'])
         policy = member['standbyPolicy']
         self.assertEqual((policy['type'], policy['applied'], policy['notApplied']['kind']), ('fixed', False, 'evidence'))

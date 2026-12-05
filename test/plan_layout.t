@@ -208,7 +208,7 @@ $doc->{cycle}{state} = 'provisional';
 my $records = UUT::_plan_lpar_records($doc);
 my $footprint = { groups => { All => { Count => 7, Installed => 14.00, CurrentCycle => 12.50, Full => 10.70 } }, noPool => 0,
                   capacity => { status => 'agreed', processors => 12, reporters => 3 }, uncommitted => { Installed => -2.00, CurrentCycle => -0.50, Full => 1.30 },
-                  pools => [ { Pool => 0, Default => 1, Status => 'the default pool' }, { Pool => 7, Default => 0, Status => 'holds this cycle and the full requirement',
+                  pools => [ { Pool => 0, Default => 1, Status => 'the default pool' }, { Pool => 7, Default => 0, Status => "holds this cycle's and the target's entitlements",
                                Reduction => { verdict => 'candidate' } }, { Pool => 9, Default => 0, Status => 'below this cycle' },
                              { Pool => 11, Default => 0, Status => 'maximum not reported consistently' } ] };
 my $n = UUT::_plan_counts($records, $footprint);
@@ -260,7 +260,7 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     like($mixed[3], qr/^  Virtual Processors \(VP\)\s+2\s+4\s+4$/, 'summary: the VPs likewise');
     is(length($mixed[1]), length($mixed[2]), 'summary: the figures stand under their headings');
     my $text = join("\n", @mixed);
-    like($text, qr/^  Pool         : 7, maximum not known: the maximum holds this cycle and for the full recommendation$/m, 'summary: the pool and its verdict');
+    like($text, qr/^  Pool         : 7, maximum not known: the maximum holds this cycle's and the target's entitlements$/m, 'summary: the pool and its verdict');
     like($text, qr/^  Status       : reduce entitlement, add VPs; more in later cycles$/m, 'summary: the status of the LPAR table');
     like($text, qr/^  Action       : Reduce entitlement 2\.00 to 1\.50\.$/m, 'summary: the action as published');
     like($text, qr/^  VP target    : 4 VPs; governed by run-queue dispatch width$/m, 'summary: what governs the VP target, as recorded');

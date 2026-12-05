@@ -242,7 +242,7 @@ like($buffer, qr/Pool 25 - the proposed entitlements do not fit\n\s+8\.20 proces
 # No current-cycle pair in this map: this cycle keeps the installed entitlements, so only the targets need the pool.
 like(flat($buffer), qr/Action: This cycle's changes fit within the maximum of 7\. The targets need at least 9 processing units: raise the pool maximum before the later increases\. Confirm the pool's reserved capacity and check licensing\./,
     'shortfall action: the pool is raised to a whole-unit maximum that holds the targets; the members are not reduced');
-like(flat($buffer), qr/Structural minimum of the pool maximum: 7 processing units for this cycle's entitlements \(6\.50\), 9 for the full recommendation \(8\.20\)\. Reserve not included\./,
+like(flat($buffer), qr/Structural minimum of the pool maximum: 7 processing units for this cycle's entitlements \(6\.50\), 9 at target \(8\.20\)\. Reserve not included\./,
     'the structural minimum is given for this cycle and for the targets');
 unlike($buffer, qr/defer|TIER choice/, 'no member is asked to defer or to take a lower tier to fit the pool');
 like($buffer, qr/lparC\s+G1-99W5\s+1\.50\s+1\.72\s+\+0\.22\s+Yes/, 'configured TIER selects the planning profile');
@@ -398,12 +398,12 @@ like(flat($buffer), qr/Recommended Actions \(planning profile of each LPAR\)/, '
 like(flat($buffer), qr/1\. Pool 25: This cycle's changes fit within the maximum of 7\. The targets need at least 9 processing units: raise the pool maximum before the later increases\./,
     'the pool shortfall leads the list');
 like(flat($buffer), qr/lparD: Limit the entitlement to 1\.00/, 'the width finding is an action');
-like(flat($buffer), qr/Pool 44: review these entitlement cuts together before applying them - x1 0\.50 to 0\.12 \(416 of 423 full-pool minutes\); x2 0\.50 to 0\.11 \(398 of 423/,
+like(flat($buffer), qr/Pool 44: review these entitlement reductions together before applying them - x1 0\.50 to 0\.12 \(416 of 423 full-pool minutes\); x2 0\.50 to 0\.11 \(398 of 423/,
     'cuts in one pool are reviewed together');
-like(flat($buffer), qr/x3 \(pool 46\): review the cut from 1\.00 to 0\.42 before applying it - it removes the guarantee in 163 of the 390 minutes/,
+like(flat($buffer), qr/x3 \(pool 46\): review the reduction from 1\.00 to 0\.42 before applying it - it removes the guarantee in 163 of the 390 minutes/,
     'a single cut is reviewed with its count and denominator');
 like(flat($buffer), qr/No additional action identified by the pool and VP-count checks\./, 'the list is closed, and names the checks it holds');
-like(flat($buffer), qr/Observed \(no action\): - Pool 24 was at its maximum in 312 minutes of the period; no entitlement cut in it needs review\./,
+like(flat($buffer), qr/Observed \(no action\): - Pool 24 was at its maximum in 312 minutes of the period; no entitlement reduction in it needs review\./,
     'a pool at its maximum without a cut is an observation, not an action');
 unlike($buffer, qr/Pool 0 was at its maximum/, 'the default pool is not reported as a pool at its maximum');
 $buffer = '';
@@ -452,7 +452,7 @@ like(flat($buffer), qr/No action identified by the pool and VP-count checks\. Po
         { vm => 'x2', pool => 44, installed => 0.50, proposed => 0.11, competition => 398, full => 423 } ], PoolFull => { 24 => 312 }, FrameLow => 0 },
         undef, undef, { poolNames => { 44 => 'SAP_PRD', 24 => 'WEB' } });
     close $nl;
-    like(flat($nb), qr/Pool 44 \(SAP_PRD\): review these entitlement cuts together/, 'Sizing Actions: the pool name beside its ID');
+    like(flat($nb), qr/Pool 44 \(SAP_PRD\): review these entitlement reductions together/, 'Sizing Actions: the pool name beside its ID');
     like(flat($nb), qr/- Pool 24 \(WEB\) was at its maximum in 312 minutes/, 'and in what was observed');
 }
 

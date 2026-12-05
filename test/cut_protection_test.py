@@ -96,7 +96,7 @@ class CutProtectionTest(unittest.TestCase):
         log, csv_on = self.standard()
         self.assertIn('\nCut Protection\n', log)
         self.assertIn('The CSV carries the protected figures.', ' '.join(log.split()))
-        self.assertRegex(log, r'Cut protection +: profile ')                 # one label width a block (v10 B9b)
+        self.assertRegex(log, r'Reduction protection +: \d+\.\d\d from the profile')                 # one label width a block (v10 B9b)
         snap = self.snapshot()
         data = json.loads(snap.read_text())
         records = {p: v['cutProtection'] for p, v in data['members']['vmA']['profiles'].items() if 'cutProtection' in v}
@@ -157,7 +157,7 @@ class CutProtectionTest(unittest.TestCase):
         self.assertEqual(gates['vmA'], {'applied (contested)'})
         self.assertEqual(gates['vmS'], {'withheld (no contested minute)'})
         self.assertIn('not applied: no pool competition observed (100.0% of the profile hours classified); the profile figure stands', ' '.join(log.split()))
-        self.assertIn('applies: the pool was contested in', log)
+        self.assertIn('applies: the pool was full while other LPARs were busy in', log)
         # Switched off, or without pool evidence, the rule applies everywhere as before.
         off_gates, off_rows, _ = self.gates('--no-uplift-exemption')
         self.assertEqual(off_gates['vmS'], {'applied (exemption off)'})

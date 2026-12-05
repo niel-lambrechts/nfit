@@ -137,7 +137,7 @@ class PlanningCycleTests(unittest.TestCase):
         member = plan['members']['hanodeA']
         row = standby_row(root)
         self.assertTrue(row['Action'].startswith('Provisional: the PowerHA floor from hanodeB is set when the planning cycle is '
-                                                        'finalised. Until then 25% of its installed 1.50 limits a cut to 0.38 and adds no increase.'),
+                                                        'finalised. Until then its entitlement is not reduced below 0.38 (25% of the primary\'s installed 1.50) and not increased.'),
                         row['Action'])
         self.assertEqual((member['published']['action'], member['published']['entitlement'], str(member['published']['VPs'])),
                          (row['Action'], row['Cycle EC'], row['Cycle VP']))

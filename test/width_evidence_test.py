@@ -184,7 +184,7 @@ class WidthEvidenceTest(unittest.TestCase):
                 self.assertIn(f"Historical consumption near {row['width']} VP{'' if row['width'] == 1 else 's'}, observed on 8 VPs: not a measurement after resizing.",
                               self.section)
         self.assertIn('At the installed 8 VPs: no observed minutes near width.', self.section)
-        self.assertRegex(self.section, r'wide \(8 VPs, online hours \(08:00-17:00 UTC\), weekdays only, 30 days\): fewer VPs proposed \(\d+ this cycle, \d+ the full target\)')
+        self.assertRegex(self.section, r'wide \(8 VPs, online hours \(08:00-17:00 UTC\), weekdays only, 30 days\): fewer VPs proposed \(\d+ this cycle, \d+ the target\)')
         self.assertNotRegex(self.section, r'(?i)after the reduction|will (?:run|queue)|would be busy')
 
     def test_a_cap_below_the_vp_count(self):
@@ -234,7 +234,7 @@ class WidthEvidenceTest(unittest.TestCase):
 
     def test_the_boundaries_are_stated_once_and_as_provisional(self):
         # The section says what it is and points to the rules; the boundaries stand once, in Terminology (review of 5 December 2026).
-        self.assertIn('It changes no figure and predicts nothing at another VP count', self.section)
+        self.assertIn('It predicts nothing at another VP count', self.section)
         self.assertIn('Rules and limits: Terminology & Abbreviations (Width evidence).', self.section)
         terms = re.sub(r'\s+', ' ', self.log)
         self.assertIn('(consumed at 90% of it or more)', terms)

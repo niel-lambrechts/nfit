@@ -227,7 +227,7 @@ class PoolReductionTest(unittest.TestCase):
         # Each pool on its own observations: the day pool 23 lacks falls in the month close, and only pool 23 says so.
         self.assertEqual({x['event']: x['state'] for x in self.evidence()[23]['events']}['month-close'], 'incomplete')
         need = {p['code']: p['text'] for p in self.candidates()[20]['prerequisites']}
-        self.assertEqual(need['eventsMissing'], 'the period does not contain year-end')
+        self.assertEqual(need['eventsMissing'], 'period does not contain seasonal event year-end')
         self.assertEqual(need['eventsIncomplete'], 'incompletely observed in the period: audit')
         self.assertEqual(need['futureEvents'], 'future event capacity has not been checked')                     # no saved seasonal plan here
 

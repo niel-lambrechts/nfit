@@ -365,7 +365,7 @@ class CycleReuseTests(unittest.TestCase):
         self.assertIn('expected and not analysed: SYSHA2', early.stderr)
         row = P.standby_row(root)
         self.assertTrue(row['Action'].startswith("PowerHA standby for hanodeB (inferred): unresolved, hanodeB's frame is not analysed in "
-                                                        "this cycle. 25% of its installed 1.50 limits a cut to 0.38 and adds no increase."), row['Action'])
+                                                        "this cycle. Its entitlement is not reduced below 0.38 (25% of the primary's installed 1.50) and not increased."), row['Action'])
         self.assertLessEqual(float(row['Cycle EC']), float(row['Current EC']) + 1e-9)
         rows = {r['System']: r for r in summary(root)}
         self.assertEqual((rows['SYSHA1']['State'], rows['SYSHA1']['Standbys Unresolved']), ('standbys unresolved', '1'))

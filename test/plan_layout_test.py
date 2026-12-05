@@ -213,7 +213,7 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertRegex(block, r'^Verdict : .*? Check : Within capacity \(maximum: 32; minimum pool size required this cycle: \d+, at target: \d+\) '
                                 r'Allocation \(EC\) : 3 LPARs \| Current: 4\.50 \| Cycle: \d\.\d\d \| Target: \d\.\d\d \| Change, current to cycle: [-+]?\d\.\d\d '
                                 r'Measured Utilisation : Median: [\d.]+ cores \| P95: [\d.]+ cores \| P99: [\d.]+ cores \| Peak: [\d.]+ cores \(never at its maximum\) '
-                                r'Joint Check : Complete \(EC reductions replayed together: 2; contested LPAR-minutes observed: 0; no exposure this cycle or at target, '
+                                r'Joint Check : Complete \(EC reductions replayed together: 2; LPAR-minutes with the pool full while others were busy: 0; no exposure this cycle or at target, '
                                 r'in or outside profile hours\) Reduction Review : Candidate \(maximum: 32 to \d+ processing units; conditional\) For planner review, not an instruction')
         # The pool is named in no other section of the plan but the actions, which refer to its block.
         elsewhere = rp.plan(self.log).replace(pools, '').replace(rp.section(self.log, 'Recommended Actions'), '')

@@ -75,7 +75,7 @@ is_deeply($c->{poolMaxima}, [ { pool => 5, maximum => 4, guarantees => { Install
 my $text = flat(UUT::_frame_check_lines($c, 'analysis'));
 like($text, qr/Shared processor capacity: 20 processing units, as the 2 LPARs of the default pool report it \(phys_cpus_pool\)\./,
      'the shared processor capacity with its provenance');
-like($text, qr/Shortfall: the guarantees exceed the shared processor capacity as installed by 2\.00; this cycle by 1\.30; at the full targets by 0\.50\./, 'pool 0 above the residual balance: a guarantee shortfall');
+like($text, qr/Shortfall: the guarantees exceed the shared processor capacity as installed by 2\.00; this cycle by 1\.30; at target by 0\.50\./, 'pool 0 above the residual balance: a guarantee shortfall');
 my @lines = UUT::_frame_check_lines($c, 'analysis');
 ok(!(grep { /pool 0[^\n]*(?:maximum|exceed)/i } @lines), 'and never a maximum of pool 0 exceeded');
 my ($capacity_row, $total_row, $balance_row) = grep { /^  (?:Shared processor capacity|Allocated to shared-processor LPARs|Balance)\b/ } @lines;

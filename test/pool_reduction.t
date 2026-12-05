@@ -79,7 +79,7 @@ my ($first) = grep { $_->{code} eq 'memberReductions' } @{ $r->{prerequisites} }
 is($first->{text}, "reduce the members' entitlements first: installed they total 4.20, so the maximum cannot go below 5 until then", 'in the planner\'s words');
 like(UUT::_pool_reduction_text($r, 0), qr/^Pool 9: reduction candidate, maximum 6 to 2 processing units\. For planner review, not an instruction: the maximum is not to be lowered before the points below are met\./,
      'the sentence says it is for review');
-like(UUT::_pool_reduction_text($r, 0), qr/members' entitlements need 1 for the full targets and 2 this cycle \(installed they total 4\.20\); measured use needs 2 \(highest credible minute 0\.90 on 2026-09-12; no exceedance observed at the recorded resolution in 30 days\)/,
+like(UUT::_pool_reduction_text($r, 0), qr/members' entitlements need 1 at target and 2 this cycle \(installed they total 4\.20\); measured use needs 2 \(highest credible minute 0\.90 on 2026-09-12; no exceedance observed at the recorded resolution in 30 days\)/,
      'names each quantity, and "no exceedance observed at the recorded resolution"');
 unlike(UUT::_pool_reduction_text($r, 0), qr/no clipping|will not|guarantee/i, 'no promise about the future, no "no clipping"');
 like(UUT::_pool_reduction_text($r, 0), qr/Before reducing: reduce the members' entitlements first: .*; confirm the pool reserve: it is not collected and is not counted here; future event capacity has not been checked; check licensing\.$/,
@@ -160,7 +160,7 @@ $r = UUT::_pool_reduction_candidate($evidence->(events => [ { event => 'month_en
     { event => 'quarter_close', state => 'incomplete' } ]), $plain, {});
 is_deeply($codes->($r->{prerequisites}), [qw(reserve eventsMissing eventsIncomplete futureEvents licensing)], 'configured events against the period');
 is_deeply([ map { $_->{text} } grep { $_->{code} =~ /^events/ } @{ $r->{prerequisites} } ],
-          ['the period does not contain year_end', 'incompletely observed in the period: quarter_close'], 'named');
+          ['period does not contain seasonal event year_end', 'incompletely observed in the period: quarter_close'], 'named');
 # A compatible saved seasonal plan: no candidate below what it needs; other events stay unchecked.
 $r = UUT::_pool_reduction_candidate($evidence->(events => [ { event => 'month_end', state => 'observed' }, { event => 'year_end', state => 'notInPeriod' } ],
     seasonalPlans => [ { event => 'year_end', requirement => 5.4, units => 6 } ]), $plain, {});
