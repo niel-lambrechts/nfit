@@ -83,14 +83,14 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         # The same policy in [GLOBAL] gives the same row.
         self.assertEqual(rows[0], P.standby_row(self.run_cycle(P.SHARE, ('SYSHA2', 'SYSHA1'))))
         text = rationale(roots[0], 'SYSHA1')
-        self.assertIn("policy of the standby hanodeA, from its managed system's defaults", ' '.join(text.split()))
+        self.assertIn("set for the standby hanodeA in its managed system's configuration stanza", ' '.join(text.split()))
 
     def test_the_active_nodes_managed_system_does_not_size_the_standby(self):
         root = self.run_cycle(ON_ACTIVE_FRAME, ('SYSHA2', 'SYSHA1'))
         row = P.standby_row(root)
         self.assertNotIn('PowerHA standby for', row['Action'])
-        self.assertIn('Sizing: independent, each node on its own workload (policy of the standby hanodeA, from the built-in default)',
-                      rationale(root, 'SYSHA1'))
+        self.assertIn('Sizing policy: independent, each node on its own workload (ha_sizing = independent, set for the standby hanodeA by the built-in default)',
+                      ' '.join(rationale(root, 'SYSHA1').split()))
 
     def test_a_fixed_standby_entitlement_is_set_with_the_workloads_width_and_is_final_at_analysis(self):
         # The standby is installed at 1.50 on 4 VPs; its own workload needs about 0.80 on 1 VP; reduction safety is CLEAR.
@@ -156,7 +156,8 @@ class ManagedSystemPolicyTests(unittest.TestCase):
             self.assertIn('VPs: 1 planned, at least', whole)
             self.assertIn('It does not verify that a takeover would perform', whole)
         text = ' '.join(rationale(roots[0], 'SYSHA1').split())
-        self.assertIn("Sizing: fixed standby entitlement 0.10 (its managed system's default)", text)
+        self.assertIn("Sizing policy: fixed standby entitlement of 0.10 (its managed system's default) while the node is standby", text)
+        self.assertIn("(ha_sizing = standby_fixed, set for the standby hanodeA in its managed system's configuration stanza)", text)
         self.assertIn('own workload requirement %s on 1 VP, above' % own, text)
         self.assertIn('the workload supports fewer VPs than the step that preserved the installed entitlement', text)
         self.assertIn('does not report whether', text)

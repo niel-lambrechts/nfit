@@ -95,7 +95,7 @@ class CutProtectionTest(unittest.TestCase):
     def test_record_bound_and_protected_csv(self):
         log, csv_on = self.standard()
         self.assertIn('\nCut Protection\n', log)
-        self.assertIn('The CSV carries the protected figures.', log)
+        self.assertIn('The CSV carries the protected figures.', ' '.join(log.split()))
         self.assertRegex(log, r'Cut protection +: profile ')                 # one label width a block (v10 B9b)
         snap = self.snapshot()
         data = json.loads(snap.read_text())
@@ -119,7 +119,7 @@ class CutProtectionTest(unittest.TestCase):
         shutil.rmtree(self.cache / '.nfit.store' / 'proposals', ignore_errors=True)
         log_off, csv_off = self.standard('--no-cut-protection')
         self.assertIn('Not evaluated: switched off with --no-cut-protection.', log_off)
-        self.assertIn('No figure in the CSV is protected.', log_off)
+        self.assertIn('No figure in the CSV is protected.', ' '.join(log_off.split()))
         row = lambda text: next(r for r in csv.DictReader(text.splitlines()) if r['VM'] == 'vmA')
         on, off = row(csv_on), row(csv_off)
         for profile, r in records.items():

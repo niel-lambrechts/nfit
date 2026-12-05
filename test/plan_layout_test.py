@@ -227,9 +227,10 @@ class PlanLayoutTest(unittest.TestCase):
         exposure, protection, width = (rp.section(self.log, t) for t in ('Entitlement Cut Exposure', 'Cut Protection', 'VP Width Evidence'))
         self.assertIn('  No objection from the pool evidence: 3 reductions (the detail of each at -v).', exposure)
         self.assertNotIn(': reduce entitlement from', exposure)
-        self.assertIn('No pool competition observed for 2 (listed at -v).', ' '.join(protection.split()))
-        self.assertNotIn('no pool competition observed (', protection)
-        self.assertIn('viosB P-99W1: 1.00 -> 0.50; not applicable: capped LPAR (it cannot borrow from the pool; this check concerns pool competition only).', ' '.join(protection.split()))   # the known cause, stated     # not assessed is not clean
+        self.assertIn('2 saw no contested minute in the period, so nothing limits them (each is listed in a verbose rationale, nfit-profile -v).', ' '.join(protection.split()))
+        self.assertNotIn('no contested minute observed (', protection)
+        self.assertIn('viosB P-99W1: 1.00 -> 0.50; not applicable: capped LPAR (it never uses CPU above its entitlement, so pool contention does not affect the reduction).', ' '.join(protection.split()))
+        self.assertIn('1 is capped and outside the check.', ' '.join(protection.split()))   # the known cause, stated     # not assessed is not clean
         self.assertIn('Fewer VPs proposed, with no minute observed near the installed or a proposed width: 2 LPARs (their lines at -v).', width)
         # A capped LPAR keeps its lines: with its planning profile, in its detail (v10 B9b); the plan says where.
         self.assertNotIn('viosB (capped at 1.00, 2 VPs', width)
@@ -242,7 +243,7 @@ class PlanLayoutTest(unittest.TestCase):
         exposure_v, protection_v, width_v = (rp.section(self.log_v, t) for t in ('Entitlement Cut Exposure', 'Cut Protection', 'VP Width Evidence'))
         self.assertEqual(len(re.findall(r'(?m)^  \S+: reduce entitlement from [\d.]+ to [\d.]+ processing units \(', exposure_v)), 3)
         self.assertNotIn('the detail of each at -v', exposure_v)
-        self.assertEqual(protection_v.count('no pool competition observed ('), 2)
+        self.assertEqual(protection_v.count('no contested minute observed ('), 2)
         self.assertIn('    app (4 VPs', width_v)
         self.assertNotIn('their lines at -v', width_v)
         self.assertEqual(self.rows_v, self.rows)

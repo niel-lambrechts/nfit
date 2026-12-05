@@ -143,7 +143,7 @@ class MovedMemberTests(unittest.TestCase):
         self.assertNotIn('PowerHA standby for', row['Action'])
         text = rationale(self.both, 'SYSHA1')
         self.assertIn(why, text)
-        self.assertIn('Sizing: no node is resolved as the standby of an active node; each node is sized on its own workload.', text)
+        self.assertIn('Sizing policy: not applied; no node is resolved as the standby of an active node, so each node is sized on its own workload.', text)
 
 
 if __name__ == '__main__':

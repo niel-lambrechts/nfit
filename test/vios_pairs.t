@@ -182,13 +182,13 @@ is(UUT::_vios_group_policy([qw(vb vd)], sub { {} }, {}, 'system')->{Mode}, 'matc
 my %mixed = (va => { vios_sizing => 'independent' }, vd => { vios_sizing => 'combined' });
 $pol = UUT::_vios_group_policy([qw(va vd)], sub { $mixed{ $_[0] } }, {}, 'vios_peer');
 is_deeply([ @$pol{qw(Mode ByPolicy Conflict)} ], [ 'combined', 0, 1 ], 'independent and combined: combined applies');
-is($pol->{ConflictText}, 'vios_sizing differs within the pair: va independent (its own stanza); vd combined (its own stanza). combined applies (the more protective setting); '
+is($pol->{ConflictText}, 'vios_sizing differs within the pair: va independent (its own configuration stanza); vd combined (its own configuration stanza). combined applies (the more protective setting); '
    . 'independent sizing needs both to resolve to independent', 'the conflict names both settings, their sources and what applies');
 %mixed = (va => { vios_sizing => 'independent' }, vd => {});
 $pol = UUT::_vios_group_policy([qw(va vd)], sub { $mixed{ $_[0] } }, { vios_sizing => 'match_larger' }, 'vios_peer',
                                sub { return $_[0] eq 'va' ? 'lpar' : 'mgsys' });
 is($pol->{Mode}, 'match_larger', 'independent and match_larger: match_larger applies');
-like($pol->{ConflictText}, qr/va independent \(its own stanza\); vd match_larger \(its managed system's stanza\)\. match_larger applies/, 'with the source of an inherited setting');
+like($pol->{ConflictText}, qr/va independent \(its own configuration stanza\); vd match_larger \(its managed system's configuration stanza\)\. match_larger applies/, 'with the source of an inherited setting');
 is(UUT::_vios_group_policy([qw(va vd)], $every->('independent'), {}, 'vios_peer')->{ConflictText}, undef, 'no conflict message when they agree');
 $pol = UUT::_vios_group_policy([qw(vb vd ve)], sub { {} }, {}, 'system');
 is_deeply([ @$pol{qw(Mode ByPolicy)} ], [ 'independent', 0 ], 'three unnamed VIOS: still the ungrouped fallback, not the policy');

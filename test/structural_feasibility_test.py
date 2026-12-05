@@ -321,7 +321,7 @@ class StructuralFeasibilityTests(unittest.TestCase):
         section = rationale_parts.section(self.log, 'VIOS Pairs')
         own_vps = 0                                            # the strategic VPs are in the rationale only
         for vm in VIOS:
-            m = re.search(rf'(?m)^      {vm}\s+P-99W1\s+own target {float(rows[vm]["P-99W1 EC"]):.2f} on (\d+) VPs?;', section)
+            m = re.search(rf'(?m)^      {vm}\s+P-99W1\s+{float(rows[vm]["P-99W1 EC"]):.2f} on (\d+) VPs?\s+combined target ', section)
             self.assertIsNotNone(m, vm)
             own_vps += int(m.group(1))
         target_vps = max(own_vps, math.ceil(combined - 1e-9))
@@ -339,7 +339,7 @@ class StructuralFeasibilityTests(unittest.TestCase):
             self.assertNotEqual(row['P-99W1 EC'], '', vm)          # own figures kept in the profile column
         # Same installed pair and the same target: the same current-cycle pair.
         self.assertEqual(len({(r['Cycle EC'], r['Cycle VP']) for r in rows.values()}), 1)
-        self.assertIn('vio1, vio2 (named by vios_peer)', section)
+        self.assertIn('vio1, vio2 (paired by vios_peer in the VM configuration): VIOS sizing policy combined', section)
         self.assertIn(f'combined on P-99W1: {own[0]:.2f} + {own[1]:.2f}, margin 0% = {combined:.2f} on {vp_text}', section)
         self.assertIn('planning scenario', self.flat(section))
         for vm in VIOS:

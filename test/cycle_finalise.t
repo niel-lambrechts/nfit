@@ -421,8 +421,9 @@ is_deeply([ map { $frame_cell->($frames->[1], $_) } ('Current VP', 'Cycle VP', '
         { model => 'state-based', frame => 'FA', state => 'final', lpars => 4, totals => \%groups, resolved => 0, unresolved => 0, footprint => $good },
         { model => 'state-based', frame => 'FB', state => 'final', lpars => 4, totals => \%groups, resolved => 0, unresolved => 0, footprint => $good } ], [ 'h' ]);
     my $named = join("\n", @$nt);
-    is_deeply([ map { [ $frame_cell->($_, 'System Name'), $frame_cell->($_, 'System') ] } @{$nf}[1, 2] ], [ [ 'PRD1-E1080', 'FA' ], [ '', 'FB' ] ],
-              'frame file: System Name beside the serial key, blank where none is set');
+    is_deeply([ map { [ $frame_cell->($_, 'System Name'), $frame_cell->($_, 'System') ] } @{$nf}[1, 2] ], [ [ '', 'FB' ], [ 'PRD1-E1080', 'FA' ] ],
+              'frame file: System Name beside the serial key, blank where none is set; in the order of the names as reported (FB, then PRD1-E1080)');
+    like($named, qr/^  FB\s.*\n(?:.*\n)*?  PRD1-E1080\s/m, 'the estate report in the same order');
     like($named, qr/^  PRD1-E1080\s+4\s+5\.00\s+6\.00\s+7\.00/m, 'the estate report names the managed system');
     like($named, qr/^    Serial number    : FA$/m, 'and gives its serial once');
     unlike($named, qr/Serial number\s+: FB/, 'no serial line where the name is the serial');

@@ -111,7 +111,7 @@ class ViosIndependentTest(unittest.TestCase):
         a, b = (self.members['match_larger'][vm]['role'] for vm in ('viosA', 'viosB'))
         self.assertEqual((a['mode'], a['targetEntitlement']), ('match_larger', b['targetEntitlement']))
         self.assertIn('match_larger; takeover capacity not verified', self.rows['match_larger']['viosB']['Action'])
-        self.assertIn('Takeover review, viosA: carrying the work of viosB as well is estimated at', self.log['match_larger'])
+        self.assertRegex(self.log['match_larger'], r'Takeover review \(one VIOS carrying the work of both\): VIOS Estimate Target allocation Above it VPs needed viosA \d+\.\d\d ')
 
     def test_independent_keeps_each_vios_on_its_own_workload(self):
         for vm in ('viosA', 'viosB'):
@@ -145,14 +145,15 @@ class ViosIndependentTest(unittest.TestCase):
         self.assertIn('independent (vios_sizing = independent for both): each sized on its own workload; no pair figure is applied.', log)
         self.assertIn('independent sizing (vios_sizing = independent): sized on its own workload, not for the work of viosB (see VIOS Pairs)', log)
         self.assertNotIn('three or more VIOS on this system without vios_peer', log)
-        self.assertRegex(log, r'Takeover review, viosA: .* \(the sum of the two own targets; not a measured peak\).* Uncapped, it would have to borrow that, which needs capacity free in its pool and on the frame at the time')
-        self.assertRegex(log, r'Takeover review, viosB: .* It is capped: it cannot borrow')
-        self.assertRegex(log, r'for comparison only \(illustrative; not a recommendation\): combined \d+\.\d\d, match_larger \d+\.\d\d, independent \d+\.\d\d\. In force: independent\.')
+        self.assertRegex(log, r'Takeover review \(one VIOS carrying the work of both\): VIOS Estimate Target allocation Above it VPs needed viosA \d+\.\d\d [\d.]+ on \d+ VPs? \d+\.\d\d, by borrowing ')
+        self.assertRegex(log, r' viosB \d+\.\d\d [\d.]+ on \d+ VPs? \d+\.\d\d \(capped: cannot borrow\) ')
+        self.assertIn('Estimate: the sum of the two own targets, not a measured peak. Above it: what an uncapped VIOS would have to borrow from its pool and the frame at the time', log)
+        self.assertRegex(log, r'Entitlement of the pair at full target under each VIOS sizing policy \(for comparison only\): combined \d+\.\d\d, match_larger \d+\.\d\d, independent \d+\.\d\d\. In force: independent\.')
 
     def test_a_conflict_is_stated_and_the_more_protective_setting_applies(self):
         self.assertEqual(self.figures('conflict')['viosA'][:2], self.figures('default')['viosA'][:2])
         self.assertEqual(self.members['conflict']['viosA']['role']['mode'], 'match_larger')
-        text = ('vios_sizing differs within the pair: viosA independent (its own stanza); viosB match_larger (the built-in default). '
+        text = ('vios_sizing differs within the pair: viosA independent (its own configuration stanza); viosB match_larger (the built-in default). '
                 'match_larger applies (the more protective setting); independent sizing needs both to resolve to independent')
         self.assertIn(text, self.log['conflict'])
         self.assertIn(text, re.sub(r'\s+', ' ', self.err['conflict']))
