@@ -167,6 +167,13 @@ class JointCheckPolicyTest(unittest.TestCase):
         pool, = self.pools
         self.assertEqual(pool['Joint Check'], 'exposed')
         self.assertRegex(pool['Joint Evidence'], r'^incomplete: \d of \d LPARs$')
+        # The pool's decision and its measured utilisation (cycle-pools.csv, 5 December 2026): one verdict, the bands of the
+        # credible minutes adding to 100%, the peak against the current maximum.
+        self.assertIn(pool['Verdict'], ('Raise', 'Trial raise', 'Reduction candidate', 'Hold', 'Not assessed'))
+        bands = [float(pool[k]) for k in ('Time Below 50%', 'Time 50-80%', 'Time High', 'Time At Maximum')]
+        self.assertAlmostEqual(sum(bands), 100, delta=0.25)
+        self.assertTrue(pool['Median Use'] and pool['P99 Use'] and pool['Highest Use'] and pool['Days Observed'])
+        self.assertAlmostEqual(float(pool['Peak % of Current Size']), 100 * float(pool['Highest Use']) / float(pool['Pool Size']), delta=0.06)
 
     def test_sizing_is_unchanged_by_the_check(self):
         for vm in ('nopb', 'other', 'hot'):

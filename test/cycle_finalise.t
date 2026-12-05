@@ -38,7 +38,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
                      _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_group_totals _cycle_group_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
-                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines
+                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _pool_verdict _pool_use_cells _pool_use_record
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold
@@ -406,7 +406,18 @@ like(($all =~ s/\s+/ /gr), qr/Managed systems analysed\s+10\.00\s+12\.00\s+14\.0
 unlike($all =~ s/minutes? without spare capacity//gr, qr/\bfits\b|procure|consolidat|spare/i, 'no fit, procurement, consolidation or spare-capacity wording (the measured minutes without spare capacity aside)');
 is(scalar(@$frames), 4, 'frame file: a header and one row per frame of the model');
 is(scalar(@$pools), 5, 'pool file: each pool of each analysed frame on its own row');
-like($pools->[2], qr/^"C1","state-based","","","FA","5","","2","4","3\.50","4\.00","4\.50","4","5","below the full requirement","","","","","","","","","","",""$/, 'a pool row counts the LPARs still there: maximum, the three sums and the maximum each needs');
+{
+    my @head = Text::ParseWords::parse_line(',', 0, $pools->[0]);
+    my %row;
+    @row{@head} = Text::ParseWords::parse_line(',', 0, $pools->[2]);
+    is_deeply([ @row{'Pool ID', 'LPARs', 'Verdict', 'Pool Size', 'Proposed Pool Size', 'Size Change', 'Current EC', 'Cycle EC', 'Target EC', 'EC Net',
+                     'Cycle Min Pool Size', 'Target Min Pool Size'} ],
+              [ 5, 2, 'Raise', 4, 5, '+1', '3.50', '4.00', '4.50', '+0.50', 4, 5 ],
+              'a pool row counts the LPARs still there: a target-only raise to the larger structural minimum, the ceiling change apart from the EC change');
+    like($row{Reason}, qr/^This cycle's member entitlements \(4\.00\) fit; at target they total 4\.50 processing units: needed at target\.$/, 'and says when it is needed');
+    like($row{Prerequisites}, qr/^Raise the pool maximum before the later EC increases that need it; check licensing\.$/, 'not a prerequisite of this cycle');
+    is_deeply([ @row{'Days Observed', 'Median Use', 'Time Below 50%', 'Minutes At Maximum'} ], [ '', '', '', '' ], 'no pool observations: utilisation blank, not zero');
+}
 
 # -- Where an LPAR is at the analysis end, across the frames of a cycle (B15) --
 my $t = sub { my ($ymd, $hms) = @_; return Time::Piece->strptime("$ymd " . ($hms // '00:00:00'), '%Y-%m-%d %H:%M:%S')->epoch; };
@@ -485,15 +496,61 @@ is_deeply([ @{ $after_pool->{Reduction} }{qw(verdict candidate setBy)}, $after_p
 is_deeply([ map { $_->{code} } @{ $after_pool->{Reduction}{prerequisites} } ], [qw(memberReductions reserve futureEvents licensing)],
           'with its dependencies: the members total 7.00 installed, so they are reduced first');
 my (undef, $pool_csv, $fp_text) = UUT::_cycle_footprint_lines('c1', [ { model => 'state-based', frame => 'FA', state => 'final', lpars => 2, totals => \%groups, resolved => 1, unresolved => 0, footprint => $after_fp } ], [ 'h' ]);
-like($pool_csv->[0], qr/"Status","Reduction Verdict","Reduction Pool Size","Takeover Provision","Measured Use Needs","Reduction Reasons","Reduction Prerequisites","Joint Check","Joint Evidence","Joint Pool Minutes","Joint Core Minutes","Outside Hours Pool Minutes"$/, 'cycle-pools.csv: verdict, candidate, reasons and prerequisites in columns of their own');
+like($pool_csv->[0], qr/^"Cycle","Model","Group","System Name","System","Pool ID","Pool Name","LPARs","Verdict","Pool Size","Proposed Pool Size","Size Change","Reason","Prerequisites","Cycle Min Pool Size","Target Min Pool Size","Measured Use Min Size","Takeover Min Size","Current EC","Cycle EC","Target EC","EC Net","Days Observed","Coverage %","Median Use","P95 Use","P99 Use","Highest Use","Peak % of Current Size","Peak % of Proposed Size","Time Below 50%","Time 50-80%","Time High","Time At Maximum","Minutes At Maximum","Days At Maximum","Longest At Maximum \(min\)","Joint Check","Joint Evidence","Joint Pool Minutes","Joint Core Minutes","Outside Hours Pool Minutes"$/, 'cycle-pools.csv: verdict, candidate, reasons and prerequisites in columns of their own');
 my ($pool_row) = grep { /,"FA","7",/ } @$pool_csv;
-like($pool_row, qr/,"candidate","4","4","2","","reduce the members' entitlements first: installed they total 7\.00, so the maximum cannot go below 7 until then; confirm the pool reserve/,
-     'the row keeps eligibility (no reason) apart from the prerequisites');
-like(join(' ', map { s/^\s+//r } @$fp_text), qr/FA \| Shared Processor Pool 7 \| maximum: 12 \| .* \| holds this cycle and the full requirement \| reduction review: candidate, to 4, on conditions Reduction reviews are for the planner, never an instruction\. The conditions and the reasons are in 2\. Shared Processor Pool Plan of each rationale, and in cycle-pools\.csv/,
+like($pool_row, qr/,"Reduction candidate","12","4","-8","The smallest maximum that holds the known takeover provision is 4; a candidate for review, not an instruction\.","Reduce the members' entitlements first: installed they total 7\.00, so the maximum cannot go below 7 until then; confirm the pool reserve/,
+     'a conditional reduction: verdict, sizes, reason and the prerequisites kept apart');
+like(join(' ', map { s/^\s+//r } @$fp_text), qr/FA \| Shared Processor Pool 7 \| maximum: 12 \| .* \| holds this cycle and the full requirement \| Reduction candidate, 12 to 4, on conditions Reduction candidates are for the planner, never an instruction\. The reasons and the conditions of each verdict are in cycle-pools\.csv \(Reason, Prerequisites\), with the measured utilisation of each pool, and in 2\. Shared Processor Pool Plan of each rationale\./,
      'cycle-footprint.txt carries the candidate as a review item, in one line, and says where its conditions are');
+# --- Pool verdicts (cycle-pools.csv, review of 5 December 2026): the size proposed apart from the authority to act on it ---
+{
+    my $base = sub { my (%o) = @_; return { Default => 0, Pool => 6, Maximum => 10, MinCurrentCycle => 12, MinFull => 12, Installed => 5.70,
+                                            CurrentCycle => 11.64, Full => 11.64, %o }; };
+    my $v = UUT::_pool_verdict($base->());
+    is_deeply([ @{$v}{qw(verdict proposed change when)} ], [ 'Raise', 12, 2, 'this cycle' ], 'a raise needed this cycle: 10 to 12 (+2)');
+    is($v->{reason}, "This cycle's member entitlements total 11.64 processing units.", 'its reason: the entitlements, not the ceiling change');
+    is($v->{prerequisites}, 'Raise the pool maximum before applying the affected EC increases; check licensing.', 'and a prerequisite of this cycle');
+    $v = UUT::_pool_verdict($base->(MinCurrentCycle => 9, MinFull => 13, CurrentCycle => 8.20, Full => 12.40));
+    is_deeply([ @{$v}{qw(verdict proposed change when)} ], [ 'Raise', 13, 3, 'at target' ], 'target only: the larger minimum, needed at target');
+    $v = UUT::_pool_verdict($base->(MinCurrentCycle => 9, MinFull => 9, Use => { trial => { from => 10, to => 11, lpars => [qw(a b)] }, atMaximum => { minutes => 856, days => 85 } }));
+    is_deeply([ @{$v}{qw(verdict proposed change)} ], [ 'Trial raise', 11, 1 ], 'a trial raise: one unit');
+    like($v->{reason}, qr/^At its maximum of 10 in 856 minutes on 85 days, with busy work above entitlement on 2 LPARs in their profile hours\. A trial, not a measured requirement\.$/, 'stated as a trial');
+    $v = UUT::_pool_verdict($base->(MinCurrentCycle => 12, MinFull => 12, Use => { trial => { from => 10, to => 11, lpars => ['a'] } }));
+    is($v->{verdict}, 'Raise', 'a required raise covers a trial');
+    my $withheld = sub { return $base->(MinCurrentCycle => 2, MinFull => 2, Reduction => { verdict => 'withheld', reasons => [ map { { code => $_->[0], text => $_->[1] } } @_ ] }); };
+    $v = UUT::_pool_verdict($withheld->([ 'takeover', 'the takeover requirement of s1 is not known to nFit' ], [ 'coverage', '91.6% of the minutes hold a credible reading, 99% needed' ]));
+    is_deeply([ @{$v}{qw(verdict proposed)} ], [ 'Hold', undef ], 'a known reason to keep the maximum: Hold, whatever the evidence');
+    like($v->{reason}, qr/^Reduction withheld: the takeover requirement of s1 is not known to nFit; 91\.6% of the minutes/, 'with every reason');
+    is(UUT::_pool_verdict($withheld->([ 'coverage', '91.6% of the minutes hold a credible reading, 99% needed' ]))->{verdict}, 'Not assessed',
+       'evidence that cannot support a verdict: Not assessed');
+    $v = UUT::_pool_verdict($base->(MinCurrentCycle => 2, MinFull => 2));
+    is_deeply([ @{$v}{qw(verdict reason)} ], [ 'Not assessed', 'No pool observations for this pool in the period.' ], 'no observations: Not assessed');
+    $v = UUT::_pool_verdict($base->(MinCurrentCycle => 2, MinFull => 2, Reduction => { verdict => 'none', needed => 10 }, Use => { verdict => 'fullRarely' }));
+    is_deeply([ @{$v}{qw(verdict proposed)} ], [ 'Hold', undef ], 'no lower maximum: Hold');
+    like($v->{reason}, qr/^No lower maximum: the largest of the size needs .* is 10\.$/, 'with what sets it');
+    like(UUT::_pool_verdict($base->(MinCurrentCycle => 2, MinFull => 2, Reduction => { verdict => 'none', needed => 11 },
+                                    Use => { verdict => 'fullRarely', atMaximum => { minutes => 40, days => 1 } }))->{reason},
+         qr/^No lower maximum: the pool was at its maximum in 40 minutes, so its measured use is a lower bound\. Too seldom to act on\.$/,
+         'at its maximum: measured use is a lower bound');
+    is(UUT::_pool_verdict({ Default => 1, Pool => 0 }, 47.67)->{reason}, "Its limit is the frame's shared processor capacity, not a pool maximum: the frame has a balance of 47.67 at the cycle allocation (cycle-footprint.csv).",
+       'the default pool: the frame check, no size');
+    like(UUT::_pool_verdict({ Default => 1, Pool => 0 }, -5.67)->{reason}, qr/short of shared capacity by 5\.67/, 'and a frame shortfall');
+    is(UUT::_pool_verdict({ Default => 1, Pool => 0 }, 1)->{verdict}, 'Default pool', 'verdict Default pool');
+    # The utilisation cells: bands of the credible minutes, which add to 100%; blank where nothing was measured, 0 where it was measured as none.
+    my $use = UUT::_pool_use_record({ 6 => { Observed => 1000, P50 => 5.28, P95 => 8.13, P99 => 9.63, Peak => 9.94, Full => 0, FullDays => 0, Longest => 0, Cadence => 1,
+                                             Bands => { low => 333, medium => 333, high => 334, atMaximum => 0 }, Verdict => 'open' } }, {});
+    my $c = UUT::_pool_use_cells({ Pool => 6, Maximum => 10, Use => $use->{6}, Evidence => { daysObserved => 85, coverage => 0.9991, peak => 9.94 } }, 12);
+    is_deeply([ @{$c}{'Days Observed', 'Coverage %', 'Median Use', 'P95 Use', 'P99 Use', 'Highest Use', 'Peak % of Current Size', 'Peak % of Proposed Size'} ],
+              [ 85, '99.9', '5.28', '8.13', '9.63', '9.94', '99.4', '82.8' ], 'measured utilisation, and the peak against the current and the proposed size');
+    is_deeply([ @{$c}{'Time Below 50%', 'Time 50-80%', 'Time High', 'Time At Maximum', 'Minutes At Maximum', 'Days At Maximum', 'Longest At Maximum (min)'} ],
+              [ '33.3', '33.3', '33.4', '0.0', 0, 0, 0 ], 'time bands, and a measured zero at the maximum');
+    is(List::Util::sum(@{$c}{'Time Below 50%', 'Time 50-80%', 'Time High', 'Time At Maximum'}), 100, 'the bands add to 100%');
+    is($c->{'Peak % of Proposed Size'}, '82.8', 'proposed size given');
+    is(UUT::_pool_use_cells({ Pool => 6, Maximum => 10 }, undef)->{'Time Below 50%'}, '', 'no evidence: blank');
+}
 {
     # The note after the pools is one sentence wrapped to the width: no line over it, and no fragment between its lines.
-    my ($from) = grep { $fp_text->[$_] =~ /^  Reduction reviews are for the planner/ } (0 .. $#$fp_text);
+    my ($from) = grep { $fp_text->[$_] =~ /^  Reduction candidates are for the planner/ } (0 .. $#$fp_text);
     my @note;
     for (my $i = $from // scalar(@$fp_text); $i <= $#$fp_text && $fp_text->[$i] =~ /\S/; $i++)
     {
