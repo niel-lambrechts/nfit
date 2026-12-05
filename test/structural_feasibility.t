@@ -369,7 +369,7 @@ $summary = UUT::_log_structural_feasibility($log, { solo => { Configuration => {
     Hinting => {}, CoreResults => { ProfileValues => { 'G3-95W15' => 1.2 }, Profile_rVCPU_Tactical => { 'G3-95W15' => 2 } } } }, ['solo'], \@profiles, {});
 close $log;
 like($buffer, qr/No LPAR in this analysis is in a user-defined pool\./, 'no user-defined pool: stated');
-like($buffer, qr/Every current-cycle pair meets this rule; the Action column states the order of change\./, 'no inconsistency: stated');
+like($buffer, qr/Every entitlement and VP count recommended for this cycle meets this rule; the Action column states the order of change\./, 'no inconsistency: stated');
 ok($summary->{PoolShortfalls} == 0 && $summary->{WidthMismatches} == 0 && $summary->{OrderNotes} == 0, 'no findings counted');
 is(UUT::_log_structural_feasibility(undef, {}, [], \@profiles, {})->{PoolsAssessed}, 0, 'empty analysis: nothing assessed');
 
@@ -422,7 +422,7 @@ close $log;
     );
     my $notes = UUT::_evidence_notes(\%map, [qw(ctl np1 np2 gone bad)], { bad => 1.10 });
     is(scalar @{ $notes->{actions} }, 1, 'evidence notes: one action for the LPARs without pool observations');
-    like($notes->{actions}[0], qr/^Pool reporting: 2 LPARs have CPU samples and no staged pool observations \(np1, np2\)\. Their allocations are counted for the managed system; their pools cannot be assessed\. For one of them and the reporting control ctl, compare the reporter identity, the processor_pool measurement at its source and the pool-utilisation authority; check that "Allow performance information collection" is enabled for the partition on the HMC, and change it only once its state and relevance are confirmed\.$/,
+    like($notes->{actions}[0], qr/^Pool reporting: 2 LPARs have CPU samples and no staged pool observations \(np1, np2\)\. Their allocations are counted for the managed system; their pools cannot be assessed\. First check on the HMC that "Allow performance information collection" is enabled for these partitions; compare one of them with ctl, which reports its pool, and change the setting only once its state is confirmed\.$/,
          'it names them, a reporting control, what to compare, and the HMC setting to check before any change; an LPAR that left is not named');
     like($notes->{dataQuality}[0], qr/^bad: 2 CPU readings excluded as impossible \(PhysC or PhysB above 1\.10 cores, more than its virtual processors can consume\)\. The staged data is unchanged; those samples have no reading for CPU \(2 fewer in its coverage\), never zero, and no peak, percentile or protection figure reads them\. A run-queue reading of the same sample is kept\.$/,
          'impossible readings: once for the LPAR, with the effect on coverage');

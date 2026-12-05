@@ -103,19 +103,20 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertEqual(sorted(rows), ['app', 'viosA', 'viosB'])
         self.assertIn('model state-based Planning cycle : not part of a planning cycle LPARs : 3 analysed', summary)
         counted = re.search(r'EC change : raised: (\d+); reduced: (\d+); unchanged: (\d+) .*?VP change : added: (\d+); removed: (\d+); unchanged: (\d+) \(LPARs; Cycle VP against Current VP\) '
-                            r'For attention : held: (\d+); for review: (\d+); not assessed: (\d+); not applicable: (\d+) ', summary)
+                            r'For attention : (?:none \(each LPAR\'s status is in its row\)|(?P<review>\d+) LPARs? for review before the change; (?P<assessed>\d+) not assessed \(evidence missing\); '
+                            r'(?P<held>\d+) reductions? held back; (?P<na>\d+) checks? not applicable) ', summary)
         self.assertIsNotNone(counted, summary)
         status = rp.table_status(table, self.rows)                                    # a long status is read whole
         up = sum(1 for m in rows.values() if float(m.group(5)) > float(m.group(3)) + 0.005)
         down = sum(1 for m in rows.values() if float(m.group(5)) < float(m.group(3)) - 0.005)
         more = sum(1 for m in rows.values() if int(m.group(6)) > int(m.group(4)))
         fewer = sum(1 for m in rows.values() if int(m.group(6)) < int(m.group(4)))
-        self.assertEqual([int(v) for v in counted.groups()],
+        self.assertEqual([int(v) for v in counted.groups()[:6]] + [int(counted.group(k) or 0) for k in ('held', 'review', 'assessed', 'na')],
                          [up, down, 3 - up - down, more, fewer, 3 - more - fewer, sum('held' in s for s in status.values()),
                           sum('review:' in s for s in status.values()), sum('not assessed:' in s for s in status.values()),
                           sum('not applicable:' in s for s in status.values())])
         self.assertEqual((up, down), (1, 2))                                           # the VIOS raised to its partner is an increase, not a cut
-        self.assertIn('Shared Processor Pools : user-defined: 1; within capacity: 1; short: 0; reduction candidates for review: 1 ', summary)
+        self.assertRegex(summary, r'Shared Processor Pools : user-defined: 1; within capacity: 1; short: 0; reduction candidates for review: 1\b')
         self.assertRegex(summary, r'Allocation balance : not assessed \(no LPAR of the default Shared Processor Pool reports the shared capacity of the managed system\) Scope of that check : ')
         self.assertNotIn('can be configured', summary)                                # a check with a scope, never that verdict
         # Each row is the CSV row.
@@ -171,7 +172,7 @@ class PlanLayoutTest(unittest.TestCase):
             there = re.findall(r'^Profile Processed\s+: (\S+)', beside[vm], re.M)
             self.assertEqual(len(there), 16, vm)                                       # every other profile, the measurement-only peak among them
             self.assertEqual(len(set(here + there)), 17, vm)                           # each profile once across the two files
-            self.assertRegex(beside[vm], r'Recommendation Path +: MEASUREMENT_ONLY')
+            self.assertRegex(beside[vm], r'VP Calculation +: measurement only \(MEASUREMENT_ONLY\)')
             # Each block is whole: its sections and its summary.
             self.assertEqual(beside[vm].count('\nSection F: VCPU Recommendation'), 15, vm)
             self.assertEqual(beside[vm].count('\nOverall Summary for Profile: '), 15, vm)
@@ -209,7 +210,7 @@ class PlanLayoutTest(unittest.TestCase):
         blocks = re.findall(r'(?ms)^  Shared Processor Pool (\d+)\n(.*?)(?=^  Shared Processor Pool |^  Default Shared Processor Pool |\Z)', pools)
         self.assertEqual([b[0] for b in blocks], ['20'])
         block = ' '.join(blocks[0][1].split())
-        self.assertRegex(block, r'^Status : Within capacity \(maximum: 32; minimum pool size required this cycle: \d+, at target: \d+\) '
+        self.assertRegex(block, r'^Verdict : .*? Check : Within capacity \(maximum: 32; minimum pool size required this cycle: \d+, at target: \d+\) '
                                 r'Allocation \(EC\) : 3 LPARs \| Current: 4\.50 \| Cycle: \d\.\d\d \| Target: \d\.\d\d \| Change, current to cycle: [-+]?\d\.\d\d '
                                 r'Measured Utilisation : Median: [\d.]+ cores \| P95: [\d.]+ cores \| P99: [\d.]+ cores \| Peak: [\d.]+ cores \(never at its maximum\) '
                                 r'Joint Check : Complete \(EC reductions replayed together: 2; contested LPAR-minutes observed: 0; no exposure this cycle or at target, '
@@ -225,13 +226,13 @@ class PlanLayoutTest(unittest.TestCase):
         # Without -v: a reduction with no objection, a cut with no pool competition and an LPAR with nothing observed near a
         # width are counted. What was not evaluated is never among them: it keeps its line.
         exposure, protection, width = (rp.section(self.log, t) for t in ('Entitlement Cut Exposure', 'Cut Protection', 'VP Width Evidence'))
-        self.assertIn('  No objection from the pool evidence: 3 reductions (the detail of each at -v).', exposure)
+        self.assertIn('  No objection from the pool evidence: 3 reductions (each is listed in a verbose rationale, nfit-profile -v).', exposure)
         self.assertNotIn(': reduce entitlement from', exposure)
         self.assertIn('2 saw no contested minute in the period, so nothing limits them (each is listed in a verbose rationale, nfit-profile -v).', ' '.join(protection.split()))
         self.assertNotIn('no contested minute observed (', protection)
         self.assertIn('viosB P-99W1: 1.00 -> 0.50; not applicable: capped LPAR (it never uses CPU above its entitlement, so pool contention does not affect the reduction).', ' '.join(protection.split()))
         self.assertIn('1 is capped and outside the check.', ' '.join(protection.split()))   # the known cause, stated     # not assessed is not clean
-        self.assertIn('Fewer VPs proposed, with no minute observed near the installed or a proposed width: 2 LPARs (their lines at -v).', width)
+        self.assertIn('Fewer VPs proposed, with no minute observed near the installed or a proposed width: 2 LPARs (each is listed in a verbose rationale, nfit-profile -v).', ' '.join(width.split()))
         # A capped LPAR keeps its lines: with its planning profile, in its detail (v10 B9b); the plan says where.
         self.assertNotIn('viosB (capped at 1.00, 2 VPs', width)
         self.assertIn('Assessed, with no VP increase under review: 1 LPAR; the width evidence of each is with its planning profile, in its detail.', ' '.join(width.split()))
@@ -242,10 +243,10 @@ class PlanLayoutTest(unittest.TestCase):
         # With -v every block is written, and no figure differs.
         exposure_v, protection_v, width_v = (rp.section(self.log_v, t) for t in ('Entitlement Cut Exposure', 'Cut Protection', 'VP Width Evidence'))
         self.assertEqual(len(re.findall(r'(?m)^  \S+: reduce entitlement from [\d.]+ to [\d.]+ processing units \(', exposure_v)), 3)
-        self.assertNotIn('the detail of each at -v', exposure_v)
+        self.assertNotIn('each is listed in a verbose rationale', exposure_v)
         self.assertEqual(protection_v.count('no contested minute observed ('), 2)
         self.assertIn('    app (4 VPs', width_v)
-        self.assertNotIn('their lines at -v', width_v)
+        self.assertNotIn('each is listed in a verbose rationale', width_v)
         self.assertEqual(self.rows_v, self.rows)
         self.assertGreater(rp.plan(self.log_v).count('\n'), rp.plan(self.log).count('\n'))
         # The summary, the pool blocks and the LPAR table are the same with and without -v.

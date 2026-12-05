@@ -168,7 +168,7 @@ class ModelDemandTests(unittest.TestCase):
         record, row = run['record']['vmB'], run['rows']['vmB']
         self.assertLess(record['forecast'][PROFILE], record['sized'][PROFILE])               # demand 0.90, protected at 0.97
         self.assertAlmostEqual(float(row[PROFILE + ' EC']), record['sized'][PROFILE], places=2)
-        self.assertRegex(row['Action'], r'^Event window: Cut limited to 0\.97 ')
+        self.assertRegex(row['Action'], r'^Event window: Reduction limited to 0\.97 ')
         self.assertRegex(run['log'], r'\n  7\s+2\s+4\.00\s+2\.97\s')                         # pool 7: 2.00 + 0.97 in the event plan
 
 

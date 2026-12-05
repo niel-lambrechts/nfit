@@ -141,7 +141,7 @@ class PowerHARoleTests(unittest.TestCase):
         self.assertIn('hanodeA, hanodeB (compared on PhysC)', s)
         self.assertIn('Possible workload handover from hanodeA to hanodeB: 13 Sep 2026', s)
         self.assertIn('the new levels hold to the end of the period. PowerHA ownership not confirmed.', s)
-        self.assertIn('hanodeB active-like, its peer standby-like', s)
+        self.assertIn('hanodeB carried the workload; hanodeA was idle (standby-like)', ' '.join(s.split()))
         self.assertIn('Role of hanodeA: standby (inferred)', s)
         self.assertIn('Role of hanodeB: active (inferred)', s)
 
@@ -205,13 +205,13 @@ class PowerHASizingTests(unittest.TestCase):
 
     def test_standby_floor_with_the_primary_installed_as_fallback(self):
         r = rows(self.fallback['csv'])['hanodeA']
-        self.assertTrue(r['Action'].startswith('PowerHA standby for hanodeB (inferred): unresolved, its frame has no saved plan of '
-                                                      'this analysis. 25% of its installed 1.50 limits a cut to 0.38 and adds no increase.'),
+        self.assertTrue(r['Action'].startswith('PowerHA standby for hanodeB (inferred): unresolved, the managed system of its primary has not been '
+                                                      'analysed alongside it. 25% of its installed 1.50 limits a cut to 0.38 and adds no increase.'),
                         r['Action'])
         self.assertIn('Takeover capacity not verified: analyse hanodeB with the same settings.', r['Action'])
         self.assertGreaterEqual(float(r['Cycle EC']), 0.38 - 1e-9)
         self.assertLessEqual(float(r['Cycle EC']), float(r['Current EC']) + 1e-9)
-        self.assertIn('hanodeA: unresolved, its frame has no saved plan of this analysis.', ' '.join(self.fallback['log'].split()))
+        self.assertIn('hanodeA: unresolved, the managed system of its primary has not been analysed alongside it.', ' '.join(self.fallback['log'].split()))
 
     def test_a_fallback_never_raises_a_standby(self):
         r = rows(self.fallback_low['csv'])['hanodeA']

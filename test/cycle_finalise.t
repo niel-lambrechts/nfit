@@ -797,7 +797,7 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     SKIP:
     {
         skip 'no user-defined pool in this fixture', 3 unless (defined $pool_id);
-        like($once, qr/\n  Shared Processor Pool \Q$pool_id\E\n    Status +: /, 'plan refresh: the pool has its block');
+        like($once, qr/\n  Shared Processor Pool \Q$pool_id\E\n    Verdict +: \S.*\n    Check +: /, 'plan refresh: the pool has its block');
         is(scalar(() = ($once =~ s/\s+/ /gr) =~ /Measured Utilisation : Median: 1\.00 cores \| P95: 2\.00 cores \| P99: 2\.50 cores \| Peak: 2\.70 cores \(never at its maximum\)/g), 1,
            'plan refresh: its measured use is carried over as written');
         like(join(' ', map { s/^\s+//r } @{ UUT::_plan_pool_measured($once =~ /(\n={70}\nPools of the Plan\n.*?)(?=\n={70}\n)/s ? $1 : '')->{$pool_id} // [] }),
@@ -823,7 +823,7 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     my @lines = UUT::_plan_pool_lines($doc, $footprint, { 5 => ['    Measured use (cores): median 1.00, P95 1.50, P99 2.00, peak 2.20; never at its maximum.'] });
     my $text = join("\n", @lines);
     my $flat = $text =~ s/\s+/ /gr;
-    like($flat, qr/Shared Processor Pool 5 Status : Within capacity \(maximum: 8; minimum pool size required this cycle: 3, at target: 3\) Allocation \(EC\) : 2 LPARs \| Current: 4\.00 \| Cycle: 3\.00 \| Target: 3\.00 \| Change, current to cycle: -1\.00 Measured Utilisation : Median: 1\.00 cores \| P95: 1\.50 cores \| P99: 2\.00 cores \| Peak: 2\.20 cores \(never at its maximum\)/,
+    like($flat, qr/Shared Processor Pool 5 Verdict : Not assessed Check : Within capacity \(maximum: 8; minimum pool size required this cycle: 3, at target: 3\) Allocation \(EC\) : 2 LPARs \| Current: 4\.00 \| Cycle: 3\.00 \| Target: 3\.00 \| Change, current to cycle: -1\.00 Measured Utilisation : Median: 1\.00 cores \| P95: 1\.50 cores \| P99: 2\.00 cores \| Peak: 2\.20 cores \(never at its maximum\)/,
          'pool block: the verdict, then the measured use as the analysis wrote it');
     like($flat, qr/Joint Check : Complete \(EC reductions replayed together: 2; contested LPAR-minutes observed: 3; no exposure this cycle or at target, in or outside profile hours\)/,
          'pool block: a joint check that found nothing is one sentence, with what it rests on');

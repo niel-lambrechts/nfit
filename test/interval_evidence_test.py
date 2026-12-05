@@ -130,8 +130,8 @@ class IntervalEvidenceTest(unittest.TestCase):
         for r in contested:
             self.assertLessEqual(r['bound']['ladder'], r['installed'])           # never above installed
         action = self.coarse.rows['vmA']['Action']
-        self.assertRegex(action, r'^Cut limited to 2\.00 \(profile \d\.\d\d\): busy demand and pressure in pool 7 observed in \d+ of the '
-                                 r'15-minute intervals over \d days?; overlap within the interval is unknown\.')
+        self.assertRegex(action, r'^Reduction limited to 2\.00 \(the profile alone gives \d\.\d\d\): busy demand and a full pool 7 were observed in \d+ of the '
+                                 r'15-minute intervals over \d days?; whether they overlapped within the interval is not known\.')
         self.assertNotIn('minutes over', action)
         self.assertEqual(self.coarse.rows['vmA']['Cycle EC'], '2.00')
         self.assertRegex(self.coarse.flat, r'Cut protection : profile \d\.\d\d limited to 2\.00 \(share 0\.\d\d\); busy demand and pool pressure in '
@@ -199,12 +199,12 @@ class IntervalEvidenceTest(unittest.TestCase):
         both = lambda run: sorted(v['cutProtection']['support']['contestedMinutes'] for v in run.members['vmA']['profiles'].values() if 'cutProtection' in v)
         self.assertEqual(both(self.shifted), both(self.coarse))
         self.assertGreater(max(both(self.shifted)), 0)
-        self.assertIn('busy demand and pressure in pool 7 observed in', self.shifted.rows['vmA']['Action'])
+        self.assertIn('busy demand and a full pool 7 were observed in', self.shifted.rows['vmA']['Action'])
 
     def test_a_full_pool_is_counted_in_intervals(self):
         import rationale_parts
         pools = rationale_parts.section(self.coarse.log, 'Pools of the Plan')
-        self.assertRegex(' '.join(pools.split()), r'Shared Processor Pool 7 \(pool\) Status : Within capacity \(maximum: 4; .*? Measured Utilisation : Median: [\d.]+ cores \| P95: [\d.]+ cores \| '
+        self.assertRegex(' '.join(pools.split()), r'Shared Processor Pool 7 \(pool\) Verdict : .*? Check : Within capacity \(maximum: 4; .*? Measured Utilisation : Median: [\d.]+ cores \| P95: [\d.]+ cores \| '
                                                   r'P99: [\d.]+ cores \| Peak: [\d.]+ cores \| at its maximum in \d+ of the 15-minute intervals on \d days?\.')
         self.assertNotIn('(longest', pools)
         self.assertIn('Resolution: pool observations arrive every 15 minutes.', self.coarse.flat)
@@ -217,7 +217,7 @@ class IntervalEvidenceTest(unittest.TestCase):
                 if 'cutProtection' in v:
                     self.assertEqual(v['cutProtection']['support']['classifiedMinutes'], 0, vm)
                     self.assertEqual(v['cutProtection']['support']['contestedMinutes'], 0, vm)
-        self.assertNotIn('Cut limited', self.mixed.rows['vmA']['Action'])
+        self.assertNotIn('Reduction limited', self.mixed.rows['vmA']['Action'])
         self.assertTrue(all(g.startswith('applied (legacy') for g in self.mixed.gates('vmS')), self.mixed.gates('vmS'))
 
 

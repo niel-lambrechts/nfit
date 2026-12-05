@@ -79,7 +79,7 @@ unlike($seasonal, qr/CPU and Pool Plan/, 'and announces no plan');
     {
         my ($vm, $profile, $tier, $budget, $body, $measure) = @_;
         return "\n$R\nVM Name            : $vm\nVM Tier            : $tier\nVM Planning Profile  : G3\nProfile Processed  : $profile (described)\n"
-             . ($measure ? "Recommendation Path : MEASUREMENT_ONLY\n" : "Dispatch Budget    : $budget\nPool Availability Status : UNKNOWN\n")
+             . ($measure ? "VP Calculation : measurement only (MEASUREMENT_ONLY)\n" : "Dispatch Budget    : $budget\nPool Spare Capacity : not measured\n")
              . "$D\n$body\n$R\n\n";
     };
     my $detail = "PREFIX\n\n$B\n# Rationale for VM: one\n$B\n\nHINT one\n"
@@ -119,7 +119,7 @@ unlike($seasonal, qr/CPU and Pool Plan/, 'and announces no plan');
     # The context: a fact of the LPAR is stated once where every profile agrees, and stays in each header where they differ.
     my ($context_one) = $main =~ /(LPAR context[^\n]*\n(?:  [^\n]*\n)+)\n(?:.*?)BODY one G3/s;
     like($context_one, qr/^  VM Tier\s+: G3$/m, 'context: the tier all profiles of the LPAR state');
-    like($context_one, qr/^  Pool Availability Status\s+: UNKNOWN$/m, 'context: a setting only some blocks state, where those agree');
+    like($context_one, qr/^  Pool Spare Capacity\s+: not measured$/m, 'context: a setting only some blocks state, where those agree');
     unlike($context_one, qr/Dispatch Budget/, 'context: a setting of the profile is never taken into it');
     like($main, qr/Profile Processed : G3 \(described\)\nDispatch Budget   : 60%\n$D\nBODY one G3/, 'context: the header keeps what belongs to the profile');
     my ($context_two) = $main =~ /# Rationale for VM: two.*?(LPAR context[^\n]*\n(?:  [^\n]*\n)+)/s;
@@ -222,11 +222,11 @@ like($summary, qr/CPU and Pool Plan =+ Period : 2026-09-01 to 2026-09-30; model 
 like($summary, qr/Allocation balance : SHORTFALL: the allocations exceed the shared processor capacity of 12 by 0\.50 at the cycle allocation Scope of that check : the allocations \(EC\) of the shared-processor LPARs on the managed system against the shared processor capacity it reports;/,
      'summary: the shared-capacity check, with its scope');
 unlike($summary, qr/can be configured/, 'the plan never says it can be configured');
-like($summary, qr/EC change : raised: 1; reduced: 3; unchanged: 3 \(LPARs; Cycle EC against Current EC\) VP change : added: 1; removed: 1; unchanged: 5 \(LPARs; Cycle VP against Current VP\) For attention : held: 1; for review: 1; not assessed: 2; not applicable: 0 /,
+like($summary, qr/EC change : raised: 1; reduced: 3; unchanged: 3 \(LPARs; Cycle EC against Current EC\) VP change : added: 1; removed: 1; unchanged: 5 \(LPARs; Cycle VP against Current VP\) For attention : 1 LPAR for review before the change; 2 not assessed \(evidence missing\); 1 reduction held back; 0 checks not applicable \(each named in its row\)/,
      'summary: the counts of the records, each beside its name');
 like($summary, qr/Shared Processor Pools : user-defined: 3; within capacity: 1; short: 1; maximum not known: 1; reduction candidates for review: 1 /, 'summary: the pools');
 like($summary, qr/Allocation \(EC\) : Current allocation: 14\.00 \| Cycle allocation: 12\.50 \| Target allocation: 10\.70 \(processing units\)/, 'summary: the entitlement of the LPARs analysed');
-is(scalar(grep { /^  \S.{0,21} : / } UUT::_plan_summary_lines($doc, $footprint, $records)), 11, 'summary: eleven labelled lines, their colons in one column');
+is(scalar(grep { /^  \S.{0,21} : / } UUT::_plan_summary_lines($doc, $footprint, $records)), 10, 'summary: ten labelled lines, their colons in one column');
 my @summary_lines = UUT::_plan_summary_lines($doc, $footprint, $records);
 is(scalar(grep { $_ eq '' } @summary_lines[1 .. $#summary_lines - 1]), 0, 'the summary is one block without an empty line');
 is($summary_lines[-1], '', 'and ends with one');
@@ -308,12 +308,12 @@ is(UUT::_plan_capacity_text({ assessment => 'not assessed: no LPAR of the defaul
     # A capped LPAR: cut protection does not apply to it. Not a gap in the evidence, and counted apart.
     my $capped_doc = { %$doc, members => { %{ $doc->{members} }, capd => { %{ $member->(ent => 1.00, vp => 2, cycle => 0.60, full => 0.60) }, capped => 1 } } };
     my %c = map { ($_->{lpar} => $_) } @{ UUT::_plan_lpar_records($capped_doc) };
-    is_deeply([ $c{capd}{na}, $c{capd}{evidence} ], [ [ 'cut protection (capped LPAR: it cannot borrow from the pool)' ], [] ], 'capped: not applicable, with its cause; nothing "not assessed"');
-    is(UUT::_plan_lpar_status_text($c{capd}), 'reduce entitlement; not applicable: cut protection (capped LPAR: it cannot borrow from the pool)', 'capped: the status says so');
+    is_deeply([ $c{capd}{na}, $c{capd}{evidence} ], [ [ 'reduction protection (capped: never uses CPU above its entitlement)' ], [] ], 'capped: not applicable, with its cause; nothing "not assessed"');
+    is(UUT::_plan_lpar_status_text($c{capd}), 'reduce entitlement; not applicable: reduction protection (capped: never uses CPU above its entitlement)', 'capped: the status says so');
     is_deeply($c{blind}{evidence}, ['cut protection not evaluated for its own target'], 'an uncapped LPAR without a record is still not assessed');
     my $cn = UUT::_plan_counts(UUT::_plan_lpar_records($capped_doc), $footprint);
     is_deeply([ @{$cn}{qw(evidence na)} ], [ 2, 1 ], 'capped: counted as not applicable, apart from what was not assessed');
-    like(flat(UUT::_plan_summary_lines($capped_doc, $footprint, UUT::_plan_lpar_records($capped_doc))), qr/For attention : held: 1; for review: 1; not assessed: 2; not applicable: 1 /, 'and the summary states both counts');
+    like(flat(UUT::_plan_summary_lines($capped_doc, $footprint, UUT::_plan_lpar_records($capped_doc))), qr/For attention : 1 LPAR for review before the change; 2 not assessed \(evidence missing\); 1 reduction held back; 1 check not applicable /, 'and the summary states both counts');
 
     # The LPAR summary: the role once; what the VP count did, in the right direction.
     my $blocks = UUT::_plan_lpar_summary_blocks($doc, $footprint);
@@ -491,11 +491,11 @@ like($attention[3], qr/^  F2\s+-\s+-\s+-\s+-\s+-  not analysed$/, 'and a frame w
     my %map = (a => {}, b => { Presence => { left => 1 } }, c => { CoreResults => { RoleResult => { Source => 'VIOS_PAIR' } } },
                d => { Presence => { left => 1 }, CoreResults => { RoleResult => {} } });
     my $note = join(' ', map { s/^\s+//r } UUT::_cut_population_note(\%map, [qw(a b c d a)]));
-    is($note, 'Population: 4 LPARs whose own-workload target on the planning profile is below the installed entitlement, among them '
+    is($note, 'Population: 4 LPARs whose workload target on the planning profile is below the installed entitlement, among them '
             . '2 LPARs no longer on the frame (historic records, not a current change: b, d) and 1 LPAR whose published pair is set by a role (VIOS pair or PowerHA: c). '
             . 'The plan summary counts the reductions published for the LPARs on the frame (Cycle EC against Current EC); the two counts need not agree.',
        'the population of a count of cuts: each LPAR once, the historic records and the role figures named apart');
-    like(join(' ', UUT::_cut_population_note(\%map, ['a'])), qr/Population: 1 LPAR whose own-workload target on the planning profile is below the installed\s+entitlement\. The plan summary/, 'nothing apart: said plainly');
+    like(join(' ', UUT::_cut_population_note(\%map, ['a'])), qr/Population: 1 LPAR whose workload target on the planning profile is below the installed\s+entitlement\. The plan summary/, 'nothing apart: said plainly');
     is_deeply([ UUT::_cut_population_note(\%map, []) ], [], 'no cut: no note');
 }
 

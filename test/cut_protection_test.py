@@ -128,16 +128,16 @@ class CutProtectionTest(unittest.TestCase):
                 self.assertEqual(on[profile + ' EC'], '2.00', profile)
         self.assertEqual(on['Cycle EC'], '2.00')
         self.assertLess(float(off['Cycle EC']), 2.0)
-        self.assertTrue(on['Action'].startswith('Cut limited to 2.00 (profile %s): busy work reached this level while pool 7 was contested'
+        self.assertTrue(on['Action'].startswith('Reduction limited to 2.00 (the profile alone gives %s): the LPAR used this much while pool 7 was full and other LPARs were busy, in'
                                                        % off['Cycle EC']), on['Action'])
-        self.assertFalse(off['Action'].startswith('Cut limited'))
+        self.assertFalse(off['Action'].startswith('Reduction limited'))
         # The prefix appears exactly where the published planning figure moved: vmB's bound
         # raises some alternatives but leaves its planning entitlement as it was.
         rows_on = {r['VM']: r for r in csv.DictReader(csv_on.splitlines())}
         for r_off in csv.DictReader(csv_off.splitlines()):
             r_on = rows_on[r_off['VM']]
             moved = float(r_on['Cycle EC']) > float(r_off['Cycle EC']) + 0.005
-            self.assertEqual(r_on['Action'].startswith('Cut limited'), moved, r_off['VM'])
+            self.assertEqual(r_on['Action'].startswith('Reduction limited'), moved, r_off['VM'])
 
     def gates(self, *flags):
         shutil.rmtree(self.cache / '.nfit.store' / 'proposals', ignore_errors=True)
@@ -262,9 +262,9 @@ class CutProtectionTest(unittest.TestCase):
         # The measured use of a pool is stated in its block of the plan (v10 B9).
         self.assertIn('\nPools of the Plan\n', log)
         self.assertNotIn('\nPool Use\n', log)
-        self.assertRegex(' '.join(log.split()), r'Shared Processor Pool 7(?: \(\S+\))? Status : .*?\(maximum: 4; .*? Allocation \(EC\) : \d LPARs? \| Current: [\d.]+ \| Cycle: [\d.]+ \| Target: [\d.]+ .*? Measured Utilisation : '
+        self.assertRegex(' '.join(log.split()), r'Shared Processor Pool 7(?: \(\S+\))? Verdict : .*? Check : .*?\(maximum: 4; .*? Allocation \(EC\) : \d LPARs? \| Current: [\d.]+ \| Cycle: [\d.]+ \| Target: [\d.]+ .*? Measured Utilisation : '
                          r'Median: [\d.]+ cores \| P95: [\d.]+ cores \| P99: [\d.]+ cores \| Peak: [\d.]+ cores \| at its maximum for \d+ minutes? on 1 day \(longest \d+\)\. Too seldom to act on\.')
-        self.assertRegex(log, r'Pool 7 \(pool\) was at its maximum of 4 in \d+ minutes on 1 day: too seldom to act on\.')    # with its name (--config)
+        self.assertRegex(log, r'Pool 7 \(pool\) was at its maximum of 4 in \d+ minutes \(\d+% of the time observed\) on 1 day: too\s+seldom to act on\.')    # with its name (--config)
         self.assertNotIn('trial increase of the pool', log + text)
         # Two days: it recurs, and vmA had busy work above its entitlement while it was full.
         self.clear_outputs()
@@ -275,13 +275,13 @@ class CutProtectionTest(unittest.TestCase):
             [p for p in self.outputs('.csv') if '.decisions.' not in p.name][0].read_text(encoding='utf-8').splitlines())}
         flat = ' '.join(log.split())
         self.assertRegex(flat, r'Pool 7 \(pool\): trial increase of the pool maximum from 4 to 5 processing units, then re-measure\. The pool was at '
-                               r'its maximum of 4 in \d+ minutes on 2 days, with busy work above entitlement on 1 LPAR in its profile hours \(vmA\)\. A trial, '
+                               r'its maximum of 4 in \d+ minutes \(\d+% of the time observed\) on 2 days, with busy work above entitlement on 1 LPAR in its profile hours \(vmA\)\. A trial, '
                                r'not a measured requirement\. Check licensing\.')
         self.assertRegex(rows['vmA']['Action'], r"Pool 7 was at its maximum with this LPAR's busy work above its entitlement on \d+ "
                                                        r'minutes? over 2 days: a trial increase of the pool to 5 is recommended\.$')
         for vm in ('vmB', 'vmS', 'vmX'):
             self.assertNotIn('trial increase of the pool', rows[vm]['Action'], vm)
-        self.assertRegex(flat, r'Pool 9(?: \([^)]*\))? was at its maximum of 2 in \d+ minutes on 1 day: too seldom to act on\.')
+        self.assertRegex(flat, r'Pool 9(?: \([^)]*\))? was at its maximum of 2 in \d+ minutes \((?:\d+%|under 1%) of the time observed\) on 1 day: too seldom to act on\.')
         self.assertNotRegex(flat, r'Pool 7(?: \([^)]*\))? was at its maximum in')        # the older observation line gives way
 
     def test_contested_level_floor_and_its_research_record(self):
@@ -346,8 +346,8 @@ class CutProtectionTest(unittest.TestCase):
         self.assertGreater(published, 0)
         row = next(r for r in csv.DictReader(text.splitlines()) if r['VM'] == 'vmA')
         if (profiles[row['Planning Profile']].get('contestedFloor') or {}).get('applied'):
-            self.assertRegex(row['Action'], r'Target raised to \d+\.\d\d: profile-level protection of observed work during pool competition; '
-                                                   r'\d+ observations over 1 day\.')
+            self.assertRegex(row['Action'], r'Target raised to \d+\.\d\d to protect the work observed while its pool was full and other LPARs were busy '
+                                                   r'\(\d+ observations over 1 day\)\.')
         raised = 0
         for name, c in ((p, v['contestedLevel']) for p, v in profiles.items() if 'contestedLevel' in v):
             self.assertEqual(c['sufficient'], c['minutes'] >= 15, name)

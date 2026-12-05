@@ -233,9 +233,13 @@ class WidthEvidenceTest(unittest.TestCase):
             self.assertNotIn(word, block)
 
     def test_the_boundaries_are_stated_once_and_as_provisional(self):
-        self.assertIn('Near a width: consumed at 90% of it or more. Reference: consumed between 0.25 cores and 70% of it. A comparison needs 30 minutes on 2 days', self.section)
-        self.assertIn('These boundaries are provisional.', self.section)
-        self.assertIn('Diagnostic only: no entitlement or VP figure is taken from it or changed by it.', self.section)
+        # The section says what it is and points to the rules; the boundaries stand once, in Terminology (review of 5 December 2026).
+        self.assertIn('It changes no figure and predicts nothing at another VP count', self.section)
+        self.assertIn('Rules and limits: Terminology & Abbreviations (Width evidence).', self.section)
+        terms = re.sub(r'\s+', ' ', self.log)
+        self.assertIn('(consumed at 90% of it or more)', terms)
+        self.assertIn('(consumed between 0.25 cores and 70% of that width). 30 minutes on 2 days are needed for the comparison', terms)
+        self.assertEqual(terms.count('These boundaries are provisional.'), 1)
         self.assertEqual(self.evidence('rose')['rule'], 'width-evidence-1')              # the boundaries are named in the record
 
     def test_the_csv_carries_no_width_evidence_but_the_review_sentence(self):

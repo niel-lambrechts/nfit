@@ -21,7 +21,7 @@ for my $constant (qw($POOL_TRIAL_MIN_MINUTES $POOL_TRIAL_MIN_DAYS))
     $src =~ /^(my \Q$constant\E\s*=.*?;)/m or die "could not extract $constant\n";
     $code .= "$1\n";
 }
-for my $name (qw(_pool_use_findings _pool_use_resolve _pool_use_report _pool_quantile _pool_units_text _evidence_count_text _rationale_wrap))
+for my $name (qw(_share_text _pool_use_findings _pool_use_resolve _pool_use_report _pool_quantile _pool_units_text _evidence_count_text _rationale_wrap))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n\n";
@@ -68,12 +68,12 @@ ok(!exists $found->{0}, 'the default pool is left to the frame check');
 
 my $report = UUT::_pool_use_report(undef, $found, []);
 is(scalar(@{ $report->{Actions} }), 1, 'one action');
-like($report->{Actions}[0], qr/^Pool 7: trial increase of the pool maximum from 4 to 5 processing units, then re-measure\. The pool was at its maximum of 4 in 40 minutes on 3 days, with busy work above entitlement on 2 LPARs in their profile hours \(lpA, lpD\)\. A trial, not a measured requirement\. Check licensing\.$/,
+like($report->{Actions}[0], qr/^Pool 7: trial increase of the pool maximum from 4 to 5 processing units, then re-measure\. The pool was at its maximum of 4 in 40 minutes \(4% of the time observed\) on 3 days, with busy work above entitlement on 2 LPARs in their profile hours \(lpA, lpD\)\. A trial, not a measured requirement\. Check licensing\.$/,
     'the trial is one processing unit, labelled as a trial');
 like($report->{Members}{lpA}, qr/^Pool 7 was at its maximum with this LPAR's busy work above its entitlement on 20 minutes over 2 days: a trial increase of the pool to 5 is recommended\.$/,
     'the pressured LPAR carries the sentence for its action');
 ok(!exists $report->{Members}{lpB}, 'an LPAR that was not pressured carries nothing');
-is(scalar(grep { /^Pool 9 was at its maximum of 2 in 30 minutes on 3 days; no LPAR's busy work was above its entitlement then often enough to act on: no change\. Busy work was above entitlement in those minutes on 1 LPAR \(most: lpC, 3 minutes on 1 day\)\.$/ } @{ $report->{Observed} }), 1,
+is(scalar(grep { /^Pool 9 was at its maximum of 2 in 30 minutes \(6% of the time observed\) on 3 days; no LPAR's busy work was above its entitlement then often enough to act on: no change\. Busy work was above entitlement in those minutes on 1 LPAR \(most: lpC, 3 minutes on 1 day\)\.$/ } @{ $report->{Observed} }), 1,
     'a full pool without recurring pressure is observed, not changed; the few minutes are still stated');
 is_deeply([ map { $_->{vm} } @{ $found->{7}{Seldom} } ], ['lpB'], 'fewer minutes than a trial needs are kept as evidence');
 is(scalar(grep { /^Pool 11 .* too seldom to act on\.$/ } @{ $report->{Observed} }), 1, 'a pool seldom full is observed');
@@ -137,7 +137,7 @@ like(join(' ', split(' ', $buffer)), qr/Pressure on capped LPARs is not evaluate
     open my $fh2, '>', \$text or die;
     my $r = UUT::_pool_use_report($fh2, $coarse, []);
     close $fh2;
-    like($r->{Actions}[0], qr/The pool was at its maximum of 4 in 40 of the 15-minute intervals on 3 days,/, 'the trial counts intervals');
+    like($r->{Actions}[0], qr/The pool was at its maximum of 4 in 40 of the 15-minute intervals \(4% of the time observed\) on 3 days,/, 'the trial counts intervals');
     like($r->{Members}{lpA}, qr/busy work above its entitlement in 20 of the 15-minute intervals over 2 days:/, 'so does the LPAR sentence');
     like($text, qr/40 of the 15-minute intervals on 3 days$/m, 'the table gives no longest run');
     my $flat = join(' ', split(' ', $text));

@@ -131,7 +131,7 @@ $r = pair(target_ent => 0.23, target_vp => 2, step_vp => 1, current_ent => 0.50,
 check('cut stops at the floor of its own VPs', $r, Ent => 0.30, VP => 1, Status => 'STAGED', Binding => [qw(TIER_FLOOR)],
       ReviewVP => 2, TargetEnt => 0.23);
 valid_pair('cut stops at the floor of its own VPs', $r);
-like(UUT::_current_cycle_action_text($r, 0.50, 1, 0), qr/^Reduce entitlement 0\.50 to 0\.30\. Cut limited to 0\.30 by the tier's pool-borrowing limit on 1 VP\./,
+like(UUT::_current_cycle_action_text($r, 0.50, 1, 0), qr/^Reduce entitlement 0\.50 to 0\.30\. Reduction limited to 0\.30 by the tier's pool-borrowing limit on 1 VP\./,
      'the action states where the cut stops and why');
 $r = pair(target_ent => 0.23, target_vp => 2, step_vp => 1, current_ent => 0.25, current_vp => 1, tier_floor => sub { 1.00 });
 check('a floor above installed holds the cut', $r, Ent => 0.25, VP => 1, Binding => [qw(TIER_FLOOR)]);
@@ -339,7 +339,7 @@ is($lbad, 0, "limit sweep: $lsweeps pairs valid within every limit") or diag(joi
 
     my %other = (a => 'No change. Hold the cut to 0.40: 15-minute data cannot assess brief pool competition. Obtain finer evidence or authorise a monitored trial.');
     is(scalar(keys %{ UUT::_coarse_review_advisories($pool->(), \%other, 0) }), 0, 'strict: a held cut carries no review advisory');
-    %other = (a => "Reduce entitlement from 1.00 to 0.80. Cut limited to 0.80 (profile 0.40): busy demand and pressure in pool 7 observed in 3 of the 15-minute intervals over 2 days; overlap within the interval is unknown. $note");
+    %other = (a => "Reduce entitlement from 1.00 to 0.80. Reduction limited to 0.80 (the profile alone gives 0.40): busy demand and a full pool 7 were observed in 3 of the 15-minute intervals over 2 days; whether they overlapped within the interval is not known. $note");
     is(scalar(keys %{ UUT::_coarse_review_advisories($pool->(), \%other, 0) }), 0, 'measured competition already reported: not duplicated');
     %other = (a => 'Reduce entitlement from 1.00 to 0.40.');
     is(scalar(keys %{ UUT::_coarse_review_advisories($pool->(), \%other, 0) }), 0, 'fine evidence: no advisory');

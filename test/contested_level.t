@@ -117,10 +117,10 @@ is((UUT::_contested_level($flat->(14, 1, 2), 0.85, 99))[0], (UUT::_contested_lev
 
     # The planner sentence states a percentile's support, not that each observation reached the level.
     is(UUT2::_contested_floor_text({ %$floor, applied => 1 }, 2.35),
-       'Target raised to 2.35: profile-level protection of observed work during pool competition; 100 observations over 5 days.', 'action sentence at one minute');
+       'Target raised to 2.35 to protect the work observed while its pool was full and other LPARs were busy (100 observations over 5 days).', 'action sentence at one minute');
     is(UUT2::_contested_floor_text({ %$floor, applied => 0 }, 2.35), '', 'a floor that did not raise the target says nothing');
     is(UUT2::_contested_floor_text({ %$floor, applied => 1, cadenceMinutes => 15, observations => 20 }, 2.35),
-       'Target raised to 2.35: profile-level protection of observed work during pool competition; 20 of the 15-minute intervals over 5 days '
+       'Target raised to 2.35 to protect the work observed while its pool was full and other LPARs were busy (20 of the 15-minute intervals over 5 days) '
        . '(15-minute data: the rule is validated on one-minute data only).', 'coarse data: counted in intervals, and not presented as equally validated');
 }
 

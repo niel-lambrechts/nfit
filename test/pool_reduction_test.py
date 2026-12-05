@@ -211,7 +211,7 @@ class PoolReductionTest(unittest.TestCase):
         c, e = self.candidates()[23], self.evidence()[23]
         self.assertEqual((e['daysObserved'], e['worstDayCoverage']), (29, 0))
         self.assertEqual((c['verdict'], [r['code'] for r in c['reasons']]), ('withheld', ['coverage', 'dayCoverage']))
-        self.assertIn('not sufficient for a reduction decision', self.flat())
+        self.assertIn('The reason above prevents a reduction being offered.', self.flat())
 
     def test_a_member_vp_change_in_the_period_is_not_offered(self):
         c, e = self.candidates()[24], self.evidence()[24]
