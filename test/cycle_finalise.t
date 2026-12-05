@@ -38,7 +38,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
                      _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_group_totals _cycle_group_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
-                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _pool_verdict _pool_use_cells _pool_use_record
+                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _pool_verdict _pool_use_cells _pool_use_record _cycle_estate_headline
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold
@@ -361,7 +361,7 @@ is(scalar(Text::ParseWords::parse_line(',', 0, $frames->[1])), scalar(@frame_hea
                 { model => 'state-based', frame => 'FC', state => 'final', footprint => $fc });
     my $t = UUT::_cycle_group_totals(\@rows);
     is_deeply($t->{groups}[0], { name => 'DC1', frames => 3, counted => 2, final => 1, lpars => 3, Installed => 6, CurrentCycle => 5.15, Full => 4.4,
-                                 reduced => -1.25, raised => 0.4, net => -0.85, vpNet => -2 }, 'group subtotal: allocations and their changes added; its coverage counted');
+                                 reduced => -1.25, raised => 0.4, net => -0.85, vpNet => -2, vpTargetNet => -2 }, 'group subtotal: allocations and their changes added; its coverage counted');
     is_deeply([ $t->{groups}[1]{name}, $t->{groups}[1]{Installed}, $t->{groups}[1]{net}, $t->{groups}[1]{vpNet} ], [ undef, 0.5, 0.3, 1 ], 'a managed system without a group stands apart');
     foreach my $field (qw(frames counted final lpars Installed CurrentCycle Full reduced raised net vpNet))
     {
@@ -376,6 +376,34 @@ is(scalar(Text::ParseWords::parse_line(',', 0, $frames->[1])), scalar(@frame_hea
     like($g =~ s/\s+/ /gr, qr/A subtotal adds allocations and their changes only: it is not a capacity statement\. Balances, shortfalls, prerequisites and measured utilisation stay with their managed systems \(2\.1\): a balance on one cannot cover a shortfall on another, and measured peaks of managed systems are not added/,
          'and what a subtotal is not');
     like($gf->[1], qr/^"C1","[^"]+","DC1","",/, 'frame file: the group of the managed system, before its name (none set here)');
+    # The headline of the estate plan (review of 5 December 2026): the change from today, how it is made up, and what stands
+    # before it; the same totals as the group table.
+    my @head = UUT::_cycle_estate_headline(\@rows);
+    my $h = join("\n", @head);
+    like($h =~ s/\s+/ /gr, qr/^ The plan would reduce CPU entitlement across the estate by 8\.5% this cycle, from 6\.50 to 5\.95 processing units\. At full target, entitlement would fall to 5\.20 units, 20\.0% below today's allocation\./,
+         'the headline: this cycle and the full target against today');
+    like($h, qr/^  This cycle         -0\.55 units      -1 VPs          0 units$/m, 'the table: entitlement, VPs and pool limits this cycle');
+    like($h, qr/^  At full target     -1\.30 units      -1 VPs          0 units$/m, 'and at the full target');
+    like($h =~ s/\s+/ /gr, qr/releases 1\.25 processing units of entitlement .* allocates 0\.70 more to higher-demand workloads, yielding a net reduction of 0\.55 units\./,
+         'how the net change is made up (the estate total of the group table)');
+    is(sprintf('%.2f', $t->{estate}{reduced} + $t->{estate}{raised}), sprintf('%.2f', $t->{estate}{net}), 'released plus allocated is the net change');
+    like($h =~ s/\s+/ /gr, qr/No pool limit changes this cycle\./, 'no pool adjustment: said plainly');
+    like($h, qr/^Capacity requiring attention\n  2 managed systems are not final in this cycle\.$/m, 'what stands before the plan: frames not final');
+    ok(index($g, 'The plan would reduce') > index($g, '1.1 Estate Summary') && index($g, 'The plan would reduce') < index($g, 'Allocation by group'),
+       'the headline opens 1.1, before the tables');
+    ok(!(grep { length($_) > 110 } @head), 'within the line width');
+    # With pool verdicts and a frame short of shared capacity.
+    my $fp = { %$fa, uncommitted => { Installed => 1, CurrentCycle => -5.67, Full => -5.39 },
+               pools => [ { Pool => 0, Default => 1 },
+                          { Pool => 6, Maximum => 10, MinCurrentCycle => 12, MinFull => 12, CurrentCycle => 11.64, Full => 11.64 },              # raise +2 this cycle
+                          { Pool => 7, Maximum => 8, MinCurrentCycle => 7, MinFull => 9, CurrentCycle => 6.5, Full => 8.5 },                   # raise +1 at target
+                          { Pool => 8, Maximum => 4, MinCurrentCycle => 2, MinFull => 2, Use => { trial => { from => 4, to => 5, lpars => ['x'] } } },  # trial +1
+                          { Pool => 9, Maximum => 70, MinCurrentCycle => 5, MinFull => 2, Reduction => { verdict => 'candidate', candidate => 18, setBy => 'workload' } } ] };
+    my $ph = join(' ', UUT::_cycle_estate_headline([ { model => 'state-based', frame => 'FA', state => 'final', footprint => $fp } ])) =~ s/\s+/ /gr;
+    like($ph, qr/This cycle -0\.10 units -2 VPs -49 units At full target -0\.60 units -\d+ VPs -48 units/, 'pool limits: raises this cycle (needed now and trials) and at target, less the candidates');
+    like($ph, qr/Pool adjustments this cycle raise limits by 3 units across 2 pools and reduce limits by 52 units across 1 pool, as conditional candidates\. Review the licensing impact pool by pool/,
+         'the pool adjustments, the reductions stated as conditional');
+    like($ph, qr/Capacity requiring attention One managed system has insufficient shared processor capacity for its plan\./, 'a frame short of shared capacity');
     # A frame that clocks in later: the same calculation gives the refreshed subtotal and coverage.
     my $later = UUT::_cycle_group_totals([ @rows[0, 1], { model => 'state-based', frame => 'FD', state => 'final', group => 'DC1', footprint => $fc }, $rows[3] ]);
     is_deeply([ @{ $later->{groups}[0] }{qw(counted frames final Installed)} ], [ 3, 3, 2, 6.5 ], 'a later finalisation with one more frame: subtotal and coverage follow');
