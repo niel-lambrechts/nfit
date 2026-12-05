@@ -1,0 +1,244 @@
+#!/bin/bash
+# ==============================================================================
+# NAME     : scripts/run-nfit-cycle-parallel
+# PURPOSE  : Run one planning cycle over staged managed systems, several at a
+#            time: the standard analysis of each system into one cycle, then one
+#            finalisation. Optionally, after the finalisation and again several
+#            systems at a time: the history update, the seasonal enrichment and
+#            nfit-forecast for each system (in that order within a system).
+#
+#            A system already registered in the cycle for the model is skipped,
+#            so an interrupted run is continued by giving the same command. The
+#            cycle refuses a changed program or configuration: keep nfit,
+#            nfit-profile, etc/ and the --config file as they are from the first
+#            analysis to the last finalisation.
+#
+#            The terminal shows counts and positions only ("3 of 10"), never the
+#            name of a managed system: the names, and each run's full output,
+#            are in the log directory (<cycle>.logs, private). The engine's
+#            results cache lives with the staged data and is reused whatever the
+#            cycle; NFIT_STAGE_TIMINGS=1 is set so that the summary can count
+#            its hits.
+# USAGE    : scripts/run-nfit-cycle-parallel --stage DIR --cycle DIR
+#                [--config CSV] [--jobs N] [--model hybrid|state|windowed]
+#                [--systems "NAME NAME ..."] [--verify-repeat]
+#                [--update-history] [--seasonal] [--forecast EVENT]
+#                [--redact OUTDIR]
+#            --stage    directory holding one staged directory a managed system
+#            --cycle    planning cycle directory (created when new)
+#            --jobs     systems analysed at the same time (default 3)
+#            --model    hybrid (--decay-over-states, default), state (no flag)
+#                       or windowed (--enable-windowed-decay)
+#            --systems  only these staged directory names (default: all)
+#            --verify-repeat   finalise a second time and check that the cycle
+#                       files are unchanged (cycle-status.txt states the time
+#                       the finalisation took and is compared without it)
+#            --update-history  nfit-profile --update-history for each system
+#            --seasonal        nfit-profile --seasonal --seasonal-scope all
+#            --forecast EVENT  nfit-forecast --apply-seasonality EVENT
+#                       (NFIT_FORECAST_CMD, default ./nfit-forecast; the Python
+#                       of ~/.venvs/nfit-forecast is put first on PATH if there)
+#            --redact OUTDIR   dev/nfit-redact-cycle of the cycle into OUTDIR
+# EXIT     : 0 when every step succeeded; 1 otherwise (the failed steps are
+#            counted on the terminal and named in <cycle>.logs/failed.txt).
+# ==============================================================================
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PROFILE_CMD="${NFIT_PROFILE_CMD:-$ROOT/nfit-profile}"
+FORECAST_CMD="${NFIT_FORECAST_CMD:-$ROOT/nfit-forecast}"
+
+STAGE='' CYCLE='' CONFIG='' JOBS=3 MODEL='hybrid' SYSTEMS='' REDACT='' FORECAST_EVENT=''
+VERIFY=0 HISTORY=0 SEASONAL=0
+
+usage()
+{
+    sed -n '/^# USAGE/,/^# EXIT/p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --stage)          STAGE="${2:-}"; shift 2 ;;
+        --cycle)          CYCLE="${2:-}"; shift 2 ;;
+        --config)         CONFIG="${2:-}"; shift 2 ;;
+        --jobs)           JOBS="${2:-}"; shift 2 ;;
+        --model)          MODEL="${2:-}"; shift 2 ;;
+        --systems)        SYSTEMS="${2:-}"; shift 2 ;;
+        --forecast)       FORECAST_EVENT="${2:-}"; shift 2 ;;
+        --redact)         REDACT="${2:-}"; shift 2 ;;
+        --verify-repeat)  VERIFY=1; shift ;;
+        --update-history) HISTORY=1; shift ;;
+        --seasonal)       SEASONAL=1; shift ;;
+        *)                usage ;;
+    esac
+done
+
+[ -n "$STAGE" ] && [ -d "$STAGE" ] || { echo "--stage: not a directory" >&2; usage; }
+[ -n "$CYCLE" ] || usage
+case "$JOBS" in ''|*[!0-9]*|0) echo "--jobs: a whole number of 1 or more" >&2; exit 2 ;; esac
+[ -z "$CONFIG" ] || [ -f "$CONFIG" ] || { echo "--config: file not found" >&2; exit 2; }
+
+case "$MODEL" in
+    hybrid)   MODEL_FLAGS='--decay-over-states';      MODEL_NAME='hybrid-state-decay' ;;
+    state)    MODEL_FLAGS='';                         MODEL_NAME='state-based' ;;
+    windowed) MODEL_FLAGS='--enable-windowed-decay';  MODEL_NAME='windowed-decay' ;;
+    *)        echo "--model: hybrid, state or windowed" >&2; exit 2 ;;
+esac
+
+STAGE="$(cd "$STAGE" && pwd)"
+LOGS="$CYCLE.logs"
+mkdir -p "$LOGS" || exit 1
+FAILED="$LOGS/failed.txt"
+: > "$FAILED"
+
+say() { echo "[$(date '+%H:%M:%S')] $*"; }
+
+# The staged directories to run: those named, or every directory under --stage.
+NAMES=()
+if [ -n "$SYSTEMS" ]; then
+    for name in $SYSTEMS; do
+        [ -d "$STAGE/$name" ] && NAMES+=("$name") || echo "$name: not staged under --stage" >> "$FAILED"
+    done
+else
+    for dir in "$STAGE"/*/; do
+        [ -d "$dir" ] && NAMES+=("$(basename "$dir")")
+    done
+fi
+TOTAL=${#NAMES[@]}
+[ "$TOTAL" -gt 0 ] || { echo "no staged managed system to run" >&2; exit 1; }
+
+# Wait until fewer than --jobs background jobs are running (portable: no 'wait -n').
+throttle()
+{
+    while [ "$(jobs -rp | wc -l | tr -d ' ')" -ge "$JOBS" ]; do
+        sleep 2
+    done
+}
+
+# One step of one system: its output to the system's log, its failure to failed.txt.
+#   $1 position   $2 staged name   $3 step label   $4... the command
+step()
+{
+    local position="$1" name="$2" label="$3"
+    shift 3
+    local began=$SECONDS
+    if "$@" >> "$LOGS/$name.$label.out" 2>&1; then
+        say "  $label $position of $TOTAL done in $((SECONDS - began)) s"
+        return 0
+    fi
+    echo "$name: $label failed (see $name.$label.out)" >> "$FAILED"
+    say "  $label $position of $TOTAL FAILED (named in the log directory)"
+    return 1
+}
+
+# ------------------------------------------------------------------------------
+# 1. The standard analyses, into one cycle
+# ------------------------------------------------------------------------------
+SECONDS=0
+say "Planning cycle: $TOTAL managed system(s), model $MODEL_NAME, $JOBS at a time"
+position=0 skipped=0
+for name in "${NAMES[@]}"; do
+    position=$((position + 1))
+    if [ -e "$CYCLE/runs/$name.$MODEL_NAME.json" ]; then
+        skipped=$((skipped + 1))
+        continue
+    fi
+    throttle
+    # shellcheck disable=SC2086
+    NFIT_STAGE_TIMINGS=1 step "$position" "$name" analysis \
+        "$PROFILE_CMD" --runq-perc-behavior=match --enddate-clamp last-complete-month-end \
+        ${CONFIG:+--config "$CONFIG"} $MODEL_FLAGS --cycle "$CYCLE" --nmondir "$STAGE/$name" &
+done
+wait
+ANALYSIS_SECONDS=$SECONDS
+[ "$skipped" -eq 0 ] || say "  $skipped already in the cycle: not analysed again"
+hits=$(cat "$LOGS"/*.analysis.out 2>/dev/null | grep -c 'engine results cache hit')
+misses=$(cat "$LOGS"/*.analysis.out 2>/dev/null | grep -c 'engine results cache miss')
+say "Analyses: $ANALYSIS_SECONDS s; engine results cache: $hits hit, $misses miss"
+
+# ------------------------------------------------------------------------------
+# 2. Finalisation (once; a second time with --verify-repeat)
+# ------------------------------------------------------------------------------
+cycle_digest()
+{
+    # cycle-status.txt states how long the finalisation took: compared without that line.
+    for file in "$CYCLE"/cycle-*; do
+        [ -f "$file" ] || continue
+        printf '%s %s\n' "$(grep -v '^  Finalised in ' "$file" | shasum -a 256 | cut -d' ' -f1)" "$(basename "$file")"
+    done
+}
+
+status=0
+if [ -s "$FAILED" ]; then
+    say "Not finalised: $(wc -l < "$FAILED" | tr -d ' ') step(s) failed"
+    status=1
+else
+    if "$PROFILE_CMD" --finalise-cycle "$CYCLE" > "$LOGS/finalise.out" 2>&1; then
+        grep -E '^Planning cycle|^  (Frames analysed|Analysis end|Finalised in)|: [0-9]+ frames? ' "$LOGS/finalise.out"
+        if [ "$VERIFY" -eq 1 ]; then
+            first="$(cycle_digest)"
+            if "$PROFILE_CMD" --finalise-cycle "$CYCLE" > "$LOGS/finalise-repeat.out" 2>&1 && [ "$first" = "$(cycle_digest)" ]; then
+                say "Second finalisation: cycle files unchanged"
+            else
+                say "Second finalisation: FAILED or cycle files changed (see finalise-repeat.out)"
+                status=1
+            fi
+        fi
+    else
+        say "Finalisation FAILED (see finalise.out in the log directory)"
+        tail -n 3 "$LOGS/finalise.out"
+        status=1
+    fi
+fi
+
+# ------------------------------------------------------------------------------
+# 3. History, seasonal enrichment and nfit-forecast: after the cycle, a system at
+#    a time in that order, several systems together. They write the history of
+#    their own system only.
+# ------------------------------------------------------------------------------
+after_cycle()
+{
+    local position="$1" name="$2"
+    if [ "$HISTORY" -eq 1 ]; then
+        step "$position" "$name" history "$PROFILE_CMD" --nmondir "$STAGE/$name" \
+            --enddate-clamp last-complete-month-end --update-history || return 1
+    fi
+    if [ "$SEASONAL" -eq 1 ]; then
+        step "$position" "$name" seasonal "$PROFILE_CMD" --nmondir "$STAGE/$name" ${CONFIG:+--config "$CONFIG"} \
+            --runq-perc-behavior=match --enddate-clamp last-complete-month-end --seasonal --seasonal-scope all || return 1
+    fi
+    if [ -n "$FORECAST_EVENT" ]; then
+        step "$position" "$name" forecast "$FORECAST_CMD" --nmondir "$STAGE/$name" \
+            --apply-seasonality "$FORECAST_EVENT" || return 1
+    fi
+    return 0
+}
+
+if [ "$HISTORY" -eq 1 ] || [ "$SEASONAL" -eq 1 ] || [ -n "$FORECAST_EVENT" ]; then
+    [ -d "$HOME/.venvs/nfit-forecast/bin" ] && PATH="$HOME/.venvs/nfit-forecast/bin:$PATH"
+    began=$SECONDS
+    say "After the cycle:$([ "$HISTORY" -eq 1 ] && echo ' history')$([ "$SEASONAL" -eq 1 ] && echo ' seasonal')${FORECAST_EVENT:+ forecast ($FORECAST_EVENT)}"
+    position=0
+    for name in "${NAMES[@]}"; do
+        position=$((position + 1))
+        throttle
+        after_cycle "$position" "$name" &
+    done
+    wait
+    say "After the cycle: $((SECONDS - began)) s"
+fi
+
+# ------------------------------------------------------------------------------
+# 4. A redacted copy for review
+# ------------------------------------------------------------------------------
+if [ -n "$REDACT" ] && [ "$status" -eq 0 ]; then
+    "$ROOT/dev/nfit-redact-cycle" "$CYCLE" ${CONFIG:+--vm-config "$CONFIG"} --out "$REDACT" | tail -n 1
+fi
+
+if [ -s "$FAILED" ]; then
+    say "$(wc -l < "$FAILED" | tr -d ' ') step(s) failed: named in the log directory (failed.txt)"
+    status=1
+fi
+say "Total: $SECONDS s"
+exit $status
