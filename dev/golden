@@ -91,6 +91,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -671,6 +672,24 @@ def figure_rows(csv_text: str) -> dict:
             if planning and name in col and col[name] < len(record):
                 row['ownVP'] = _number(record[col[name]])
                 break
+        # The v9 layout (nFit 9.26.219.0 and the v10 development builds before step 2b): no Planning Profile
+        # column; TIER names the profile family (G3 -> G3-95W15), and NFIT - ENT was an Excel formula left blank in
+        # the CSV: CEILING of the planning profile's figure to 0.05, a PowerHA standby from its peer in the workbook.
+        # The figure the planner applied is rebuilt from the same cells; a standby's cannot be (not verifiable).
+        if not planning and 'TIER' in col and col['TIER'] < len(record):
+            family = record[col['TIER']].strip()
+            planning = next((h for h in header if family and h.startswith(family + '-') and h + '_rVCPU' in col), '')
+            if planning:
+                row['planning'] = planning
+                row['ownEC'] = _number(record[col[planning]])
+                row['ownVP'] = _number(record[col[planning + '_rVCPU']]) if col[planning + '_rVCPU'] < len(record) else None
+                standby = 'SystemType' in col and 'PowerHA Standby' in (record[col['SystemType']] or '')
+                if row['cycleEC'] is None and row['ownEC'] is not None and not standby:
+                    row['cycleEC'] = round(math.ceil(round(row['ownEC'] / 0.05, 6)) * 0.05, 2)
+                tactical = planning + '_rVCPU_Tactical'
+                if row['cycleVP'] is None and tactical in col and col[tactical] < len(record):
+                    row['cycleVP'] = _number(record[col[tactical]])
+                row['v9'] = True
         rows[vm] = row
     return rows
 
@@ -1112,6 +1131,48 @@ def write_unexplained(f: dict, base_log: str, cur_log: str, system: str, run: st
     return written
 
 
+def write_figure_table(base_csv: str, cur_csv: str, f: dict, cur_log: str, system: str, run: str, data_root, compare_id: str) -> str:
+    """Every LPAR of one run, baseline against current, as a CSV for analysis (--table): the figures, the decisions, the
+    rules named for a material row, and the pool-borrowing state of the current planning profile as its rationale
+    states it. Written through dev/nfit-redact to tmp/golden-figures/<compare>/ and audited (removed on a hit)."""
+    import csv
+    import io
+    base, cur = figure_rows(base_csv), figure_rows(cur_csv)
+    material = {m['vm']: m for m in f['material']}
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator='\n')
+    quantities = ('installedEC', 'installedVP', 'cycleEC', 'cycleVP', 'targetEC', 'targetVP', 'ownEC', 'ownVP')
+    w.writerow(['system', 'run', 'vm', 'role', 'planning'] + [f'base_{q}' for q in quantities] + [f'cur_{q}' for q in quantities]
+               + ['base_decision', 'cur_decision', 'material', 'explained', 'rules', 'borrowing', 'action'])
+    for vm in sorted(set(base) | set(cur)):
+        b, c = base.get(vm, {}), cur.get(vm, {})
+        detail = lpar_detail(cur_log, vm) if (cur_log and c) else ''
+        m = re.search(r'Pool-borrowing rule\s*:\s*([^\n]+)', detail)
+        mat = material.get(vm)
+        w.writerow([system, run, vm, c.get('role') or '', c.get('planning') or b.get('planning') or '']
+                   + [b.get(q) for q in quantities] + [c.get(q) for q in quantities]
+                   + [planner_decision(b)['decision'] if b else 'absent', planner_decision(c)['decision'] if c else 'absent',
+                      int(bool(mat)), int(bool(mat and mat['explained'])), '; '.join(mat['rules']) if mat else '',
+                      (m.group(1).strip() if m else ''), c.get('action') or ''])
+    cmd = [str(REPO / 'dev' / 'nfit-redact'), '--secret-file', str(REPO / '.private' / 'redact.secret')]
+    if data_root is not None:
+        cmd += ['--extra-root', str(data_root)]
+    red = subprocess.run(cmd, input=buf.getvalue(), capture_output=True, text=True)
+    if red.returncode != 0 or not red.stdout.strip():
+        return ''
+    target_dir = REPO / 'tmp' / 'golden-figures' / (compare_id or 'latest')
+    target_dir.mkdir(parents=True, exist_ok=True)
+    sysname = red.stdout.splitlines()[1].split(',', 1)[0] if len(red.stdout.splitlines()) > 1 else 'system'
+    path = target_dir / f'{run}-{re.sub(r"[^A-Za-z0-9_.-]", "_", sysname)}.csv'
+    path.write_text(red.stdout, encoding='utf-8')
+    audit = subprocess.run(cmd + ['--audit', str(path)], capture_output=True, text=True)
+    hits = re.search(r'total hits:\s*(\d+)', audit.stdout)
+    if audit.returncode != 0 or not hits or int(hits.group(1)):
+        path.unlink()
+        return ''
+    return str(path.relative_to(REPO))
+
+
 def baseline_verification(out, dest: Path, meta: dict, stage_dir: Path, systems) -> None:
     """What the baseline can and cannot verify about the inputs of a compare."""
     source = meta.get('source') or {}
@@ -1412,6 +1473,10 @@ def cmd_compare(a, out: RedactedOut) -> int:
                             + (f"; NOT confirmed: {', '.join(h['unconfirmed'])}" if h['unconfirmed'] else ''))
                 for path in write_unexplained(f, base_log, res['outputs'].get('log', ''), system, run, stage_dir.parent, compare_id):
                     out.say(f'      rationale of the unexplained row, baseline and current: {path}')
+                if a.table:
+                    path = write_figure_table(stored_output(dest, system, run, 'csv') or '', res['outputs'].get('csv', ''), f,
+                                              res['outputs'].get('log', ''), system, run, stage_dir.parent, compare_id)
+                    out.say(f'      figure table: {path or "NOT WRITTEN (privacy filter or audit)"}')
                 continue
             changed = []
             for kind in sorted(set(digests) | set(res['outputs'])):
@@ -1580,6 +1645,8 @@ def main() -> int:
     k.add_argument('--listed', type=int, default=20, help='Lines listed per output with --classify (0: all)')
     k.add_argument('--profile-args', default=None,
                    help="Extra nfit-profile options (default: the baseline's own; --profile-args= for none)")
+    k.add_argument('--table', action='store_true',
+                   help='With --figures: write every LPAR, baseline against current, to tmp/golden-figures/<compare>/ (redacted)')
     k.add_argument('--figures', action='store_true',
                    help='Compare what the planner is told, row by row (published EC/VP and the decision), with the rules at work')
     k.add_argument('--classify', action='store_true',

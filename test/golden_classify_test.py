@@ -86,6 +86,23 @@ class FigureCompare(unittest.TestCase):
                          (1.8, 3, None, 1.8, None), 'the old layout publishes no Target EC and no target VPs')
         self.assertEqual((new['a']['cycleEC'], new['a']['targetVP'], new['a']['ownEC'], new['a']['ownVP']), (1.8, 3, 1.8, 3))
 
+    def test_the_v9_layout_is_read_as_the_planner_applied_it(self):
+        # The v9 CSV: no Planning Profile column, TIER names the family, NFIT - ENT left blank for its Excel formula
+        # (CEILING of the planning profile to 0.05); the cycle VPs are the planning profile's tactical count.
+        golden = _load_golden()
+        v9 = ('VM,TIER,SystemType,Current - ENT,Current - VCPU,G3-95W15,G3-95W15_rVCPU,G3-95W15_rVCPU_Tactical,'
+              'O1-99W5,O1-99W5_rVCPU,O1-99W5_rVCPU_Tactical,NFIT - ENT,VM_Comments\n'
+              'a,G3,,1.00,4,0.62,2,3,0.90,2,3,,\n'
+              'b,O1,PowerHA Standby,1.00,2,0.30,1,1,0.21,1,1,,\n'
+              'c,O1,,0.50,1,0.70,1,1,0.80,1,1,,\n')
+        rows = golden.figure_rows(v9)
+        self.assertEqual((rows['a']['planning'], rows['a']['ownEC'], rows['a']['cycleEC'], rows['a']['cycleVP'], rows['a']['ownVP']),
+                         ('G3-95W15', 0.62, 0.65, 3, 2))
+        self.assertEqual(golden.planner_decision(rows['a'])['decision'], 'reduce')
+        self.assertIsNone(rows['b']['cycleEC'], "a standby's figure came from its peer in the workbook: not verifiable")
+        self.assertEqual((rows['c']['planning'], rows['c']['cycleEC']), ('O1-99W5', 0.8))
+        self.assertEqual(golden.planner_decision(rows['c'])['decision'], 'raise')
+
     def test_the_decision_is_read_from_the_figures(self):
         golden = _load_golden()
         rows = golden.figure_rows(self.NEW)
