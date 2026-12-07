@@ -186,18 +186,18 @@ class PlanningCycleAcceptanceTests(unittest.TestCase):
             self.assertEqual(len(re.findall(r'\[ok\] frame sys_[0-9a-f]{6}: %s' % re.escape(check), report)), 2, check)   # the two frames
         self.assertIn('Result: all checks passed', run.stdout)
 
-    def test_a_fixed_figure_that_cannot_carry_the_workloads_vps_is_reported_as_not_applied(self):
-        # 0.05 carries one VP and the workload needs two: not applied, and the node keeps its ordinary recommendation.
+    def test_a_fixed_figure_that_cannot_carry_the_workloads_vps_is_raised_to_the_minimum_for_them(self):
+        # 0.05 carries one VP and the workload needs two: raised to 0.10, the minimum entitlement for that width (v10 R5).
         # The same run asks for independent VIOS sizing on both frames (one stanza carries both settings on the standby's frame).
         run = self.tool(self.standby, self.primary, '--enddate', self.last, '--standby-fixed', self.standby + '=0.05',
                         '--vios-sizing', self.standby + '=independent', '--vios-sizing', self.primary + '=independent')
         self.assertEqual(run.returncode, 0, run.stdout[-3000:] + run.stderr[-800:])
         self.assertRegex(run.stdout, r'vios_sizing = independent for frame %s, in the work tree copy of nfit\.vms\.cfg only\.' % self.primary)
         self.assertRegex(run.stdout, r'VIOS sizing \(saved plans, final; CSV\):\s+Frame sys_[0-9a-f]{6}: no VIOS in the saved plan\.')
-        self.assertRegex(run.stdout, r'\[ok\] frame %s: standbys under the fixed standby entitlement 0\.05 asked for this run: 1 \(applied to 0, not applied to 1\)' % self.standby)
-        self.assertIn("Sizing decision: fixed standby entitlement not applied (width); the recommendation follows this node's workload", run.stdout)
-        self.assertRegex(run.stdout, r'\[ok\] vm_[0-9a-f]{6}: fixed figure not applied \(width: its own workload needs 2 VPs and 0\.05 carries at most 1 '
-                                     r'\(0\.05 processors per VP\)\); the recommendation \S+ on \d VPs? follows its workload \(installed 1\.50 / 4\)')
+        self.assertRegex(run.stdout, r'\[ok\] frame %s: standbys under the fixed standby entitlement 0\.05 asked for this run: 1 \(applied to 1, not applied to 0\)' % self.standby)
+        self.assertIn('Sizing decision: fixed standby entitlement applied, raised to 0.10, the minimum entitlement for its VP width', run.stdout)
+        self.assertRegex(run.stdout, r'\[ok\] vm_[0-9a-f]{6}: set to 0\.10 on 2 VPs, the minimum entitlement for that width \(fixed 0\.05; installed 1\.50 / 4\)')
+        self.assertRegex(run.stdout, r'\[ok\] vm_[0-9a-f]{6}: the raise to 0\.10 is flagged and stated in the action')
         self.assertIn('Result: all checks passed', run.stdout)
 
     def test_a_frame_outside_the_run_is_refused_for_a_fixed_entitlement(self):

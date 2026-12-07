@@ -18,7 +18,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_resolve_current_cycle_pair _ceil_ratio _current_cycle_action_text _policy_source_text
-                 _ha_standby_policy _ha_sizing_plan _ha_fixed_standby_resolve _ha_fixed_standby_action _ha_fixed_not_applied_text
+                 _ha_standby_policy _ha_sizing_plan _ha_fixed_standby_resolve _ha_fixed_standby_action _ha_fixed_not_applied_text _ha_fixed_raised_text
     _ha_role_rules _ha_sustained_workload _ha_day_text _ha_workload_text _ha_workload_veto_text))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -110,15 +110,23 @@ is_deeply([ $r->{Applied}, $r->{Pair}{Ent}, $r->{Pair}{VP}, $r->{Limited} ], [1,
           'a caution: the VPs take the permitted step; the fixed figure is set where that step can carry it');
 $r = $fx->(own_vp => 1, step_vp => 3, current_ent => 1.50, current_vp => 4, safety_state => undef);
 is_deeply([ $r->{Applied}, $r->{Kind} ], [0, 'safety'], 'no safety verdict is not a clear one');
-# The workload's own width is never undercut, and the fixed figure is never raised.
+# The workload's own width is never undercut. Where it needs more VPs than the fixed figure carries, the
+# figure is raised to the minimum entitlement for that width (v10 R5), never lowered.
 $r = $fx->(own_vp => 3, step_vp => 5, current_ent => 3.00, current_vp => 6);
-is_deeply([ $r->{Applied}, $r->{Kind}, $r->{Width} ], [0, 'width', 3], 'credible peaks or run queue needing 3 VPs: 0.10 carries 2, so the fixed figure is not applied');
-is($r->{Cause}, 'its own workload needs 3 VPs and 0.10 carries at most 2 (0.05 processors per VP)', 'the cause is the measured width');
-ok(!defined $r->{Pair}, 'no pair is made up: the caller keeps the node\'s ordinary pair');
+is_deeply([ $r->{Applied}, $r->{Pair}{Ent}, $r->{Pair}{VP}, $r->{TargetEnt}, $r->{Width} ], [1, 0.15, 3, 0.15, 3],
+          'credible peaks or run queue needing 3 VPs: 0.10 carries 2, so 0.15 on 3 VPs, the minimum for that width');
+is_deeply($r->{Raised}, { From => 0.10, To => 0.15, VPs => 3 }, 'the raise is recorded with the width that asked for it');
 $r = $fx->(own_vp => 4, step_vp => 4, current_ent => 2.00, current_vp => 4);
-is_deeply([ $r->{Applied}, $r->{Kind} ], [0, 'width'], 'a node whose workload needs 4 VPs: not applied (its ordinary pair may be an increase)');
+is_deeply([ $r->{Applied}, $r->{Pair}{Ent}, $r->{Pair}{VP}, $r->{Raised}{To} ], [1, 0.20, 4, 0.20], 'a node whose workload needs 4 VPs: 0.20 on 4');
+$r = $fx->(own_vp => 3, step_vp => 2, current_ent => 0.50, current_vp => 2);
+is_deeply([ $r->{Applied}, $r->{Pair}{Ent}, $r->{Pair}{VP}, $r->{Pair}{ReviewVP}, $r->{TargetEnt} ], [1, 0.10, 2, 3, 0.15],
+          'more VPs than installed stay a review: 0.10 on the 2 installed this cycle, 0.15 at the target width of 3');
 $r = UUT::_ha_fixed_standby_resolve({ fixed => 0.15, safety_state => 'CLEAR', own_vp => 3, step_vp => 3, current_ent => 1.50, current_vp => 4 });
 is_deeply([ $r->{Applied}, $r->{Pair}{Ent}, $r->{Pair}{VP} ], [1, 0.15, 3], 'a fixed figure that carries the workload\'s width is set on it');
+ok(!defined $r->{Raised}, 'and is not marked raised');
+$r = UUT::_ha_fixed_standby_resolve({ fixed => 0.10, safety_state => 'BLOCK', safety_reasons => 'material RunQ/workload pressure is present',
+                                      own_vp => 3, step_vp => 6, current_ent => 3.00, current_vp => 6 });
+is_deeply([ $r->{Applied}, $r->{Kind} ], [0, 'safety'], 'a VP reduction held back for safety is not overridden by a raise: not applied');
 $r = $fx->(own_vp => 1, step_vp => 1, current_ent => 0.05, current_vp => 1);
 is_deeply([ $r->{Applied}, $r->{Pair}{Ent}, $r->{Pair}{VP} ], [1, 0.10, 1], 'an override, not a ceiling: below the fixed figure the entitlement is raised to it');
 $r = $fx->(own_vp => 2, step_vp => 1, current_ent => 0.50, current_vp => 1);
@@ -167,6 +175,14 @@ $r = $fx->(own_vp => 1, step_vp => 2, current_ent => 1.50, current_vp => 3, safe
 $text = join(' ', grep { $_ ne '' } UUT::_ha_fixed_standby_action({ primary => 'dbnode1', roleSource => 'inferred', fixed => 0.10, fixedSource => 'global',
     ownEnt => 0.30, resolved => $r, currentEnt => 1.50, currentVP => 3, poolId => 0 }));
 like($text, qr/The VP reduction is limited this cycle \(CAUTION: positive growth adjustment 0\.20 cores\)\./, 'a limited VP reduction names the verdict and its evidence');
+$r = $fx->(own_vp => 3, step_vp => 5, current_ent => 3.00, current_vp => 6);
+$text = join(' ', grep { $_ ne '' } UUT::_ha_fixed_standby_action({ primary => 'dbnode1', roleSource => 'inferred', fixed => 0.10, fixedSource => 'mgsys',
+    ownEnt => 0.12, resolved => $r, currentEnt => 3.00, currentVP => 6, poolId => 0 }));
+like($text, qr/^PowerHA standby for dbnode1 \(inferred\): fixed standby entitlement 0\.10 \(its managed system's default\), raised to 0\.15, the minimum entitlement for a width of 3 VPs\. Its own workload needs 0\.12\. /,
+     'a raise is stated as the minimum entitlement for the VP width, and the own requirement is compared with the raised figure');
+unlike($text, qr/0\.05/, 'the per-VP constant is not quoted in the action');
+is(UUT::_ha_fixed_raised_text(undef), '', 'no raise, no clause');
+is(UUT::_ha_fixed_raised_text({ From => 0.05, To => 0.05, VPs => 1 }), ', raised to 0.05, the minimum entitlement for a width of 1 VP', 'one VP: singular');
 is(UUT::_ha_fixed_not_applied_text(0.10, 'mgsys', 'its own workload needs 3 VPs and 0.10 carries at most 2 (0.05 processors per VP)'),
    'Fixed standby entitlement 0.10 (its managed system\'s default) not applied: its own workload needs 3 VPs and 0.10 carries at most 2 (0.05 processors per VP). '
    . 'The recommendation follows this node\'s workload.', 'not applied: said on the node\'s ordinary row, with the actual cause');
