@@ -1556,6 +1556,13 @@ if (@{ $vms_config->{errors} // [] })
     exit 2;
 }
 my $CURRENT_MGSYS;      # the managed system being analysed, as named under the staged data ([MGSYS:<name>] defaults)
+# Profile hours on a local clock (v10 QA-1). _profile_clock resolves, per staged system, the site's time zone
+# (nfit.vms.cfg timezone) and the clock of the cached timestamps; where the cache is UTC and the zone is not, the
+# hours, weekdays and expected minutes of the profile calendars are read on the zone's clock (and the engine is
+# given --local-timezone). Date bounds and daily keys stay on the recorded clock.
+my $PROFILE_LOCAL_TZ;   # the zone in effect for the system being analysed, or undef (times read as recorded)
+my %PROFILE_OFFSET_BY_HOUR;
+my %PROFILE_CLOCK_OF;   # staged directory -> the resolved clock (see _profile_clock)
 my %vm_tier_overrides = %{ $vms_config->{tiers} };
 
 # --- Generate CSV header columns ---
@@ -1986,6 +1993,7 @@ foreach my $system_serial (@target_systems_to_process)
     # First, determine the full path to the cache we are processing in this iteration.
     my $current_cache_path = defined($system_serial) ? File::Spec->catfile($base_cache_dir, $system_serial) : $nmon_dir;
     $CURRENT_MGSYS = basename(abs_path($current_cache_path) // $current_cache_path);
+    _profile_clock($current_cache_path);
 
     # Ensure the canonical history location exists and migrate legacy partitions if needed.
     _migrate_history_to_canonical($current_cache_path);
@@ -2274,6 +2282,7 @@ foreach my $system_serial (@target_systems_to_process)
         print {$LOG_FH} "  - Analysis Mode          : $analysis_type_desc\n";
         print {$LOG_FH} "  - nfit-profile Version   : $VERSION\n";
         print {$LOG_FH} "  - nfit Engine Version    : $nfit_ver\n";
+        print {$LOG_FH} "  - Profile Hours          : " . join("\n" . (' ' x 29), _profile_clock_text(_profile_clock($current_cache_path))) . "\n";
         print {$LOG_FH} "----------------------------------------------------------------------\n";
         my @quoted_original_argv_log = map { $_ =~ /\s/ ? qq/"$_"/ : $_ } @original_argv;
         print {$LOG_FH} "Invocation: $0 " . join(" ", @quoted_original_argv_log) . "\n";
@@ -2666,6 +2675,10 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
             print {$LOG_FH} "                     idle SMT threads on its cores.\n";
             print {$LOG_FH} "\n";
         }
+        print {$LOG_FH} "  Profile hours      The hours a profile reads: online 08:00 to before 17:00 on weekdays, batch 18:00 to\n";
+        print {$LOG_FH} "                     before 06:00, all hours otherwise, on the clock stated under Report Details: the\n";
+        print {$LOG_FH} "                     site's time zone (timezone in nfit.vms.cfg) where the staged times are UTC.\n";
+        print {$LOG_FH} "\n";
         print {$LOG_FH} "  Planning profile   The profile that carries an LPAR's sizing decision: the one matching its\n";
         print {$LOG_FH} "                     configured TIER, or tier 3 on the hinted pattern (O3/B3/G3) where no\n";
         print {$LOG_FH} "                     TIER is configured (P for a VIOS). Other profiles are alternative\n";
@@ -9032,11 +9045,12 @@ sub _episode_evidence_before_sizing
         my ($t, $minute, $value) = @_;
         my $day = int($minute / 1440);
         my $of_day = $minute % 1440;
-        $t->{hours}[ ($weekend{$day} ? 24 : 0) + int($of_day / 60) ]++;
+        my $weekend_day = $weekend{$day} //= do { my $dow = ($day + 4) % 7; ($dow == 0 || $dow == 6) ? 1 : 0 };
+        $t->{hours}[ ($weekend_day ? 24 : 0) + int($of_day / 60) ]++;
         return if ($value <= $floor);
         foreach my $class (@$classes_aref)
         {
-            next unless (_episode_admits($class, $of_day, $weekend{$day}));
+            next unless (_episode_admits($class, $of_day, $weekend_day));
             _episode_add($_, $minute, $day, $value) for values %{ $t->{acc}{$class} };
         }
     };
@@ -9072,6 +9086,8 @@ sub _episode_evidence_before_sizing
         }
         my $minute = $day * 1440 + substr($ts, 11, 2) * 60 + substr($ts, 14, 2);
         next if ($minute < $t->{from} || $minute > $t->{to});
+        # From here on in minutes of the profile hours' clock (QA-1): days, weekdays and hours are local.
+        $minute = int(_profile_local_epoch($minute * 60) / 60) if defined $PROFILE_LOCAL_TZ;
         my $pending = $t->{pending};
         if ($pending && $pending->[0] != $minute)
         {
@@ -9091,7 +9107,8 @@ sub _episode_evidence_before_sizing
         {
             # The calendars change on the hour, so the readings of a calendar are a sum of the hourly counts.
             my $sampled = sum0(map { _episode_admits($class, ($_ % 24) * 60, ($_ >= 24 ? 1 : 0)) ? $t->{hours}[$_] : 0 } 0 .. 47);
-            my $expected = _episode_expected($class, $t->{from}, $t->{to}, $weekend_of);
+            my $expected = _episode_expected($class, int(_profile_local_epoch($t->{from} * 60) / 60),
+                                             int(_profile_local_epoch($t->{to} * 60) / 60), $weekend_of);
             $EPISODE_WIDTH{$vm}{$class}{$_} = _episode_result($t->{acc}{$class}{$_}, $expected, $state_days, $sampled) for @{ $needs->{$class} };
         }
     }
@@ -16411,7 +16428,7 @@ sub _ha_role_evidence
                 {
                     my ($t) = @_;
                     my $day = int($t / 86400);
-                    return _exposure_population_admits($key, ($day + 4) % 7, int(($t % 86400) / 60));
+                    return _population_admits_at($key, $t);
                 };
             }
             my @blocks = (_ha_blocks($minutes{$node_a}, $from, $to, $states_of{$node_a}),
@@ -16436,7 +16453,7 @@ sub _ha_role_evidence
             my $work = _ha_sustained_workload($blocks_of{$vm}, $from, $first, sub
             {
                 my ($t) = @_;
-                return _exposure_population_admits($key, (int($t / 86400) + 4) % 7, int(($t % 86400) / 60));
+                return _population_admits_at($key, $t);
             }, $policy);
             # Where the two nodes were compared, the period read is the node's current role period (the whole
             # evidence where no handover falls in it); without a comparison no role period is known.
@@ -19458,7 +19475,7 @@ sub _pool_coarse_evidence
         my %facts;
         foreach my $population (@populations)
         {
-            my @in = grep { _exposure_population_admits($population, (int($_->[0] / 86400) + 4) % 7, ($_->[0] % 86400) / 60) } @obs;
+            my @in = grep { _population_admits_at($population, $_->[0]) } @obs;
             next unless @in;
             my @values = sort { $a <=> $b } map { $_->[1] } @in;
             my (%day_peak, %day_share, %at, $top);
@@ -19584,10 +19601,7 @@ sub _pool_ceiling_replay
             my $close = (!$over && $ceiling - $value <= $tolerance + 1e-9) ? 1 : 0;
             next unless ($over || $close);
             my $day = int($minute / 86400);
-            my $of_day = ($minute % 86400) / 60;
-            my $weekday = ($day + 4) % 7;
-            my $window = ($weekday != 0 && $weekday != 6 && $of_day >= 480 && $of_day < 1020) ? 'online'
-                       : ($of_day >= 1080 || $of_day < 360) ? 'batch' : 'other';
+            my $window = _clock_window_at($minute);
             my @t = gmtime($minute);
             my $close_day = ($t[3] == 1 || (gmtime($minute + 86400))[3] == 1) ? 1 : 0;      # last and first day of a month
             if ($over)
@@ -19650,8 +19664,7 @@ sub _pool_ceiling_replay
         my $window_of = sub
         {
             my ($minute) = @_;
-            my ($of_day, $weekday) = (($minute % 86400) / 60, (int($minute / 86400) + 4) % 7);
-            return ($weekday != 0 && $weekday != 6 && $of_day >= 480 && $of_day < 1020) ? 'online' : ($of_day >= 1080 || $of_day < 360) ? 'batch' : 'other';
+            return _clock_window_at($minute);
         };
         my $close_of = sub { my ($minute) = @_; return (((gmtime($minute))[3] == 1 || (gmtime($minute + 86400))[3] == 1) ? JSON::true : JSON::false); };
         my $near_peak = 0.90 * $peak;
@@ -26482,6 +26495,7 @@ sub _build_nfit_baseline_command {
     my $smt_flag = "--smt $default_smt_arg";
 
     my $command = "$nfit_script_path --manifest \"$manifest_filename\" $base_flags $vm_filter_arg $smt_flag";
+    $command .= _engine_clock_flag($system_cache_dir);
 
    # Add clipping detection if requested
     if ($enable_clipping_detection) {
@@ -26734,6 +26748,7 @@ sub _get_true_baseline_results {
                  . "--smt $default_smt_arg "
                  . "--runq-avg-method $nfit_runq_avg_method_str "
                  . "--show-progress";
+    $nfit_cmd .= _engine_clock_flag($system_cache_dir);
     $nfit_cmd .= " --startdate " . $asof_start_obj->ymd if (ref($asof_start_obj) && $asof_start_obj->can('ymd'));
     $nfit_cmd .= " --enddate "   . $asof_end_obj->ymd   if (ref($asof_end_obj)   && $asof_end_obj->can('ymd'));
 
@@ -27779,6 +27794,7 @@ sub _execute_history_pass {
                  . "--enddate " . $end_date->ymd . " "
                  . "--smt $default_smt_arg "
                  . "--runq-avg-method $nfit_runq_avg_method_str";
+    $nfit_cmd .= _engine_clock_flag($system_cache_dir);
 
     # Add clipping detection if requested (typically only for peak analysis)
     $nfit_cmd .= " --enable-clipping-detection" if $enable_clipping;
@@ -33656,11 +33672,10 @@ sub _pool_build_month
                     push @{ $acc->{values} }, $record->{value};
                     push @{ $acc->{reporters} }, $record->{reporters};
                     # The same reading in the hours of each profile population (all hours is `values`).
-                    my ($day_of_week, $minute_of_day) = ((int($minute / 86400) + 4) % 7, ($minute % 86400) / 60);
                     foreach my $population (@POOL_PROFILE_HOURS)
                     {
                         push @{ $acc->{hours}{$population} }, $record->{value}
-                            if _exposure_population_admits($population, $day_of_week, $minute_of_day);
+                            if _population_admits_at($population, $minute);
                     }
                 }
                 $observed_size{$pool_key}{$index}{ $record->{size} } = 1 if defined $record->{size};
@@ -34043,9 +34058,168 @@ sub _exposure_tolerance
     return max($abs_part, $rel_part * ($capacity // 0));
 }
 
+# ==============================================================================
+# SUBROUTINE: _profile_clock and helpers (v10 QA-1)
+# PURPOSE:    The clock of the profile hours for one staged system:
+#             zone  - timezone of its [MGSYS:<serial>] stanza, else of [GLOBAL],
+#                     else none (UTC);
+#             clock - of the cached timestamps: the manifest's timestamp_clock;
+#                     else cache_clock in nfit.vms.cfg ([MGSYS:<serial>], then
+#                     [GLOBAL]); else inferred from the stager the manifest
+#                     records (nfit-stage-influxdb writes UTC, nfit-stage-nmon
+#                     the collecting host's local time); else unknown.
+#             The hours are converted only for a UTC cache with a zone other
+#             than UTC; otherwise they are read as recorded. Sets
+#             $PROFILE_LOCAL_TZ for the readers of this system's samples.
+# RETURNS:    { zone, zoneSource, clock, clockSource, convert }
+# ==============================================================================
+sub _timezone_known
+{
+    my ($name) = @_;
+    return 0 unless (defined $name && $name =~ m{^[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)*$});
+    return 1 if ($name eq 'UTC');
+    foreach my $dir (grep { defined && length } ($ENV{TZDIR}, '/usr/share/zoneinfo', '/var/db/timezone/zoneinfo', '/usr/share/lib/zoneinfo'))
+    {
+        return 1 if (-f "$dir/$name");
+    }
+    return 0;
+}
+
+sub _profile_clock
+{
+    my ($cache_dir) = @_;
+    my $key = defined $cache_dir ? (abs_path($cache_dir) // $cache_dir) : '';
+    my $clock = $PROFILE_CLOCK_OF{$key} //= do
+    {
+        my $mgsys = basename($key);
+        my $setting = sub
+        {
+            my ($name) = @_;
+            my $own = (ref($vms_config) eq 'HASH' && ref($vms_config->{mgsys}) eq 'HASH' && ref($vms_config->{mgsys}{$mgsys}) eq 'HASH')
+                ? $vms_config->{mgsys}{$mgsys}{$name} : undef;
+            return ($own, "nfit.vms.cfg [MGSYS:$mgsys]") if defined $own;
+            my $global = (ref($vms_config) eq 'HASH' && ref($vms_config->{global}) eq 'HASH') ? $vms_config->{global}{$name} : undef;
+            return ($global, 'nfit.vms.cfg [GLOBAL]') if defined $global;
+            return (undef, undef);
+        };
+        my ($zone, $zone_source) = $setting->('timezone');
+        my ($marker, $staged) = (undef, '');
+        if (open(my $fh, '<', File::Spec->catfile($key, '.nfit.cache.manifest')))
+        {
+            while (my $line = <$fh>)
+            {
+                $marker = lc($1) if ($line =~ /^\s*timestamp_clock\s*:\s*(\S+)/);
+                $staged = $1     if ($line =~ /^\s*staged_by\s*:\s*(.*?)\s*$/);
+            }
+            close $fh;
+        }
+        my ($declared, $declared_source) = $setting->('cache_clock');
+        my ($basis, $basis_source) =
+              (defined $marker && $marker eq 'utc')        ? ('utc', 'the staged data\'s manifest')
+            : (defined $marker && $marker eq 'host-local') ? ('local', 'the staged data\'s manifest')
+            : defined $declared                            ? ($declared, $declared_source)
+            : ($staged =~ /^nfit-stage-influxdb\b/)        ? ('utc', 'inferred from the InfluxDB stager')
+            : ($staged =~ /^nfit-stage-nmon\b/)            ? ('local', 'inferred from the NMON stager')
+            :                                                ('unknown', 'not recorded');
+        { zone => $zone, zoneSource => $zone_source, clock => $basis, clockSource => $basis_source,
+          convert => ($basis eq 'utc' && defined $zone && $zone ne 'UTC') ? 1 : 0 };
+    };
+    my $zone = $clock->{convert} ? $clock->{zone} : undef;
+    if (($zone // '') ne ($PROFILE_LOCAL_TZ // ''))
+    {
+        $PROFILE_LOCAL_TZ = $zone;
+        %PROFILE_OFFSET_BY_HOUR = ();
+    }
+    return $clock;
+}
+
+# The planner-facing statement of the clock of the profile hours (rationale header).
+sub _profile_clock_text
+{
+    # The lines of the header entry: the clock first, then where the staged times come from, so that each line stays
+    # within the rationale width (the caller indents the continuation lines under the first).
+    my ($c) = @_;
+    return ('as recorded') unless (ref($c) eq 'HASH');
+    return (sprintf('local time, %s (%s)', $c->{zone}, $c->{zoneSource}),
+            sprintf('the staged times are UTC (%s)', $c->{clockSource})) if ($c->{convert});
+    return ('UTC: no time zone is set (timezone in nfit.vms.cfg)',
+            sprintf('the staged times are UTC (%s)', $c->{clockSource})) if ($c->{clock} eq 'utc');
+    return (sprintf('the collecting host\'s local time (%s)', $c->{clockSource})) if ($c->{clock} eq 'local');
+    return ('as recorded: the clock of the staged times is not established', '(set cache_clock in nfit.vms.cfg)');
+}
+
+# The --local-timezone option of an engine call for a staged directory ('' where its hours are read as recorded).
+sub _engine_clock_flag
+{
+    my ($cache_dir) = @_;
+    my $c = _profile_clock($cache_dir);
+    return $c->{convert} ? sprintf(' --local-timezone "%s"', $c->{zone}) : '';
+}
+
+# The local clock of an instant: the same wall-clock reading on the UTC scale (as nfit's _local_epoch), so that
+# "% 86400" gives the local time of day; unchanged where no zone is in effect. Offsets cached per UTC hour; a change
+# inside an hour is found to the second.
+sub _profile_utc_offset_at
+{
+    my ($epoch) = @_;
+    require POSIX;
+    require Time::Local;
+    my $saved = $ENV{TZ};
+    $ENV{TZ} = $PROFILE_LOCAL_TZ;
+    POSIX::tzset();
+    my @l = CORE::localtime($epoch);
+    if (defined $saved) { $ENV{TZ} = $saved; } else { delete $ENV{TZ}; }
+    POSIX::tzset();
+    return Time::Local::timegm(@l[0 .. 5]) - $epoch;
+}
+
+sub _profile_local_epoch
+{
+    my ($epoch) = @_;
+    return $epoch unless defined $PROFILE_LOCAL_TZ;
+    my $hour = int($epoch / 3600);
+    my $entry = $PROFILE_OFFSET_BY_HOUR{$hour} //= do
+    {
+        my ($a, $z) = ($hour * 3600, $hour * 3600 + 3599);
+        my ($oa, $oz) = (_profile_utc_offset_at($a), _profile_utc_offset_at($z));
+        if ($oa == $oz) { $oa; }
+        else
+        {
+            my ($lo, $hi) = ($a, $z);
+            while ($hi - $lo > 1)
+            {
+                my $mid = int(($lo + $hi) / 2);
+                if (_profile_utc_offset_at($mid) == $oa) { $lo = $mid; } else { $hi = $mid; }
+            }
+            [ $hi, $oa, $oz ];
+        }
+    };
+    return $epoch + (ref($entry) ? ($epoch < $entry->[0] ? $entry->[1] : $entry->[2]) : $entry);
+}
+
+# Whether a population admits the instant $epoch, on the clock of the profile hours.
+sub _population_admits_at
+{
+    my ($key, $epoch) = @_;
+    my $local = _profile_local_epoch($epoch);
+    return _exposure_population_admits($key, (int($local / 86400) + 4) % 7, int(($local % 86400) / 60));
+}
+
+# The window of the instant $epoch on the clock of the profile hours: online (weekdays 08:00 up to 17:00),
+# batch (18:00 up to 06:00) or other.
+sub _clock_window_at
+{
+    my ($epoch) = @_;
+    my $local = _profile_local_epoch($epoch);
+    my ($of_day, $weekday) = (($local % 86400) / 60, (int($local / 86400) + 4) % 7);
+    return ($weekday != 0 && $weekday != 6 && $of_day >= 480 && $of_day < 1020) ? 'online'
+         : ($of_day >= 1080 || $of_day < 360) ? 'batch' : 'other';
+}
+
 # Whether a population admits a minute, with the engine's filters
-# (_transform_excludes_day and _transform_includes_time in nfit) on the
-# cache's UTC clock: day of week 0 (Sunday) to 6, minute of the day 0 to 1439.
+# (_transform_excludes_day and _transform_includes_time in nfit): day of week
+# 0 (Sunday) to 6, minute of the day 0 to 1439, on the clock of the profile
+# hours (the callers convert the instant with _profile_local_epoch).
 sub _exposure_population_admits
 {
     my ($key, $day_of_week, $minute_of_day) = @_;
@@ -34639,7 +34813,7 @@ sub _exposure_process_day
         my $to   = min($tracker->{to}, $day_end);
         next if ($from >= $to);
         my $flags = $admits{ $tracker->{population} } //=
-            [ map { _exposure_population_admits($tracker->{population}, $day_of_week, $_) } 0 .. 1439 ];
+            [ map { _population_admits_at($tracker->{population}, $day_start + $_ * 60) } 0 .. 1439 ];
         my $member_minutes = $cpu_href->{ $tracker->{vm} } // {};
         my $pool_minutes   = $pool_minutes_href->{ $tracker->{pool} } // {};
         my @thresholds     = map { $_->{value} } @{ $tracker->{thresholds} };
@@ -34730,7 +34904,7 @@ sub _exposure_process_day
                     $jc->{contested}++;
                     my $guaranteed = (defined $ent && $b > $ent) ? $ent : $b;
                     push @{ $jc->{readings} }, [ $minute, $guaranteed,
-                            (_exposure_population_admits($jc->{population}, $day_of_week, ($minute - $day_start) / 60) ? 1 : 0) ]
+                            (_population_admits_at($jc->{population}, $minute) ? 1 : 0) ]
                         if ($guaranteed > $jc->{floor} + $STRUCTURAL_ENT_TOLERANCE);
                 }
             }
@@ -34767,12 +34941,12 @@ sub _exposure_process_day
             {
                 $acc->{localFull}++ if ($local eq 'scarce');
                 $acc->{frameLow}++  if ($physical eq 'scarce');
-                my $minute_of_day = ($minute - $day_start) / 60;
-                if ($day_of_week != 0 && $day_of_week != 6 && $minute_of_day >= 480 && $minute_of_day < 1020)
+                my $window = _clock_window_at($minute);
+                if ($window eq 'online')
                 {
                     $acc->{scarceOnline}++;
                 }
-                elsif ($minute_of_day >= 1080 || $minute_of_day < 360)
+                elsif ($window eq 'batch')
                 {
                     $acc->{scarceBatch}++;
                 }
@@ -39857,6 +40031,7 @@ sub _generate_monthly_workload_analysis {
     # PhysB history (opt-in): paired outputs are additive; PhysC outputs are
     # unchanged by the flag (I2).
     $nfit_cmd .= " --physb-paired" if $physb;
+    $nfit_cmd .= _engine_clock_flag($system_cache_dir);
 
     # Execute nfit once for all profiles
     print STDERR "  • Invoking nFit engine for date range: $start_date_str to $end_date_str\n";
@@ -40190,8 +40365,8 @@ sub parse_vms_config
     my %vm_keys     = map { $_ => 1 } qw(tier ha_peer ha_role ha_sizing standby_share standby_entitlement lpar_type vios_peer
                                          vios_sizing vios_takeover_margin standby_work_cores standby_work_hours standby_work_days);
     my %global_keys = map { $_ => 1 } qw(ha_sizing standby_share standby_entitlement vios_sizing vios_takeover_margin
-                                         standby_work_cores standby_work_hours standby_work_days group_name);
-    my %choices     = (ha_role => [qw(auto active standby)], lpar_type => [qw(lpar vios)],
+                                         standby_work_cores standby_work_hours standby_work_days group_name timezone cache_clock);
+    my %choices     = (ha_role => [qw(auto active standby)], lpar_type => [qw(lpar vios)], cache_clock => [qw(utc local)],
                        ha_sizing => [qw(independent standby_share standby_fixed)], vios_sizing => [qw(combined match_larger independent)]);
 
     my $fh;
@@ -40328,6 +40503,19 @@ sub parse_vms_config
                 $error->("standby_share must be a fraction above 0 and at most 1 (for example 0.25); '$value' is not");
             }
         }
+        elsif ($key eq 'timezone')
+        {
+            # The clock of the profile hours (v10 QA-1): an IANA name. A misspelt zone would read the hours on
+            # another clock, so it stops the run.
+            if (_timezone_known($value))
+            {
+                $store->{timezone} = $value;
+            }
+            else
+            {
+                $error->("timezone must be a time zone name known to this system (for example Africa/Johannesburg); '$value' is not");
+            }
+        }
         elsif ($key eq 'standby_entitlement')
         {
             # Processors, as the HMC takes them: two decimals at most, and no less than one VP's minimum.
@@ -40397,7 +40585,7 @@ sub parse_vms_config
                 $fixed_at{$section} = $. if ($key eq 'ha_sizing');
                 delete $fixed_at{$section} if ($key eq 'ha_sizing' && $choice ne 'standby_fixed');
             }
-            elsif ($ha_policy_keys{$key} || $key eq 'vios_sizing')
+            elsif ($ha_policy_keys{$key} || $key eq 'vios_sizing' || $key eq 'cache_clock')
             {
                 # vios_sizing with them (v10 A4-3): a misspelt mode must not select another allocation policy.
                 $error->(sprintf("%s must be one of %s; '%s' is not", $key, join(', ', @{ $choices{$key} }), $value));
@@ -41092,6 +41280,7 @@ sub run_single_pass_analysis {
 
     # Add required I/O and pass-through global flags.
     $command .= " --nmondir \"$system_cache_dir\"";
+    $command .= _engine_clock_flag($system_cache_dir);
     $command .= " " . $args_ref->{rounding_flags} if $args_ref->{rounding_flags};
     $command .= " --smt $args_ref->{default_smt}" if defined $args_ref->{default_smt};
     $command .= " --runq-avg-method $args_ref->{runq_avg_method}" if defined $args_ref->{runq_avg_method};

@@ -21,7 +21,8 @@ close $fh;
 
 my $code = '';
 for my $name (qw(_episode_class _episode_admits _episode_new _episode_add _episode_expected _episode_result _episode_above
-                 _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for _cpu_credible_limit))
+                 _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for _cpu_credible_limit
+                 _profile_local_epoch _profile_utc_offset_at))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -39,6 +40,7 @@ $rule
 $width
 $cpu_rule
 our (\%EPISODE_WIDTH, \$SYSTEM_CPU_CADENCE, \$DATA_CACHE_FILE, \$STATES);
+our (\$PROFILE_LOCAL_TZ, \%PROFILE_OFFSET_BY_HOUR);    # no site time zone: the staged clock (QA-1)
 \$DATA_CACHE_FILE = '.nfit.cache.data';
 sub _exposure_load_states { return \$STATES; }
 } . $code . "\n1;\n";

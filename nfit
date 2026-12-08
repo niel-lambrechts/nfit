@@ -22,6 +22,7 @@ use Scalar::Util qw(looks_like_number);
 use POSIX qw(ceil);
 use Time::Piece;
 use Time::Seconds;
+use Time::Local qw(timegm);
 use version;
 use File::Spec;
 use File::Find;
@@ -219,6 +220,14 @@ my $decay_half_life_days_val = $DEFAULT_DECAY_HALF_LIFE_DAYS;
 my $analysis_reference_date_str;
 my $decay_over_states_flag = 0;
 
+# Profile hours on a local clock (v10 QA-1). The staged timestamps are instants on
+# the clock the cache records; with --local-timezone (an IANA name, given by
+# nfit-profile for a cache recorded in UTC) the hours, weekdays and expected time
+# of the profile filters are read on that zone's clock. Date bounds and daily keys
+# stay on the recorded clock. Without the option nothing changes.
+my $local_timezone;
+my %LOCAL_OFFSET_BY_HOUR;       # UTC hour index -> offset in seconds, or [first second at the new offset, before, after]
+
 # Growth Prediction options
 my $enable_growth_prediction = 0;
 my $growth_projection_days = $DEFAULT_GROWTH_PROJECTION_DAYS;
@@ -304,7 +313,16 @@ GetOptions(
     'show-progress'       => \$show_progress_flag,
     'capabilities'        => \$show_capabilities,
     'physb-paired'        => \$physb_paired_flag,
+    'local-timezone=s'    => \$local_timezone,
 ) or die usage();
+
+if (defined $local_timezone)
+{
+    die "Error: --local-timezone '$local_timezone' is not a time zone name known to this system.\n"
+        unless _timezone_known($local_timezone);
+    $ENV{TZ} = $local_timezone;
+    POSIX::tzset();
+}
 
 # Machine-readable capability report for orchestrators (nfit-profile checks
 # the L1 schema versions before handing a cache to this engine).
@@ -705,6 +723,7 @@ if ($manifest_file) {
         # --- Analysis Model Flags ---
         enable_windowed_decay   => $enable_windowed_decay,
         decay_over_states       => $decay_over_states_flag,
+        local_timezone          => $local_timezone,
         enable_growth_prediction=> $enable_growth_prediction,
         enable_clipping_detection=> $enable_clipping_detection,
 
@@ -2378,6 +2397,70 @@ sub _release_publish_lock
 # (Constants are declared with the other engine constants near the top.)
 
 # ==============================================================================
+# SUBROUTINE: _timezone_known / _utc_offset_at / _local_epoch / _utc_from_local
+# PURPOSE:    The local clock of the profile hours (v10 QA-1). _local_epoch maps
+#             an instant to the same wall-clock reading on the UTC scale, so that
+#             "% 86400" gives the local time of day and gmtime the local date and
+#             weekday. The offset is cached per UTC hour; an offset change inside
+#             an hour is found to the second by bisection. Without
+#             --local-timezone the instant is returned unchanged.
+# ==============================================================================
+sub _timezone_known
+{
+    my ($name) = @_;
+    return 0 unless (defined $name && $name =~ m{^[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)*$});
+    return 1 if ($name eq 'UTC');
+    foreach my $dir (grep { defined && length } ($ENV{TZDIR}, '/usr/share/zoneinfo', '/var/db/timezone/zoneinfo', '/usr/share/lib/zoneinfo'))
+    {
+        return 1 if (-f "$dir/$name");
+    }
+    return 0;
+}
+
+sub _utc_offset_at
+{
+    my ($epoch) = @_;
+    my @l = CORE::localtime($epoch);
+    return timegm(@l[0 .. 5]) - $epoch;
+}
+
+sub _offset_entry
+{
+    my ($hour) = @_;
+    my ($a, $z) = ($hour * 3600, $hour * 3600 + 3599);
+    my ($oa, $oz) = (_utc_offset_at($a), _utc_offset_at($z));
+    return $oa if ($oa == $oz);
+    my ($lo, $hi) = ($a, $z);
+    while ($hi - $lo > 1)
+    {
+        my $mid = int(($lo + $hi) / 2);
+        if (_utc_offset_at($mid) == $oa) { $lo = $mid; } else { $hi = $mid; }
+    }
+    return [ $hi, $oa, $oz ];
+}
+
+sub _local_epoch
+{
+    my ($epoch) = @_;
+    return $epoch unless defined $local_timezone;
+    my $hour = int($epoch / 3600);
+    $hour-- if ($epoch < 0 && $hour * 3600 > $epoch);
+    my $entry = $LOCAL_OFFSET_BY_HOUR{$hour} //= _offset_entry($hour);
+    return $epoch + (ref($entry) ? ($epoch < $entry->[0] ? $entry->[1] : $entry->[2]) : $entry);
+}
+
+# The instant of a local wall-clock reading (the inverse of _local_epoch; in a
+# repeated hour the earlier instant, in a skipped hour the instant after the gap).
+sub _utc_from_local
+{
+    my ($local) = @_;
+    return $local unless defined $local_timezone;
+    my $utc = $local - (_local_epoch($local) - $local);
+    $utc = $local - (_local_epoch($utc) - $utc);
+    return $utc;
+}
+
+# ==============================================================================
 # SUBROUTINE: _transform_excludes_day / _transform_includes_time
 # PURPOSE:    The per-transform weekday and time-of-day filters, shared by the
 #             legacy path and the paired path's expected-time calculation so
@@ -2558,6 +2641,37 @@ sub _paired_expected_by_day
     my @allowed = $filter eq 'online' ? ([8 * 3600, 17 * 3600])
                 : $filter eq 'batch'  ? ([0, 6 * 3600], [18 * 3600, $PAIRED_SECONDS_PER_DAY])
                 :                       ([0, $PAIRED_SECONDS_PER_DAY]);
+    if (defined $local_timezone)
+    {
+        # Local days: each allowed local interval, as instants, counted against the UTC days it falls in.
+        my $lstart = _local_epoch($start);
+        my $lday = $lstart - ($lstart % $PAIRED_SECONDS_PER_DAY);
+        my $lend = _local_epoch($end);
+        while ($lday <= $lend)
+        {
+            my $skip = $entry->{no_weekends} && _transform_excludes_day(scalar gmtime($lday));
+            unless ($skip)
+            {
+                foreach my $iv (@allowed)
+                {
+                    my $a = _utc_from_local($lday + $iv->[0]);
+                    my $z = _utc_from_local($lday + $iv->[1]);
+                    $a = $start if $a < $start;
+                    $z = $end   if $z > $end;
+                    while ($z > $a)
+                    {
+                        my $d = int($a / $PAIRED_SECONDS_PER_DAY);
+                        my $next = ($d + 1) * $PAIRED_SECONDS_PER_DAY;
+                        my $e = ($z < $next) ? $z : $next;
+                        $by_day{$d} += $e - $a;
+                        $a = $e;
+                    }
+                }
+            }
+            $lday += $PAIRED_SECONDS_PER_DAY;
+        }
+        return \%by_day;
+    }
     my $day = $start - ($start % $PAIRED_SECONDS_PER_DAY);
     while ($day <= $end)
     {
@@ -3930,6 +4044,7 @@ sub _columnar_pass
     }
 
     my %day_info;      # day number -> [ 'YYYY-MM-DD', is weekend ]
+    my %local_weekend; # local day number -> is weekend (with --local-timezone)
     my @vm_names = sort grep { exists $c->{vms_to_process}{$_} && exists $states_by_vm->{$_} } keys %{ $store->{vms} };
     my $vm_count = 0;
     my $show_progress = ($c->{show_progress} && !$quiet);
@@ -4005,10 +4120,22 @@ sub _columnar_pass
             $bin[$i] = $bin_key;
             $smt[$i] = $states->[$state_index]{metadata}{smt} // $c->{smt_fallback};
 
-            my $minute = int(($ts_epoch % 86400) / 60);
+            # Profile hours and weekdays on the local clock where one is given (QA-1); the date bound above stays as recorded.
+            my ($minute, $weekend);
+            if (defined $local_timezone)
+            {
+                my $local = _local_epoch($ts_epoch);
+                $minute  = int(($local % 86400) / 60);
+                $weekend = $local_weekend{ int($local / 86400) } //= do { my @g = gmtime(int($local / 86400) * 86400); ($g[6] == 0 || $g[6] == 6) ? 1 : 0 };
+            }
+            else
+            {
+                $minute  = int(($ts_epoch % 86400) / 60);
+                $weekend = $info->[1];
+            }
             foreach my $rule (@class_rules)
             {
-                next if ($rule->[0] && $info->[1]);
+                next if ($rule->[0] && $weekend);
                 my $time_filter = $rule->[1];
                 next unless ($time_filter eq 'none'
                     || ($time_filter eq 'online' && $minute >= 480 && $minute < 1020)
@@ -4930,7 +5057,9 @@ sub process_data_point {
     # 4. Iterate through all required transforms for this data point.
     # The time of day, weekday and date are properties of the sample, so they
     # are computed once here and not once per transform.
-    my $line_time = substr($tp->hms(':'), 0, 5);
+    # Profile hours and weekdays on the local clock where one is given (QA-1); the daily key stays on the recorded clock.
+    my $clock_tp  = defined($local_timezone) ? scalar(gmtime(_local_epoch($tp->epoch))) : $tp;
+    my $line_time = substr($clock_tp->hms(':'), 0, 5);
     my $date_key  = $tp->ymd;
     my $is_weekend;
     foreach my $key (keys %$manifest) {
@@ -4940,7 +5069,7 @@ sub process_data_point {
         # This block applies the specific time filters for THIS transform.
 
         # 4a. Check for --no-weekends filter.
-        next if ($entry->{no_weekends} && ($is_weekend //= (_transform_excludes_day($tp) ? 1 : 0)));
+        next if ($entry->{no_weekends} && ($is_weekend //= (_transform_excludes_day($clock_tp) ? 1 : 0)));
 
         # 4b. Check for time-of-day filters (online/batch).
         my $time_filter_type = $entry->{time_filter};
@@ -5627,6 +5756,7 @@ sub generate_manifest_key {
             runq_avg_method_str          => $args_href->{runq_avg_method_str},
             enable_windowed_decay        => $args_href->{enable_windowed_decay},
             decay_over_states            => $args_href->{decay_over_states},
+            local_timezone               => $args_href->{local_timezone},
             process_window_unit          => $args_href->{process_window_unit},
             process_window_size          => $args_href->{process_window_size},
             decay_half_life_days         => $args_href->{decay_half_life_days},
@@ -6838,6 +6968,8 @@ Filtering Options (Applied BEFORE windowing if decay enabled):
   -startt <HH:MM> / -endt <HH:MM> : Daily time filter.
   -online / -batch           : Shortcut daily time filters.
   -no-weekends               : Exclude data from Saturdays and Sundays.
+  --local-timezone <zone>    : Read the profile hours and weekdays on this IANA time zone's clock
+                               (for a cache whose timestamps are UTC). Date bounds stay as recorded.
   -vm, --lpar <name>         : Analyse only the specified VM/LPAR name(s), comma-separated.
   --exclude-vms <list>       : Exclude the specified VM(s) from analysis, comma-separated.
                                Applied after --vm filter. Useful for ad-hoc exclusions.

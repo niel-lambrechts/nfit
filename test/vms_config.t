@@ -18,7 +18,7 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $name (qw(parse_vms_config _vms_config_group _mgsys_name _mgsys_configured_name _mgsys_label _ha_clusters _report_vms_config _vms_config_settings _vms_config_global _vms_config_mgsys
+for my $name (qw(parse_vms_config _timezone_known _vms_config_group _mgsys_name _mgsys_configured_name _mgsys_label _ha_clusters _report_vms_config _vms_config_settings _vms_config_global _vms_config_mgsys
                  _vms_config_defaults _policy_setting))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -235,5 +235,16 @@ is_deeply([ $c->{vms}{n1} // {}, $c->{vms}{n2} // {} ], [ {}, {} ], 'nothing is 
 $c = cfg("[GLOBAL]\nvios_sizing = independent\n[MGSYS:Frame_C]\nvios_sizing = Independent\n[v1]\nlpar_type = vios\nvios_sizing = independent\n[v2]\nvios_sizing = sometimes\n");
 is_deeply([ $c->{global}{vios_sizing}, $c->{mgsys}{Frame_C}{vios_sizing}, $c->{vms}{v1}{vios_sizing} ], [ ('independent') x 3 ], 'vios_sizing = independent is read at every level');
 ok(!defined $c->{vms}{v2}{vios_sizing}, 'an unknown vios_sizing is still not taken');
+
+
+# --- The clock of the profile hours (v10 QA-1): timezone and cache_clock ------------------
+$c = cfg("[GLOBAL]\ntimezone = Africa/Johannesburg\ncache_clock = UTC\n[MGSYS:Frame_T]\ntimezone = Europe/London\ncache_clock = local\n");
+is_deeply([ $c->{global}{timezone}, $c->{global}{cache_clock}, $c->{mgsys}{Frame_T}{timezone}, $c->{mgsys}{Frame_T}{cache_clock} ],
+          [ 'Africa/Johannesburg', 'utc', 'Europe/London', 'local' ], 'timezone and cache_clock are read in [GLOBAL] and [MGSYS:]');
+is(scalar(@{ $c->{errors} }), 0, 'valid settings raise no error');
+$c = cfg("[GLOBAL]\ntimezone = Africa/Joburg\ncache_clock = gmt\n[vm1]\ntimezone = UTC\n");
+ok((grep { /timezone must be a time zone name known to this system .*'Africa\/Joburg' is not/ } @{ $c->{errors} }), 'an unknown time zone stops the run');
+ok((grep { /cache_clock must be one of utc, local; 'gmt' is not/ } @{ $c->{errors} }), 'an unknown cache clock stops the run');
+ok(!defined $c->{vms}{vm1}{timezone}, 'timezone is a site or managed-system setting, not an LPAR one');
 
 done_testing();
