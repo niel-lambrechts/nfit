@@ -17,8 +17,9 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(sum sum0 min max);\nuse Time::Piece; use Time::Seconds;\n"
-         . "our \$STRUCTURAL_ENT_TOLERANCE = 0.005;\n"
-         . "our (\$PROFILE_LOCAL_TZ, \%PROFILE_OFFSET_BY_HOUR);\n";     # no site time zone: the staged clock (QA-1)      # read only by the joint check, which these trackers do not carry
+         . "our \$STRUCTURAL_ENT_TOLERANCE = 0.005;\n"      # read only by the joint check, which these trackers do not carry
+         . "our (\$PROFILE_LOCAL_TZ, \%PROFILE_OFFSET_BY_HOUR);\n"      # no site time zone: the staged clock (QA-1)
+         . "our (\$PROFILE_HOURS_CLOCK_NAME, \$CURRENT_MGSYS, \$vms_config, \%PROFILE_CALENDAR, \%PROFILE_CALENDAR_NAMED, \%PROFILE_CALENDAR_BINDING_OF);\n";   # standard calendars, no rebinding (v10 step 1b)
 foreach my $decl ('%MEMBER_EXPOSURE_RULES', '@AT_CEILING_STATES', '@MEMBER_EXPOSURE_COLUMNS', '%EVIDENCE_INTERVAL')
 {
     my $sigil_name = quotemeta($decl);
@@ -28,7 +29,8 @@ foreach my $decl ('%MEMBER_EXPOSURE_RULES', '@AT_CEILING_STATES', '@MEMBER_EXPOS
 }
 for my $name (qw(_exposure_at_own_width _exposure_process_day _exposure_population_admits _exposure_tolerance _evidence_cadence
                  _evidence_nearest _contested_block _pool_iso
-                 _population_admits_at _clock_window_at _profile_local_epoch _profile_utc_offset_at))
+                 _population_admits_at _clock_window_at _profile_local_epoch _profile_utc_offset_at
+                 _calendar_of_vm _profile_calendar_binding _profile_calendar _calendars_standard _calendar_build))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";

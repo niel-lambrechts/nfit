@@ -20,9 +20,9 @@ my $src = do { local $/; <$fh> };
 close $fh;
 
 my $code = '';
-for my $name (qw(_episode_class _episode_admits _episode_new _episode_add _episode_expected _episode_result _episode_above
+for my $name (qw(_episode_class _episode_new _episode_add _episode_expected _episode_result _episode_above
                  _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for _cpu_credible_limit
-                 _profile_local_epoch _profile_utc_offset_at))
+                 _profile_local_epoch _profile_utc_offset_at _episode_population _calendar_of_vm _profile_calendar_binding _profile_calendar _calendars_standard _calendar_build))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -41,6 +41,7 @@ $width
 $cpu_rule
 our (\%EPISODE_WIDTH, \$SYSTEM_CPU_CADENCE, \$DATA_CACHE_FILE, \$STATES);
 our (\$PROFILE_LOCAL_TZ, \%PROFILE_OFFSET_BY_HOUR);    # no site time zone: the staged clock (QA-1)
+our (\$PROFILE_HOURS_CLOCK_NAME, \$CURRENT_MGSYS, \$vms_config, \%PROFILE_CALENDAR, \%PROFILE_CALENDAR_NAMED, \%PROFILE_CALENDAR_BINDING_OF);    # standard calendars, no rebinding (v10 step 1b)
 \$DATA_CACHE_FILE = '.nfit.cache.data';
 sub _exposure_load_states { return \$STATES; }
 } . $code . "\n1;\n";
@@ -50,9 +51,14 @@ eval $harness or die "harness eval failed: $@\n";
 is(UUT::_episode_class('-p 95 -w 15 -online --filter-above-perc 20 -no-weekends --decay medium'), 'online|1', 'online weekdays');
 is(UUT::_episode_class('-p 95 -w 15 -batch --decay medium'), 'batch|0', 'batch');
 is(UUT::_episode_class('-p 95 -w 15 --filter-above-perc 20'), 'none|0', 'all hours');
-is_deeply([ map { UUT::_episode_admits('online|1', $_, 0) } 479, 480, 1019, 1020 ], [ 0, 1, 1, 0 ], 'online is 08:00 up to 17:00');
-is(UUT::_episode_admits('online|1', 600, 1), 0, 'a weekend day is left out where the profile excludes weekends');
-is_deeply([ map { UUT::_episode_admits('batch|0', $_, 1) } 0, 359, 360, 1079, 1080 ], [ 1, 1, 0, 0, 1 ], 'batch is from 18:00 and before 06:00');
+is(UUT::_episode_class('-p 95 -w 15 --calendar cal-day7 --decay medium'), 'cal-day7|0', 'a configured calendar (v10 step 1b)');
+is_deeply([ map { UUT::_episode_population($_) } 'online|1', 'batch|0', 'none|0', 'cal-day7|0' ],
+          [ 'online+no-weekends', 'batch', 'none', 'cal-day7' ], 'the calendar key of a class');
+# Admission is the calendar's (weekday 0 = Sunday): Monday is 1, Saturday 6.
+my $admits = sub { my ($class, $minute, $weekday) = @_; vec(UUT::_profile_calendar(UUT::_episode_population($class))->{bits}, $weekday * 1440 + $minute, 1) };
+is_deeply([ map { $admits->('online|1', $_, 1) } 479, 480, 1019, 1020 ], [ 0, 1, 1, 0 ], 'online is 08:00 up to 17:00');
+is($admits->('online|1', 600, 6), 0, 'a weekend day is left out where the profile excludes weekends');
+is_deeply([ map { $admits->('batch|0', $_, 6) } 0, 359, 360, 1079, 1080 ], [ 1, 1, 0, 0, 1 ], 'batch is from 18:00 and before 06:00');
 
 # Readings of one LPAR: (day, first minute of the day, how many, level).
 sub accumulate
@@ -111,11 +117,12 @@ sub accumulate
     is(UUT::_episode_result(UUT::_episode_new(), 100, 40)->{status}, 'noSamples', 'no samples');
 }
 {
-    my $thursday = sub { my ($day) = @_; my $dow = ($day + 4) % 7; return ($dow == 0 || $dow == 6) ? 1 : 0; };
-    is(UUT::_episode_expected('none|0', 0, 2 * 1440 - 1, $thursday), 2880, 'two whole days');
-    is(UUT::_episode_expected('online|1', 0, 7 * 1440 - 1, $thursday), 5 * 540, 'a week of online weekday hours');
-    is(UUT::_episode_expected('online|0', 500, 599, $thursday), 100, 'a part of a day is counted by the minute');
-    is(UUT::_episode_expected('batch|0', 0, 1439, $thursday), 720, 'batch hours of a day');
+    # Minute 0 is Thursday 1 January 1970.
+    is(UUT::_episode_expected('none', 0, 2 * 1440 - 1), 2880, 'two whole days');
+    is(UUT::_episode_expected('online+no-weekends', 0, 7 * 1440 - 1), 5 * 540, 'a week of online weekday hours');
+    is(UUT::_episode_expected('online', 500, 599), 100, 'a part of a day is counted by the minute');
+    is(UUT::_episode_expected('batch', 0, 1439), 720, 'batch hours of a day');
+    is(UUT::_episode_expected('batch+no-weekends', 2 * 1440, 3 * 1440 - 1), 0, 'none on a Saturday where weekends are excluded');
 }
 
 # The pass, on a staged file: two LPARs, 40 days of one-minute readings; lpar-a has the episodes, in online hours.

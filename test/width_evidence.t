@@ -18,7 +18,8 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_width_add_minute _width_figures _width_compare _width_row _width_assessable _width_limited_history _width_evidence _width_label
-                 _width_review_phrase _width_review_verdict _width_lines _exposure_totals _exposure_population_label _rationale_wrap))
+                 _width_review_phrase _width_review_verdict _width_lines _exposure_totals _exposure_population_label _rationale_wrap
+                 _calendar_of_vm _profile_calendar_binding _profile_calendar _calendars_standard _calendar_build))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -31,6 +32,7 @@ use List::Util qw(max min);
 use JSON;
 our \%WIDTH_EVIDENCE_RULE = $rule;
 our \@MEMBER_EXPOSURE_COLUMNS = (1 .. 7);
+our (\$PROFILE_HOURS_CLOCK_NAME, \$CURRENT_MGSYS, \$vms_config, \%PROFILE_CALENDAR, \%PROFILE_CALENDAR_NAMED, \%PROFILE_CALENDAR_BINDING_OF);
 } . $code . "\n1;\n" or die "harness eval failed: $@\n";
 
 # A tracker as the evidence pass leaves it: 30 days, every profile minute paired.

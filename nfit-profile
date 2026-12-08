@@ -1150,6 +1150,20 @@ if ($help)
 # The VM configuration (nfit.vms.cfg), read below for an analysis and here for a finalisation.
 my $vms_config;
 
+# Calendars of the profile hours (v10 step 1b). Key -> { bits, ranges, days, minutes, name, text }. The standard
+# calendars of the -online, -batch and -no-weekends flags are built in under the keys the evidence and history use
+# (none, online, batch, each also with '+no-weekends'). A configured calendar ([calendar:<name>] in nfit.profiles.cfg,
+# [CALENDAR:<name>] in nfit.vms.cfg) that admits the same minutes on the same weekdays takes the standard key, any other
+# 'cal-<name>'. A profile's `calendar` key names one; online_calendar and batch_calendar (an LPAR's section, then
+# [MGSYS:], then [GLOBAL]) replace the standard online or batch hours of an LPAR's profiles (_calendars_resolve).
+my %PROFILE_CALENDAR;
+my %PROFILE_CALENDAR_NAMED;     # configured name -> key
+my %PROFILES_CFG_CALENDARS;     # name -> { hours, days, line }, from nfit.profiles.cfg (load_profile_definitions)
+my %PROFILE_CALENDARS_FILE_OF;  # staged directory -> the --calendars file given to nfit ('' when none is needed)
+my %PROFILE_CALENDAR_BINDING_OF;# managed system -> { default => { class => key }, by_vm => { LPAR => { class => key } } }
+my @STANDARD_CALENDAR_KEYS = ('none', 'none+no-weekends', 'online', 'online+no-weekends', 'batch', 'batch+no-weekends');
+my @CALENDAR_DAY_NAMES = qw(sun mon tue wed thu fri sat);
+
 # Finalisation of a planning cycle: no analysis is run and no staged samples are read. The VM configuration gives
 # the reports the names and groups of the managed systems (no sizing figure is taken from it here: the policies are
 # in the saved plans). The cycle has checked that it is the file its analyses read.
@@ -1555,6 +1569,13 @@ if (@{ $vms_config->{errors} // [] })
     print STDERR "  [ERROR] nfit.vms.cfg: correct the setting(s) above; no analysis was made\n";
     exit 2;
 }
+# Calendars of the profile hours (v10 step 1b): every configured calendar valid and every name resolved, before any run.
+if (my @calendar_errors = _calendars_resolve(\@profiles, $vms_config))
+{
+    print STDERR "  [ERROR] $_\n" foreach (@calendar_errors);
+    print STDERR "  [ERROR] correct the calendar setting(s) above; no analysis was made\n";
+    exit 2;
+}
 my $CURRENT_MGSYS;      # the managed system being analysed, as named under the staged data ([MGSYS:<name>] defaults)
 # Profile hours on a local clock (v10 QA-1). _profile_clock resolves, per staged system, the site's time zone
 # (nfit.vms.cfg timezone) and the clock of the cached timestamps; where the cache is UTC and the zone is not, the
@@ -1563,6 +1584,7 @@ my $CURRENT_MGSYS;      # the managed system being analysed, as named under the 
 my $PROFILE_LOCAL_TZ;   # the zone in effect for the system being analysed, or undef (times read as recorded)
 my %PROFILE_OFFSET_BY_HOUR;
 my %PROFILE_CLOCK_OF;   # staged directory -> the resolved clock (see _profile_clock)
+my $PROFILE_HOURS_CLOCK_NAME;   # the clock of the profile hours in planner text: the zone, UTC, the host's local time
 my %vm_tier_overrides = %{ $vms_config->{tiers} };
 
 # --- Generate CSV header columns ---
@@ -2677,7 +2699,10 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         }
         print {$LOG_FH} "  Profile hours      The hours a profile reads: online 08:00 to before 17:00 on weekdays, batch 18:00 to\n";
         print {$LOG_FH} "                     before 06:00, all hours otherwise, on the clock stated under Report Details: the\n";
-        print {$LOG_FH} "                     site's time zone (timezone in nfit.vms.cfg) where the staged times are UTC.\n";
+        print {$LOG_FH} "                     site's time zone (timezone in nfit.vms.cfg) where the staged times are UTC. A\n";
+        print {$LOG_FH} "                     profile or an LPAR can have a calendar of its own (calendar in nfit.profiles.cfg;\n";
+        print {$LOG_FH} "                     online_calendar, batch_calendar in nfit.vms.cfg); its block then states its\n";
+        print {$LOG_FH} "                     Profile Hours.\n";
         print {$LOG_FH} "\n";
         print {$LOG_FH} "  Planning profile   The profile that carries an LPAR's sizing decision: the one matching its\n";
         print {$LOG_FH} "                     configured TIER, or tier 3 on the hinted pattern (O3/B3/G3) where no\n";
@@ -4331,6 +4356,13 @@ sub log_profile_rationale
     printf {$fh} "Tier Source                                            : %s\n", _planner_code('tier', $vm_map_ref->{Hinting}{TierPolicySource});
     printf {$fh} "VM Planning Profile                                    : %s\n", $vm_map_ref->{Hinting}{ResolvedPlanningProfile} // "N/A";
     printf {$fh} "Profile Processed                                      : %s\n", $profile_description_log;
+    # The profile's hours where they are not the standard hours of its flags: a calendar of its own, or the LPAR's own
+    # online or batch calendar (v10 step 1b).
+    my $standard_hours = _calendar_population_of_flags($profile_ref->{flags});
+    my $own_hours = _calendar_of_vm($standard_hours, $vm_name);
+    printf {$fh} "Profile Hours                                          : %s%s\n", _exposure_population_label($own_hours),
+        ($own_hours ne $standard_hours) ? " (this LPAR's own; nfit.vms.cfg)" : ''
+        if ($own_hours =~ /^cal-/ || $own_hours ne $standard_hours);
     my $policy_audit_for_log =
         $vm_map_ref->{CoreResults}{Profile_rVCPU_Explain}{$profile_being_adjusted} // {};
     if (defined $policy_audit_for_log->{RecommendationPath}) {
@@ -5983,6 +6015,22 @@ sub load_profile_definitions {
         $line =~ s/^\s+|\s+$//g; # Trim whitespace
         next if $line eq '';
 
+        if ($line =~ /^\s*\[\s*calendar\s*:\s*([^\]]*?)\s*\]\s*$/i) { # A calendar of the profile hours (v10 step 1b)
+            my $name = lc($1);
+            die "[ERROR] $filepath line $.: [calendar:$name]: a calendar is named with letters, digits, '-' and '_'.\n"
+                unless ($name =~ /^[a-z0-9][a-z0-9_-]*$/);
+            die "[ERROR] $filepath line $.: [calendar:$name] is defined twice.\n" if exists $PROFILES_CFG_CALENDARS{$name};
+            $PROFILES_CFG_CALENDARS{$name} = { line => $. };
+            $current_profile = undef;
+            $last_key = "calendar:$name";
+            next;
+        } elsif ($last_key =~ /^calendar:/ && $line =~ /^\s*([^=]+?)\s*=\s*(.*)$/) {
+            my ($key, $value) = (lc($1), $2);
+            (my $name = $last_key) =~ s/^calendar://;
+            die "[ERROR] $filepath line $.: [calendar:$name] takes hours and days only, not '$key'.\n" unless ($key eq 'hours' || $key eq 'days');
+            $PROFILES_CFG_CALENDARS{$name}{$key} = $value;
+            next;
+        }
         if ($line =~ /^\s*\[\s*([^\]]+?)\s*\]\s*$/) { # New section
             my $section_name = $1;
             $current_profile = { name => $section_name, flags => '', runq_behavior => 'default', csv_output => 1 };
@@ -6001,6 +6049,9 @@ sub load_profile_definitions {
                 $current_profile->{runq_behavior} = $value;
             } elsif ($key eq 'csv_output') {
                 $current_profile->{csv_output} = ($value =~ /^(true|1|yes)$/i) ? 1 : 0;
+            } elsif ($key eq 'calendar') {
+                # The profile's calendar, by name; resolved to flags by _calendars_resolve (v10 step 1b).
+                $current_profile->{calendar} = lc($value);
             }
         } elsif ($current_profile && $last_key eq 'nfit_flags') { # Continuation of nfit_flags
             $current_profile->{flags} .= " $line";
@@ -8846,26 +8897,24 @@ sub _profile_tier_floor
 # followed in its current configuration state, once per calendar of the
 # profiles (all hours, online, batch; with or without weekends).
 # ==============================================================================
-# The calendar of a profile's nfit flags: "<none|online|batch>|<1 where weekends are excluded>".
+# The calendar of a profile's nfit flags: "<none|online|batch|cal-<name>>|<1 where weekends are excluded>".
 sub _episode_class
 {
     my ($flags) = @_;
     $flags //= '';
-    my $filter = ($flags =~ /(?:^|\s)-{1,2}online\b/) ? 'online' : ($flags =~ /(?:^|\s)-{1,2}batch\b/) ? 'batch' : 'none';
+    my ($configured) = ($flags =~ /(?:^|\s)--calendar\s+(cal-[a-z0-9_-]+)/);
+    my $filter = ($flags =~ /(?:^|\s)-{1,2}online\b/) ? 'online' : ($flags =~ /(?:^|\s)-{1,2}batch\b/) ? 'batch' : $configured // 'none';
     return $filter . '|' . (($flags =~ /(?:^|\s)-{1,2}no-weekends\b/) ? 1 : 0);
 }
 
-# Whether a calendar admits a minute of the day (0..1439) on a day that is or is not a weekend day. As nfit:
-# online 08:00 up to 17:00; batch from 18:00 and before 06:00.
-sub _episode_admits
+# The calendar key (population) of an episode class: 'online|1' is online+no-weekends.
+sub _episode_population
 {
-    my ($class, $of_day, $weekend) = @_;
-    my ($filter, $weekdays_only) = split /\|/, $class;
-    return 0 if ($weekdays_only && $weekend);
-    return ($of_day >= 480 && $of_day < 1020) ? 1 : 0 if ($filter eq 'online');
-    return ($of_day >= 1080 || $of_day < 360) ? 1 : 0 if ($filter eq 'batch');
-    return 1;
+    my ($class) = @_;
+    my ($filter, $weekdays_only) = split /\|/, ($class // 'none|0');
+    return $filter . ($weekdays_only ? '+no-weekends' : '');
 }
+
 
 # A new accumulator: { n, floor, win (readings of the present run, values ascending: its first is the lowest of the
 # last n minutes), run (length of the present run), last (its last minute), best { day => highest level held n
@@ -8908,27 +8957,27 @@ sub _episode_add
     return;
 }
 
-# The minutes a calendar admits from minute $from to minute $to (both counted). $weekend_of: code ref, day number -> 1
-# on a weekend day.
+# The minutes a calendar (a key of _profile_calendar) admits from minute $from to minute $to (both counted; minutes on
+# the clock of the profile hours, counted from the epoch).
 sub _episode_expected
 {
-    my ($class, $from, $to, $weekend_of) = @_;
+    my ($calendar, $from, $to) = @_;
     return 0 if ($to < $from);
-    my ($filter) = split /\|/, $class;
-    my $per_day = ($filter eq 'online') ? 540 : ($filter eq 'batch') ? 720 : 1440;
+    my $c = _profile_calendar($calendar) or return 0;
+    my @per_weekday = map { unpack('%32b*', substr($c->{bits}, $_ * 180, 180)) } 0 .. 6;
     my $total = 0;
     foreach my $day (int($from / 1440) .. int($to / 1440))
     {
-        my $weekend = $weekend_of->($day) ? 1 : 0;
+        my $weekday = ($day + 4) % 7;                  # 1 January 1970 was a Thursday; 0 = Sunday
         my ($first, $last) = ($day * 1440, $day * 1440 + 1439);
         if ($first >= $from && $last <= $to)
         {
-            $total += $per_day if (_episode_admits($class, 600, $weekend) || _episode_admits($class, 1200, $weekend));
+            $total += $per_weekday[$weekday];
             next;
         }
         $first = $from if ($first < $from);
         $last  = $to   if ($last > $to);
-        $total += scalar(grep { _episode_admits($class, $_ % 1440, $weekend) } $first .. $last);
+        $total += scalar(grep { vec($c->{bits}, $weekday * 1440 + ($_ % 1440), 1) } $first .. $last);
     }
     return $total;
 }
@@ -9031,26 +9080,29 @@ sub _episode_evidence_before_sizing
         my $from = max($window_from, int($state->{start_epoch} / 60));
         my $to   = min($window_to, int($state->{end_epoch} / 60));
         next if ($to < $from);
-        $follow{$vm} = { from => $from, to => $to, pending => undef, cpuLimit => _cpu_credible_limit($states->{$vm}), hours => [ (0) x 48 ],
+        # Each class on the LPAR's own calendar (an online or batch calendar of its own, v10 step 1b).
+        my %calendar = map { ($_ => _calendar_of_vm(_episode_population($_), $vm)) } @$classes_aref;
+        $follow{$vm} = { from => $from, to => $to, pending => undef, cpuLimit => _cpu_credible_limit($states->{$vm}),
+                         calendar => \%calendar, bits => { map { ($_ => _profile_calendar($calendar{$_})->{bits}) } @$classes_aref },
+                         sampled => { map { ($_ => 0) } @$classes_aref },
                          acc => { map { my $class = $_; ($class => { map { $_ => _episode_new($_) } @{ $needs->{$class} } }) } @$classes_aref } };
     }
     return undef unless (%follow);
-    my (%day_of, %weekend);
+    my %day_of;
     my $floor = $EPISODE_RULE{floorCores};
-    # One reading of an LPAR-minute. Every reading is counted by hour (the coverage of each calendar is summed from
-    # the hours at the end); only a reading above the floor of the rule reaches the accumulators. A reading at or
-    # below it need not: the next one above finds the minute before it missing, which ends the run by itself.
+    # One reading of an LPAR-minute. Every reading its calendar admits counts towards the coverage of the class; only a
+    # reading above the floor of the rule reaches the accumulators. A reading at or below it need not: the next one
+    # above finds the minute before it missing, which ends the run by itself.
     my $commit = sub
     {
         my ($t, $minute, $value) = @_;
         my $day = int($minute / 1440);
-        my $of_day = $minute % 1440;
-        my $weekend_day = $weekend{$day} //= do { my $dow = ($day + 4) % 7; ($dow == 0 || $dow == 6) ? 1 : 0 };
-        $t->{hours}[ ($weekend_day ? 24 : 0) + int($of_day / 60) ]++;
-        return if ($value <= $floor);
+        my $slot = (($day + 4) % 7) * 1440 + $minute % 1440;
         foreach my $class (@$classes_aref)
         {
-            next unless (_episode_admits($class, $of_day, $weekend_day));
+            next unless (vec($t->{bits}{$class}, $slot, 1));
+            $t->{sampled}{$class}++;
+            next if ($value <= $floor);
             _episode_add($_, $minute, $day, $value) for values %{ $t->{acc}{$class} };
         }
     };
@@ -9081,8 +9133,6 @@ sub _episode_evidence_before_sizing
         {
             my ($y, $mo, $d) = $date =~ /^(\d{4})-(\d{2})-(\d{2})$/ or next;
             $day = $day_of{$date} = int(Time::Local::timegm(0, 0, 0, $d, $mo - 1, $y) / 86400);
-            my $dow = ($day + 4) % 7;                      # 1 January 1970 was a Thursday; 0 = Sunday
-            $weekend{$day} = ($dow == 0 || $dow == 6) ? 1 : 0;
         }
         my $minute = $day * 1440 + substr($ts, 11, 2) * 60 + substr($ts, 14, 2);
         next if ($minute < $t->{from} || $minute > $t->{to});
@@ -9097,7 +9147,6 @@ sub _episode_evidence_before_sizing
         $t->{pending} = [ $minute, $value + 0 ];
     }
     close $in;
-    my $weekend_of = sub { my ($day) = @_; my $dow = ($day + 4) % 7; return ($dow == 0 || $dow == 6) ? 1 : 0; };
     foreach my $vm (keys %follow)
     {
         my $t = $follow{$vm};
@@ -9105,10 +9154,9 @@ sub _episode_evidence_before_sizing
         my $state_days = int(($t->{to} - $t->{from} + 1) / 1440 + 0.5);
         foreach my $class (@$classes_aref)
         {
-            # The calendars change on the hour, so the readings of a calendar are a sum of the hourly counts.
-            my $sampled = sum0(map { _episode_admits($class, ($_ % 24) * 60, ($_ >= 24 ? 1 : 0)) ? $t->{hours}[$_] : 0 } 0 .. 47);
-            my $expected = _episode_expected($class, int(_profile_local_epoch($t->{from} * 60) / 60),
-                                             int(_profile_local_epoch($t->{to} * 60) / 60), $weekend_of);
+            my $sampled = $t->{sampled}{$class};
+            my $expected = _episode_expected($t->{calendar}{$class}, int(_profile_local_epoch($t->{from} * 60) / 60),
+                                             int(_profile_local_epoch($t->{to} * 60) / 60));
             $EPISODE_WIDTH{$vm}{$class}{$_} = _episode_result($t->{acc}{$class}{$_}, $expected, $state_days, $sampled) for @{ $needs->{$class} };
         }
     }
@@ -16385,7 +16433,7 @@ sub _ha_role_evidence
             ? $map_ref->{$vm}{Hinting}{ResolvedPlanningProfile} : undef;
         $planning //= _resolve_vm_tier_pattern_policy((_vms_config_settings($vm)->{tier} // ''), '', \@profiles,
             _vm_lpar_type($vm))->{ResolvedPlanningProfile};
-        return $population_of->{$planning // ''} // 'none';
+        return _calendar_of_vm($population_of->{$planning // ''} // 'none', $vm);
     };
 
     my @result;
@@ -19263,7 +19311,7 @@ sub _width_lines
     {
         my @lines = (_rationale_wrap(sprintf('%s (%d VP%s, %s)%s. Limited history: %d day%s in the current configuration, %d needed for a comparison; '
             . 'PhysC and PhysB both present in %s of the profile minutes. The minutes observed are shown; no verdict is drawn from them.',
-            $vm, $r->{installedVPs}, $s->($r->{installedVPs}), _exposure_population_label($r->{population}), $context,
+            $vm, $r->{installedVPs}, $s->($r->{installedVPs}), _exposure_population_label($r->{population}, $vm), $context,
             $r->{stateDays}, $s->($r->{stateDays}), $WIDTH_EVIDENCE_RULE{minStateDays}, $pct->($r->{coverage})), '    ', '      '));
         foreach my $row (@{ $r->{widths} })
         {
@@ -19283,7 +19331,7 @@ sub _width_lines
         return (_rationale_wrap(sprintf('%s%s. Not assessed: %s.', $vm, $context, $r->{reason}), '    ', '      '));
     }
     my $head = sprintf('%s (%s%d VP%s, %s, %d days)%s', $vm, ($r->{capped} ? sprintf('capped at %.2f, ', $r->{entitlement}) : ''),
-        $r->{installedVPs}, $s->($r->{installedVPs}), _exposure_population_label($r->{population}), $r->{stateDays}, $context);
+        $r->{installedVPs}, $s->($r->{installedVPs}), _exposure_population_label($r->{population}, $vm), $r->{stateDays}, $context);
     push @out, _rationale_wrap($head, '    ', '      ');
     foreach my $row (@{ $r->{widths} })
     {
@@ -28297,9 +28345,12 @@ sub _profile_definitions_fingerprint
     my @parts;
     foreach my $p (sort { ($a->{name} // '') cmp ($b->{name} // '') } grep { ref($_) eq 'HASH' } @{ $profiles_aref // [] })
     {
-        my $flags = $p->{flags} // '';
+        # A profile with a calendar (v10 step 1b) is fingerprinted as written: its own flags and its calendar's name,
+        # hours and days, so that an edit of the calendar shows and nfit-forecast can state the same from the files.
+        my $flags = $p->{flags_written} // $p->{flags} // '';
         $flags =~ s/^\s+|\s+$//g;
         $flags =~ s/\s+/ /g;
+        $flags .= ' @calendar=' . $p->{calendar_text} if (defined $p->{calendar_text});
         push @parts, ($p->{name} // '') . '=' . $flags;
     }
     return 'flags-1:' . Digest::MD5::md5_hex(join('|', @parts));
@@ -34125,6 +34176,8 @@ sub _profile_clock
           convert => ($basis eq 'utc' && defined $zone && $zone ne 'UTC') ? 1 : 0 };
     };
     my $zone = $clock->{convert} ? $clock->{zone} : undef;
+    $PROFILE_HOURS_CLOCK_NAME = defined $zone ? $zone : ($clock->{clock} eq 'utc') ? 'UTC'
+                              : ($clock->{clock} eq 'local') ? "the host's local time" : 'the recorded clock';
     if (($zone // '') ne ($PROFILE_LOCAL_TZ // ''))
     {
         $PROFILE_LOCAL_TZ = $zone;
@@ -34149,11 +34202,280 @@ sub _profile_clock_text
 }
 
 # The --local-timezone option of an engine call for a staged directory ('' where its hours are read as recorded).
+# ==============================================================================
+# Calendars of the profile hours (v10 step 1b), as nfit reads them
+# (_calendar_define and _calendar_key in nfit): ranges are half-open minutes of
+# the day, a range whose end is not after its start is a shift belonging to the
+# day it started, and the standard calendars are the flags exactly (batch is two
+# ranges judged on each reading's own day).
+# ==============================================================================
+sub _calendars_standard
+{
+    return if (exists $PROFILE_CALENDAR{none});
+    foreach my $week ([ '', [ 0 .. 6 ] ], [ '+no-weekends', [ 1 .. 5 ] ])
+    {
+        $PROFILE_CALENDAR{ 'none' . $week->[0] }   = _calendar_build([ [ 0, 1440 ] ], $week->[1]);
+        $PROFILE_CALENDAR{ 'online' . $week->[0] } = _calendar_build([ [ 480, 1020 ] ], $week->[1]);
+        $PROFILE_CALENDAR{ 'batch' . $week->[0] }  = _calendar_build([ [ 0, 360 ], [ 1080, 1440 ] ], $week->[1]);
+    }
+    return;
+}
+
+# { bits (one bit per weekday * 1440 + minute, weekday 0 = Sunday), ranges, days { weekday => 1 }, minutes (one operating day) }
+sub _calendar_build
+{
+    my ($ranges, $days) = @_;
+    my %day = map { $_ => 1 } @$days;
+    my $bits = "\0" x (7 * 1440 / 8);
+    my $minutes = 0;
+    foreach my $r (@$ranges)
+    {
+        my ($from, $to) = @$r;
+        my $shift = ($to <= $from) ? 1 : 0;
+        $minutes += $shift ? (1440 - $from + $to) : ($to - $from);
+        foreach my $weekday (keys %day)
+        {
+            if ($shift)
+            {
+                vec($bits, $weekday * 1440 + $_, 1) = 1 for ($from .. 1439);
+                vec($bits, (($weekday + 1) % 7) * 1440 + $_, 1) = 1 for (0 .. $to - 1);
+            }
+            else
+            {
+                vec($bits, $weekday * 1440 + $_, 1) = 1 for ($from .. $to - 1);
+            }
+        }
+    }
+    return { bits => $bits, ranges => [ map { [@$_] } @$ranges ], days => \%day, minutes => $minutes };
+}
+
+# A calendar's hours and days as written ('07:00-12:00, 13:00-18:00'; 'mon-fri, sun'): (ranges, weekdays, undef) or
+# (undef, undef, what is wrong). 24:00 ends a day; ranges may not overlap; a day range may wrap ('sat-mon').
+sub _calendar_parse
+{
+    my ($hours, $days) = @_;
+    return (undef, undef, 'hours are missing (hours = HH:MM-HH:MM, ...)') unless (defined $hours && $hours =~ /\S/);
+    return (undef, undef, 'days are missing (days = mon-fri, ...)') unless (defined $days && $days =~ /\S/);
+    my (@ranges, %day, @cover);
+    foreach my $part (split /\s*,\s*/, lc($hours =~ s/^\s+|\s+$//gr))
+    {
+        my @t = ($part =~ /^(\d\d):(\d\d)\s*-\s*(\d\d):(\d\d)$/);
+        return (undef, undef, "'$part' is not a range of hours (HH:MM-HH:MM)")
+            unless (@t && $t[0] <= 23 && $t[1] <= 59 && $t[3] <= 59 && ($t[2] <= 23 || ($t[2] == 24 && $t[3] == 0)));
+        my ($from, $to) = ($t[0] * 60 + $t[1], $t[2] * 60 + $t[3]);
+        return (undef, undef, "'$part' is empty; a day is 00:00-24:00") if ($from == $to);
+        my $end = ($to <= $from) ? $to + 1440 : $to;
+        foreach my $minute ($from .. $end - 1)
+        {
+            return (undef, undef, "'$part' overlaps another range") if ($cover[$minute % 1440]++);
+        }
+        push @ranges, [ $from, $to ];
+    }
+    my %index = map { ($CALENDAR_DAY_NAMES[$_] => $_) } 0 .. 6;
+    foreach my $part (split /\s*,\s*/, lc($days =~ s/^\s+|\s+$//gr))
+    {
+        my @d = ($part =~ /^([a-z]{3})(?:\s*-\s*([a-z]{3}))?$/);
+        return (undef, undef, "'$part' is not a day or a range of days (mon, tue, ... sun; mon-fri)")
+            unless (@d && exists $index{ $d[0] } && (!defined $d[1] || exists $index{ $d[1] }));
+        my ($i, $j) = ($index{ $d[0] }, $index{ $d[1] // $d[0] });
+        for (my $k = $i; ; $k = ($k + 1) % 7)
+        {
+            $day{$k} = 1;
+            last if ($k == $j);
+        }
+    }
+    return ([ sort { $a->[0] <=> $b->[0] } @ranges ], [ sort { $a <=> $b } keys %day ], undef);
+}
+
+# Days of the week as a planner reads them: 'every day', 'mon-fri', 'mon-wed, sat' (runs of three or more as a range).
+sub _calendar_days_text
+{
+    my ($days) = @_;
+    my %on = map { $_ => 1 } @$days;
+    return 'every day' if (keys %on == 7);
+    my @order = (1 .. 6, 0);                           # Monday first
+    my (@parts, @run);
+    foreach my $d (@order, undef)
+    {
+        if (defined $d && $on{$d}) { push @run, $d; next; }
+        next unless (@run);
+        push @parts, (@run >= 3) ? "$CALENDAR_DAY_NAMES[$run[0]]-$CALENDAR_DAY_NAMES[$run[-1]]" : map { $CALENDAR_DAY_NAMES[$_] } @run;
+        @run = ();
+    }
+    return join(', ', @parts);
+}
+
+# The calendar of a key (the standard calendars on first use).
+sub _profile_calendar
+{
+    my ($key) = @_;
+    _calendars_standard();
+    return $PROFILE_CALENDAR{$key // 'none'};
+}
+
+# The calendar key of a profile's nfit flags (as the transform manifest reads them).
+sub _calendar_population_of_flags
+{
+    my ($flags) = @_;
+    return _episode_population(_episode_class($flags));
+}
+
+# The nfit flags of a calendar key: the standard flags for a standard calendar, else --calendar cal-<name>.
+sub _calendar_flags
+{
+    my ($key) = @_;
+    return "--calendar $key" if ($key =~ /^cal-/);
+    my ($filter, $weekdays) = split /\+/, $key, 2;
+    return join(' ', ($filter eq 'none' ? () : ("-$filter")), (defined $weekdays ? ('-no-weekends') : ()));
+}
+
+# Resolves the configured calendars, the profiles' calendar keys and the rebinding settings; returns the errors.
+sub _calendars_resolve
+{
+    my ($profiles_aref, $config) = @_;
+    my (@errors, %invalid, %as_written);
+    _calendars_standard();
+    my %sources = ('nfit.profiles.cfg' => \%PROFILES_CFG_CALENDARS, 'nfit.vms.cfg' => (ref($config) eq 'HASH' ? ($config->{calendars} // {}) : {}));
+    foreach my $file (sort keys %sources)
+    {
+        foreach my $name (sort keys %{ $sources{$file} })
+        {
+            my $c = $sources{$file}{$name};
+            # The calendar as written, for the profile fingerprint (nfit-forecast reads the files alike).
+            $as_written{$name} = join('|', map { lc(($c->{$_} // '') =~ s/\s+/ /gr =~ s/^ | $//gr) } qw(hours days));
+            if (exists $PROFILE_CALENDAR_NAMED{$name})
+            {
+                push @errors, "calendar '$name' is defined in both nfit.profiles.cfg and nfit.vms.cfg; a calendar has one definition";
+                next;
+            }
+            my ($ranges, $days, $error) = _calendar_parse($c->{hours}, $c->{days});
+            if (defined $error)
+            {
+                push @errors, sprintf('%s line %d, calendar %s: %s', $file, $c->{line} // 0, $name, $error);
+                $invalid{$name} = 1;
+                next;
+            }
+            my $entry = _calendar_build($ranges, $days);
+            my ($standard) = grep { $PROFILE_CALENDAR{$_}{bits} eq $entry->{bits} } @STANDARD_CALENDAR_KEYS;
+            my $key = $standard // "cal-$name";
+            $entry->{name} = $name;
+            $entry->{source} = $file;
+            $entry->{text} = join(', ', map { sprintf('%02d:%02d-%02d:%02d', int($_->[0] / 60), $_->[0] % 60, int($_->[1] / 60), $_->[1] % 60) } @$ranges)
+                           . ', ' . _calendar_days_text($days);
+            $PROFILE_CALENDAR{$key} = $entry unless (defined $standard);
+            $PROFILE_CALENDAR_NAMED{$name} = $key;
+        }
+    }
+    foreach my $p (@{ $profiles_aref // [] })
+    {
+        next unless (ref($p) eq 'HASH' && defined $p->{calendar});
+        my $name = $p->{calendar};
+        if (($p->{flags} // '') =~ /(?:^|\s)-{1,2}(?:online|batch|no-weekends|calendar)\b/)
+        {
+            push @errors, "profile [$p->{name}] has calendar = $name and hour flags (-online, -batch, -no-weekends) in nfit_flags; give its hours one way";
+            next;
+        }
+        my $key = $PROFILE_CALENDAR_NAMED{$name};
+        next if ($invalid{$name});                   # its own error is reported
+        if (!defined $key)
+        {
+            push @errors, "profile [$p->{name}]: calendar '$name' is not defined ([calendar:$name] in nfit.profiles.cfg or [CALENDAR:$name] in nfit.vms.cfg)";
+            next;
+        }
+        my $flags = _calendar_flags($key);
+        $p->{flags_written} = $p->{flags} // '';
+        $p->{flags} = join(' ', grep { $_ ne '' } ($p->{flags} // ''), $flags);
+        $p->{calendar_text} = "$name\{$as_written{$name}\}";
+    }
+    if (ref($config) eq 'HASH')
+    {
+        my @scopes = ([ '[GLOBAL]', $config->{global} // {} ],
+                      (map { [ "[MGSYS:$_]", $config->{mgsys}{$_} ] } sort keys %{ $config->{mgsys} // {} }),
+                      (map { [ "[$_]", $config->{vms}{$_} ] } sort keys %{ $config->{vms} // {} }));
+        foreach my $scope (@scopes)
+        {
+            foreach my $setting (qw(online_calendar batch_calendar))
+            {
+                my $name = $scope->[1]{$setting};
+                next if (!defined $name || $invalid{$name});
+                push @errors, "nfit.vms.cfg $scope->[0]: $setting = $name: the calendar is not defined ([calendar:$name] in nfit.profiles.cfg or [CALENDAR:$name] in nfit.vms.cfg)"
+                    unless (defined $PROFILE_CALENDAR_NAMED{$name});
+            }
+        }
+    }
+    return @errors;
+}
+
+# The rebinding of the online and batch hours on a managed system (as named under the staged data): { default =>
+# { class => key } (its [MGSYS:], else [GLOBAL]), by_vm => { LPAR => { class => key } } (an LPAR's own settings) }.
+sub _profile_calendar_binding
+{
+    my ($mgsys) = @_;
+    $mgsys //= '';
+    return $PROFILE_CALENDAR_BINDING_OF{$mgsys} //= do
+    {
+        my %binding = (default => {}, by_vm => {});
+        if (ref($vms_config) eq 'HASH')
+        {
+            foreach my $class (qw(online batch))
+            {
+                my $name = ($vms_config->{mgsys}{$mgsys} // {})->{"${class}_calendar"} // ($vms_config->{global} // {})->{"${class}_calendar"};
+                $binding{default}{$class} = $PROFILE_CALENDAR_NAMED{$name} if (defined $name && defined $PROFILE_CALENDAR_NAMED{$name});
+                foreach my $vm (keys %{ $vms_config->{vms} // {} })
+                {
+                    my $own = $vms_config->{vms}{$vm}{"${class}_calendar"};
+                    $binding{by_vm}{$vm}{$class} = $PROFILE_CALENDAR_NAMED{$own} if (defined $own && defined $PROFILE_CALENDAR_NAMED{$own});
+                }
+            }
+        }
+        \%binding;
+    };
+}
+
+# The calendar a population (a standard or configured calendar key) has for an LPAR: its own online or batch calendar
+# where one is set (an LPAR's section, then the managed system's), for the standard online and batch hours only, on
+# the managed system being analysed.
+sub _calendar_of_vm
+{
+    my ($key, $vm) = @_;
+    $key //= 'none';
+    my ($filter) = split /\+/, $key, 2;
+    return $key unless (defined $vm && ($filter eq 'online' || $filter eq 'batch'));
+    my $binding = _profile_calendar_binding($CURRENT_MGSYS);
+    return (($binding->{by_vm}{$vm} // {})->{$filter}) // $binding->{default}{$filter} // $key;
+}
+
+# The --calendars file for nfit, written once per staged system where a configured calendar or a rebinding exists.
+sub _engine_calendars_flag
+{
+    my ($cache_dir) = @_;
+    my $dir = defined $cache_dir ? (abs_path($cache_dir) // $cache_dir) : '';
+    my $file = $PROFILE_CALENDARS_FILE_OF{$dir} //= do
+    {
+        my $binding = _profile_calendar_binding(basename($dir));
+        my %definitions = map { ($_ => { ranges => $PROFILE_CALENDAR{$_}{ranges}, days => [ map { 0 + $_ } sort keys %{ $PROFILE_CALENDAR{$_}{days} } ] }) }
+                          grep { /^cal-/ } keys %PROFILE_CALENDAR;
+        my %by_vm = map { ($_ => $binding->{by_vm}{$_}) } grep { %{ $binding->{by_vm}{$_} } } keys %{ $binding->{by_vm} };
+        if (!%definitions && !%{ $binding->{default} } && !%by_vm)
+        {
+            '';
+        }
+        else
+        {
+            my ($fh, $path) = File::Temp::tempfile('nfit_calendars_XXXXXX', SUFFIX => '.json', TMPDIR => 1, UNLINK => 1);
+            print {$fh} JSON->new->canonical->encode({ definitions => \%definitions, default => $binding->{default}, by_vm => \%by_vm });
+            close $fh;
+            $path;
+        }
+    };
+    return ($file ne '') ? sprintf(' --calendars "%s"', $file) : '';
+}
+
 sub _engine_clock_flag
 {
     my ($cache_dir) = @_;
     my $c = _profile_clock($cache_dir);
-    return $c->{convert} ? sprintf(' --local-timezone "%s"', $c->{zone}) : '';
+    return ($c->{convert} ? sprintf(' --local-timezone "%s"', $c->{zone}) : '') . _engine_calendars_flag($cache_dir);
 }
 
 # The local clock of an instant: the same wall-clock reading on the UTC scale (as nfit's _local_epoch), so that
@@ -34211,9 +34533,10 @@ sub _clock_window_at
 {
     my ($epoch) = @_;
     my $local = _profile_local_epoch($epoch);
-    my ($of_day, $weekday) = (($local % 86400) / 60, (int($local / 86400) + 4) % 7);
-    return ($weekday != 0 && $weekday != 6 && $of_day >= 480 && $of_day < 1020) ? 'online'
-         : ($of_day >= 1080 || $of_day < 360) ? 'batch' : 'other';
+    my ($of_day, $weekday) = (int(($local % 86400) / 60), (int($local / 86400) + 4) % 7);
+    # The standard hours, whatever an LPAR's own calendar: a pool's minutes are not one LPAR's.
+    return _exposure_population_admits('online+no-weekends', $weekday, $of_day) ? 'online'
+         : _exposure_population_admits('batch', $weekday, $of_day) ? 'batch' : 'other';
 }
 
 # Whether a population admits a minute, with the engine's filters
@@ -34223,32 +34546,26 @@ sub _clock_window_at
 sub _exposure_population_admits
 {
     my ($key, $day_of_week, $minute_of_day) = @_;
-    my ($filter, $weekday_rule) = split /\+/, ($key // 'none'), 2;
-    return 0 if (($weekday_rule // '') eq 'no-weekends' && ($day_of_week == 0 || $day_of_week == 6));
-    if ($filter eq 'none')
-    {
-        return 1;
-    }
-    if ($filter eq 'online')
-    {
-        return ($minute_of_day >= 480 && $minute_of_day < 1020) ? 1 : 0;
-    }
-    if ($filter eq 'batch')
-    {
-        return ($minute_of_day >= 1080 || $minute_of_day < 360) ? 1 : 0;
-    }
-    return 0;
+    my $c = _profile_calendar($key) or return 0;
+    return vec($c->{bits}, $day_of_week * 1440 + int($minute_of_day), 1);
 }
 
-# Planner-facing name of a population key.
+# Planner-facing name of a population key, on the clock of the profile hours; with an LPAR, its own calendar.
 sub _exposure_population_label
 {
-    my ($key) = @_;
+    my ($key, $vm) = @_;
+    $key = _calendar_of_vm($key, $vm) if (defined $vm);
+    my $clock = $PROFILE_HOURS_CLOCK_NAME // 'UTC';
+    if (($key // '') =~ /^cal-/)
+    {
+        my $c = _profile_calendar($key);
+        return $c ? sprintf('calendar %s (%s, %s)', $c->{name}, $c->{text}, $clock) : $key;
+    }
     my ($filter, $weekday_rule) = split /\+/, ($key // 'none'), 2;
     my %label = (
         none   => 'all hours',
-        online => 'online hours (08:00-17:00 UTC)',
-        batch  => 'batch hours (18:00-06:00 UTC)',
+        online => "online hours (08:00-17:00 $clock)",
+        batch  => "batch hours (18:00-06:00 $clock)",
     );
     my $text = $label{$filter} // $filter;
     $text .= ', weekdays only' if (($weekday_rule // '') eq 'no-weekends');
@@ -34812,8 +35129,9 @@ sub _exposure_process_day
         my $from = max($tracker->{from}, $day_start);
         my $to   = min($tracker->{to}, $day_end);
         next if ($from >= $to);
-        my $flags = $admits{ $tracker->{population} } //=
-            [ map { _population_admits_at($tracker->{population}, $day_start + $_ * 60) } 0 .. 1439 ];
+        # The LPAR's own calendar for its population (v10 step 1b); the record keeps the population's key.
+        my $calendar = $tracker->{calendar} //= _calendar_of_vm($tracker->{population}, $tracker->{vm});
+        my $flags = $admits{$calendar} //= [ map { _population_admits_at($calendar, $day_start + $_ * 60) } 0 .. 1439 ];
         my $member_minutes = $cpu_href->{ $tracker->{vm} } // {};
         my $pool_minutes   = $pool_minutes_href->{ $tracker->{pool} } // {};
         my @thresholds     = map { $_->{value} } @{ $tracker->{thresholds} };
@@ -34904,7 +35222,7 @@ sub _exposure_process_day
                     $jc->{contested}++;
                     my $guaranteed = (defined $ent && $b > $ent) ? $ent : $b;
                     push @{ $jc->{readings} }, [ $minute, $guaranteed,
-                            (_population_admits_at($jc->{population}, $minute) ? 1 : 0) ]
+                            (_population_admits_at(_calendar_of_vm($jc->{population}, $tracker->{vm}), $minute) ? 1 : 0) ]
                         if ($guaranteed > $jc->{floor} + $STRUCTURAL_ENT_TOLERANCE);
                 }
             }
@@ -35264,13 +35582,16 @@ sub _contested_history_read
 sub _population_window_days
 {
     my ($population, $from_date, $to_exclusive) = @_;
+    # A day counts where the population's calendar admits any minute on its weekday.
+    my $c = _profile_calendar($population // 'none');
     my $weekdays_only = (($population // '') =~ /\+no-weekends$/) ? 1 : 0;
     my $day = Time::Piece->strptime($from_date, '%Y-%m-%d');
     my $end = Time::Piece->strptime($to_exclusive, '%Y-%m-%d');
     my $n = 0;
     while ($day < $end)
     {
-        $n++ unless ($weekdays_only && ($day->_wday == 0 || $day->_wday == 6));
+        my $weekday = $day->_wday;
+        $n++ if ($c ? unpack('%32b*', substr($c->{bits}, $weekday * 180, 180)) > 0 : !($weekdays_only && ($weekday == 0 || $weekday == 6)));
         $day += 86400;
     }
     return $n;
@@ -36901,7 +37222,7 @@ sub _at_its_vps_report_lines
         my $total = sum0(map { $at->{$_} // 0 } @AT_CEILING_STATES);
         next unless ($total > 0);
         push @rows, sprintf("  %-${width}s  %d min: spare %d, tight with others busy %d, pool full with little other use %d, not observed %d%s.",
-                            $vm, $total, (map { $at->{$_} // 0 } @AT_CEILING_STATES), ($pop eq 'none' ? '' : ' (' . _exposure_population_label($pop) . ')')),
+                            $vm, $total, (map { $at->{$_} // 0 } @AT_CEILING_STATES), ($pop eq 'none' ? '' : ' (' . _exposure_population_label($pop, $vm) . ')')),
                     sprintf("  %-${width}s  %s", '', $reading{ _at_its_vps_reading($at) });
     }
     my @lines = ('  At its VPs     : minutes of the past windows, all hours, in which an LPAR consumed 95% or more of its',
@@ -37723,7 +38044,7 @@ sub _pressure_profile_text
     my ($t) = @_;
     my $p = $t->{pressure};
     my $smoothing = $p->{method} eq 'NONE' ? 'no smoothing' : sprintf('%d-minute %s', $p->{window}, $p->{method});
-    return sprintf('P%s, %s, %s', $p->{percentile}, $smoothing, _exposure_population_label($t->{population}));
+    return sprintf('P%s, %s, %s', $p->{percentile}, $smoothing, _exposure_population_label($t->{population}, $t->{vm}));
 }
 
 sub _pressure_count
@@ -38091,7 +38412,7 @@ sub _candidate_report
     {
         my $total = _exposure_totals($t);
         push @lines, sprintf('  %s pool %d, %s, state %s, paired/classified/expected minutes %d/%d/%d, full %d:',
-            $t->{vm}, $t->{pool}, _exposure_population_label($t->{population}), gmtime($t->{stateStart})->datetime,
+            $t->{vm}, $t->{pool}, _exposure_population_label($t->{population}, $t->{vm}), gmtime($t->{stateStart})->datetime,
             @$total{qw(paired classified expected scarce)});
         foreach my $i (0 .. $#{ $t->{thresholds} })
         {
@@ -39862,9 +40183,9 @@ sub _log_cut_exposure
             # The published figure first: a workload target below the PowerVM minimum is stated beside it, never as the figure.
             push @block, '', ($cut->{proposed} < $MIN_ENT_PER_VP - $FLOAT_EPSILON)
                 ? sprintf("  %s: reduce entitlement from %.2f to %.2f processing units (%s, %s; workload target %.2f, below the PowerVM minimum of %.2f for 1 VP)",
-                          $cut->{vm}, $cut->{current}, $MIN_ENT_PER_VP, $cut->{planning}, _exposure_population_label($cut->{population}), $cut->{proposed}, $MIN_ENT_PER_VP)
+                          $cut->{vm}, $cut->{current}, $MIN_ENT_PER_VP, $cut->{planning}, _exposure_population_label($cut->{population}, $cut->{vm}), $cut->{proposed}, $MIN_ENT_PER_VP)
                 : sprintf("  %s: reduce entitlement from %.2f to %.2f processing units (%s, %s)", $cut->{vm}, $cut->{current}, $cut->{proposed},
-                          $cut->{planning}, _exposure_population_label($cut->{population}));
+                          $cut->{planning}, _exposure_population_label($cut->{population}, $cut->{vm}));
             my @list = @{ $trackers_of{ $cut->{vm} } // [] };
             if (!@list)
             {
@@ -40363,9 +40684,11 @@ sub parse_vms_config
     $config{exists} = 1;
 
     my %vm_keys     = map { $_ => 1 } qw(tier ha_peer ha_role ha_sizing standby_share standby_entitlement lpar_type vios_peer
-                                         vios_sizing vios_takeover_margin standby_work_cores standby_work_hours standby_work_days);
+                                         vios_sizing vios_takeover_margin standby_work_cores standby_work_hours standby_work_days
+                                         online_calendar batch_calendar);
     my %global_keys = map { $_ => 1 } qw(ha_sizing standby_share standby_entitlement vios_sizing vios_takeover_margin
-                                         standby_work_cores standby_work_hours standby_work_days group_name timezone cache_clock);
+                                         standby_work_cores standby_work_hours standby_work_days group_name timezone cache_clock
+                                         online_calendar batch_calendar);
     my %choices     = (ha_role => [qw(auto active standby)], lpar_type => [qw(lpar vios)], cache_clock => [qw(utc local)],
                        ha_sizing => [qw(independent standby_share standby_fixed)], vios_sizing => [qw(combined match_larger independent)]);
 
@@ -40377,6 +40700,7 @@ sub parse_vms_config
     }
     my ($section, $tier_seen, %unknown_warned) = ('', 0);
     my $mgsys;          # the managed system of the [MGSYS:<name>] stanza being read; undef in a stanza that is refused
+    my $calendar;       # the calendar of the [CALENDAR:<name>] stanza being read; undef in a stanza that is refused
     my %ha_policy_keys = map { $_ => 1 } qw(ha_role ha_sizing standby_share standby_entitlement standby_work_cores standby_work_hours standby_work_days);
     my %fixed_at;       # stanza => line of its ha_sizing = standby_fixed
     my $warn = sub { push @{ $config{warnings} }, sprintf('line %d: %s', $., $_[0]); };
@@ -40393,6 +40717,27 @@ sub parse_vms_config
             $section   = (uc($1) eq 'GLOBAL') ? 'GLOBAL' : $1;
             $tier_seen = 0;
             $mgsys     = undef;
+            $calendar  = undef;
+            # A calendar of the profile hours (v10 step 1b): hours and days, named by online_calendar / batch_calendar.
+            if ($section =~ /^CALENDAR\s*:\s*(.*)$/i)
+            {
+                my $name = lc($1);
+                $section = "CALENDAR:$name";
+                if ($name !~ /^[a-z0-9][a-z0-9_-]*$/)
+                {
+                    $error->("a calendar is named with letters, digits, '-' and '_', as [CALENDAR:<name>]");
+                }
+                elsif (exists $config{calendars}{$name})
+                {
+                    $error->('this calendar is defined already; a calendar has one definition');
+                }
+                else
+                {
+                    $calendar = $name;
+                    $config{calendars}{$name} = { line => $. };
+                }
+                next;
+            }
             if ($section =~ /^MGSYS\s*:\s*(.*)$/i)
             {
                 my $name = $1;
@@ -40427,6 +40772,13 @@ sub parse_vms_config
         if ($section eq '')
         {
             $warn->("'$key' appears before any [section]; ignored");
+            next;
+        }
+        if ($section =~ /^CALENDAR:/)
+        {
+            next unless defined $calendar;          # a refused stanza: its error is recorded once
+            if ($key eq 'hours' || $key eq 'days') { $config{calendars}{$calendar}{$key} = $value; }
+            else                                   { $error->("a calendar takes hours and days only, not '$key'"); }
             next;
         }
         my $is_mgsys = ($section =~ /^MGSYS:/) ? 1 : 0;
@@ -40502,6 +40854,14 @@ sub parse_vms_config
             {
                 $error->("standby_share must be a fraction above 0 and at most 1 (for example 0.25); '$value' is not");
             }
+        }
+        elsif ($key eq 'online_calendar' || $key eq 'batch_calendar')
+        {
+            # The calendar replacing the standard online or batch hours; its definition is checked with the profiles
+            # (_calendars_resolve), as it may be in either file.
+            (my $name = lc($value)) =~ s/^\s+|\s+$//g;
+            if ($name =~ /^[a-z0-9][a-z0-9_-]*$/) { $store->{$key} = $name; }
+            else { $error->("$key names a calendar ([calendar:<name>] or [CALENDAR:<name>]); '$value' is not a calendar name"); }
         }
         elsif ($key eq 'timezone')
         {
@@ -40881,6 +41241,7 @@ sub build_transform_manifest {
         my $time_filter = 'none';
         if ($flags =~ / -online\b/)     { $time_filter = 'online'; }
         elsif ($flags =~ / -batch\b/)   { $time_filter = 'batch'; }
+        elsif ($flags =~ /(?:^|\s)--calendar\s+(cal-[a-z0-9_-]+)/) { $time_filter = $1; }   # a configured calendar (v10 step 1b)
         my $no_weekends = ($flags =~ / -no-weekends\b/) ? 1 : 0;
 
         # --- 1. PhysC Transform ---

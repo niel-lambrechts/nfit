@@ -15,14 +15,15 @@ close $fh;
 
 my $code = '';
 for my $name (qw(_timezone_known _utc_offset_at _offset_entry _local_epoch _utc_from_local
-                 _transform_excludes_day _paired_expected_by_day))
+                 _calendars_initialise _calendar_define _calendar_key _calendar_day_intervals _paired_expected_by_day))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
 }
 my $harness = "package UUT;\nuse strict;\nuse warnings;\nuse Time::Piece;\nuse Time::Local qw(timegm);\n"
     . "our \$local_timezone;\nour %LOCAL_OFFSET_BY_HOUR;\nour \$PAIRED_SECONDS_PER_DAY = 86400;\n"
-    . $code . "\n1;\n";
+    . "our (\$CALENDARS_SPEC, %CALENDAR, %CALENDAR_BY_VM, %CALENDAR_DEFAULT);\nuse JSON::PP qw(decode_json);\n"
+    . $code . "\n_calendars_initialise(undef);\n1;\n";
 eval $harness or die "harness eval failed: $@";
 
 my ($tests, $fails) = (0, 0);

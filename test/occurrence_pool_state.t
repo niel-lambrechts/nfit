@@ -23,7 +23,8 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT;\nuse JSON::PP; BEGIN { *JSON:: = \\%JSON::PP:: unless defined &JSON::true; }\n"
-         . "use Scalar::Util qw(looks_like_number);\nuse List::Util qw(sum sum0 min max);\nuse Time::Piece; use Time::Seconds;\n";
+         . "use Scalar::Util qw(looks_like_number);\nuse List::Util qw(sum sum0 min max);\nuse Time::Piece; use Time::Seconds;\n"
+         . "our (\$PROFILE_HOURS_CLOCK_NAME, \$CURRENT_MGSYS, \$vms_config, \%PROFILE_CALENDAR, \%PROFILE_CALENDAR_NAMED, \%PROFILE_CALENDAR_BINDING_OF);\n";   # standard calendars, no rebinding (v10 step 1b)
 foreach my $decl ('%MEMBER_EXPOSURE_RULES', '@AT_CEILING_STATES', '$CONTESTED_BUSY_PROJECTION', '$MEMBER_EXPOSURE_PROJECTION',
                   '$CONTESTED_BUSY_READER')
 {
@@ -33,7 +34,7 @@ foreach my $decl ('%MEMBER_EXPOSURE_RULES', '@AT_CEILING_STATES', '$CONTESTED_BU
     $code .= "$line\n";
 }
 for my $name (qw(_annotate_occurrence_pool_state _population_window_days _at_ceiling_minutes _at_its_vps_reading _at_its_vps_report_lines
-                  _exposure_population_label
+                  _exposure_population_label _calendar_of_vm _profile_calendar_binding _profile_calendar _calendars_standard _calendar_build
                   _contested_history_read _contested_month_reason _safe_dig))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";

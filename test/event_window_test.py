@@ -311,7 +311,7 @@ class EventWindowTests(unittest.TestCase):
                                       'DEFAULT_PERCENTILE', 'CONTESTED_LEVEL_RULE', 'contested_level_flag', 'CUT_PROTECTION_SHARE',
                                       'MEMBER_EXPOSURE_COLUMNS'))
         script = ('use strict; use warnings; use JSON; use Time::Piece; use List::Util qw(max min sum0); use Scalar::Util qw(looks_like_number);\n'
-                  + C.ceiling_consts(source) + consts + subs + r"""
+                  + C.CALENDAR_DECLS + C.ceiling_consts(source) + consts + subs + r"""
             local $/; my $in = decode_json(<STDIN>);
             my ($trackers, $summary) = _event_protection_trackers($in->{months}, $in->{db}, { lpar => 1 }, $in->{asof}, $in->{windows},
                                                                   { none => [ 'G3-95W15' ] }, $in->{min});

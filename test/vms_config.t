@@ -247,4 +247,18 @@ ok((grep { /timezone must be a time zone name known to this system .*'Africa\/Jo
 ok((grep { /cache_clock must be one of utc, local; 'gmt' is not/ } @{ $c->{errors} }), 'an unknown cache clock stops the run');
 ok(!defined $c->{vms}{vm1}{timezone}, 'timezone is a site or managed-system setting, not an LPAR one');
 
+# --- Calendars of the profile hours (v10 step 1b) ------------------------------------------------
+$c = cfg("[GLOBAL]\nonline_calendar = Extended\n[CALENDAR:Extended]\nhours = 07:00-19:00\ndays = mon-sun\n"
+       . "[MGSYS:Frame_K]\nbatch_calendar = night\n[vm1]\nonline_calendar = office\nbatch_calendar = night\n");
+is_deeply([ $c->{global}{online_calendar}, $c->{mgsys}{Frame_K}{batch_calendar}, @{ $c->{vms}{vm1} }{qw(online_calendar batch_calendar)} ],
+          [ 'extended', 'night', 'office', 'night' ], 'online_calendar and batch_calendar are read at every level, by name in lower case');
+is_deeply($c->{calendars}{extended}, { line => 3, hours => '07:00-19:00', days => 'mon-sun' }, 'a [CALENDAR:] section keeps its hours and days');
+ok(!exists $c->{vms}{'CALENDAR:extended'}, 'a calendar section is not an LPAR');
+is(scalar(@{ $c->{errors} }), 0, 'valid calendar settings raise no error');
+$c = cfg("[CALENDAR:a b]\nhours = 08:00-17:00\n[CALENDAR:x]\nhours = 08:00-17:00\ntier = 1\n[CALENDAR:X]\ndays = mon\n[vm1]\nonline_calendar = not a name\n");
+ok((grep { /\[CALENDAR:a b\]: a calendar is named with letters, digits/ } @{ $c->{errors} }), 'a calendar name with a space is an error');
+ok((grep { /\[CALENDAR:x\]: a calendar takes hours and days only, not 'tier'/ } @{ $c->{errors} }), 'a calendar takes hours and days only');
+ok((grep { /this calendar is defined already/ } @{ $c->{errors} }), 'a calendar defined twice (letter case aside) is an error');
+ok((grep { /online_calendar names a calendar .* 'not a name' is not a calendar name/ } @{ $c->{errors} }), 'an online_calendar that is not a name is an error');
+
 done_testing();

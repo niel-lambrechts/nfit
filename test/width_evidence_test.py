@@ -184,7 +184,8 @@ class WidthEvidenceTest(unittest.TestCase):
                 self.assertIn(f"Historical consumption near {row['width']} VP{'' if row['width'] == 1 else 's'}, observed on 8 VPs: not a measurement after resizing.",
                               self.section)
         self.assertIn('At the installed 8 VPs: no observed minutes near width.', self.section)
-        self.assertRegex(self.section, r'wide \(8 VPs, online hours \(08:00-17:00 UTC\), weekdays only, 30 days\): fewer VPs proposed \(\d+ this cycle, \d+ the target\)')
+        # The fixture's manifest records no stager, so the clock of its times is not established (v10 step 1b).
+        self.assertRegex(self.section, r'wide \(8 VPs, online hours \(08:00-17:00 the recorded clock\), weekdays only, 30 days\): fewer VPs proposed \(\d+ this cycle, \d+ the target\)')
         self.assertNotRegex(self.section, r'(?i)after the reduction|will (?:run|queue)|would be busy')
 
     def test_a_cap_below_the_vp_count(self):

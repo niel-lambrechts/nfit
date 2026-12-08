@@ -26,7 +26,8 @@ for my $block ('my %MEMBER_EXPOSURE_RULES', 'my @MEMBER_EXPOSURE_COLUMNS', 'my %
 for my $name (qw(_exposure_process_day _exposure_at_own_width _exposure_population_admits _exposure_tolerance _evidence_cadence _evidence_nearest
                  _evidence_cadence_of _evidence_count_text _protection_add_minute _protection_loss_minute _protection_borrow_minute
                  _busy_share_add_minute _pressure_add_minute _sampling_interval_survey _mixed_interval_text
-                 _population_admits_at _clock_window_at _profile_local_epoch _profile_utc_offset_at))
+                 _population_admits_at _clock_window_at _profile_local_epoch _profile_utc_offset_at
+                 _calendar_of_vm _profile_calendar_binding _profile_calendar _calendars_standard _calendar_build))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n\n";
@@ -36,7 +37,7 @@ $src =~ /^(my \$STRUCTURAL_ENT_TOLERANCE\s*=\s*[0-9.]+;)/m or die "could not ext
 $code = "$1\n$code";
 eval "package UUT;\nuse List::Util qw(max min);\nuse Scalar::Util qw(looks_like_number);\n"
    . "my \$CUT_PROTECTION_TOP_READINGS = 32; my \$research_contested_level; my \%PRESSURE_KIND_CODE;\n"
-   . "our (\$PROFILE_LOCAL_TZ, \%PROFILE_OFFSET_BY_HOUR);\n$code\n1;" or die "harness eval failed: $@\n";
+   . "our (\$PROFILE_LOCAL_TZ, \%PROFILE_OFFSET_BY_HOUR);\nour (\$PROFILE_HOURS_CLOCK_NAME, \$CURRENT_MGSYS, \$vms_config, \%PROFILE_CALENDAR, \%PROFILE_CALENDAR_NAMED, \%PROFILE_CALENDAR_BINDING_OF);\n$code\n1;" or die "harness eval failed: $@\n";
 
 my $DAY = int(1788220800 / 86400);                # 2026-09-01, a Tuesday
 my $T0 = $DAY * 86400;

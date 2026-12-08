@@ -32,7 +32,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..'))
 FORECAST = os.environ.get('NFIT_FORECAST') or os.path.abspath(os.path.join(REPO, '..', 'nfit-forecast', 'nfit-forecast'))
 PERL_SUBS = ('_safe_dig', '_contested_month_reason', '_population_window_days', '_contested_history_read', '_contested_history_bound',
-             '_contested_history_level')
+             '_contested_history_level', '_profile_calendar', '_calendars_standard', '_calendar_build')
+CALENDAR_DECLS = 'our %PROFILE_CALENDAR;\n'          # the standard calendars, built on first use (v10 step 1b)
 
 
 def perl_ready():
@@ -74,7 +75,7 @@ def perl_read(months, queries):
     subs = ''.join(re.search(r'^(sub %s\s*\{.*?^\})' % name, source, re.S | re.M).group(1) + '\n' for name in PERL_SUBS)
     consts = ''.join(re.search(r'^(my \$%s\s*=.*?;)' % name, source, re.M).group(1) + '\n'
                      for name in ('CONTESTED_BUSY_PROJECTION', 'CONTESTED_BUSY_READER', 'MEMBER_EXPOSURE_PROJECTION'))
-    script = 'use strict; use warnings; use JSON; use Time::Piece; use List::Util qw(max min);\n' + consts + subs + r"""
+    script = 'use strict; use warnings; use JSON; use Time::Piece; use List::Util qw(max min);\n' + CALENDAR_DECLS + consts + subs + r"""
         local $/; my $in = decode_json(<STDIN>);
         my @out;
         foreach my $q (@{ $in->{queries} })
@@ -327,7 +328,7 @@ class ContestedReaderTests(unittest.TestCase):
                          for name in ('CONTESTED_BUSY_PROJECTION', 'CONTESTED_BUSY_READER', 'MEMBER_EXPOSURE_PROJECTION',
                                       'PEAK_UPLIFT_GATE_MIN_CLASSIFIED', 'PEAK_UPLIFT_GATE_MIN_DAY_CLASSIFIED',
                                       'CONTESTED_LEVEL_MIN_MINUTES', 'CONTESTED_LEVEL_MIN_DAYS'))
-        script = ('use strict; use warnings; use JSON; use Time::Piece; use List::Util qw(max min);\n' + ceiling_consts(source) + consts + subs +
+        script = ('use strict; use warnings; use JSON; use Time::Piece; use List::Util qw(max min);\n' + CALENDAR_DECLS + ceiling_consts(source) + consts + subs +
                   'local $/; my $in = decode_json(<STDIN>); '
                   'print JSON->new->canonical->encode(_contested_event_evidence(@{$in}{qw(months vm population windows)}));')
         out = subprocess.run(['perl', '-e', script], capture_output=True, text=True, timeout=60,

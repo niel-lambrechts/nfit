@@ -301,6 +301,20 @@ class SelectedDemandTests(unittest.TestCase):
                               capture_output=True, text=True, env=dict(os.environ, PERL5LIB=os.path.join(REPO, '.claude', 'perl5')))
         self.assertEqual(perl.returncode, 0, perl.stderr)
         self.assertEqual(ns['profile_definitions_fingerprint'](reduced), perl.stdout.strip())
+        # A profile with a calendar (v10 step 1b): both fingerprint it as written, and an edit of its hours shows.
+        with_calendar = os.path.join(self.scratch, 'calendar.cfg')
+        calendar_text = ('\n[calendar:Extended]\nhours = 07:00-19:00\ndays  = Mon-Sun\n\n[Z1-99W5]\ncalendar = extended\n'
+                         'nfit_flags = -p 99   -w 5 --decay medium\n')
+        with open(profiles) as src, open(with_calendar, 'w') as dst:
+            dst.write(src.read() + calendar_text)
+        perl = subprocess.run(['perl', '-e', PERL_FINGERPRINT, os.path.join(REPO, 'nfit-profile'), with_calendar],
+                              capture_output=True, text=True, env=dict(os.environ, PERL5LIB=os.path.join(REPO, '.claude', 'perl5')))
+        self.assertEqual(perl.returncode, 0, perl.stderr)
+        self.assertEqual(ns['profile_definitions_fingerprint'](with_calendar), perl.stdout.strip())
+        self.assertNotEqual(perl.stdout.strip(), ns['profile_definitions_fingerprint'](profiles))
+        with open(with_calendar, 'w') as dst, open(profiles) as src:
+            dst.write(src.read() + calendar_text.replace('19:00', '18:00'))
+        self.assertNotEqual(ns['profile_definitions_fingerprint'](with_calendar), perl.stdout.strip())
         self.assertEqual(ns['exclusion_definitions_fingerprint']({'exclude_dates': ' 2026-01-02 ,2026-01-01'}),
                          hashlib.md5(b'2026-01-01,2026-01-02').hexdigest())
 
@@ -309,12 +323,13 @@ class SelectedDemandTests(unittest.TestCase):
 PERL_FINGERPRINT = r'''
 my ($src_path, $cfg) = @ARGV;
 open my $fh, '<', $src_path or die; my $src = do { local $/; <$fh> }; close $fh;
-my $code = "package UUT; use strict; use warnings; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$LEGACY_MANDATORY_PEAK_PROFILE_FOR_HINT = 'P-99W1'; our \$MISSION_CRITICAL_PROFILE_NAME = 'P-99W1';\n";
+my $code = "package UUT; use strict; use warnings; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$LEGACY_MANDATORY_PEAK_PROFILE_FOR_HINT = 'P-99W1'; our \$MISSION_CRITICAL_PROFILE_NAME = 'P-99W1';\n"
+          . "our (%PROFILES_CFG_CALENDARS, %PROFILE_CALENDAR, %PROFILE_CALENDAR_NAMED); our \@STANDARD_CALENDAR_KEYS = ('none', 'none+no-weekends', 'online', 'online+no-weekends', 'batch', 'batch+no-weekends'); our \@CALENDAR_DAY_NAMES = qw(sun mon tue wed thu fri sat);\n";
 $src =~ /^(my \$DEFAULT_MANDATORY_PEAK_PROFILE_FLAGS = .*?;)$/m or die "no default flags\n"; my $d = $1; $d =~ s/^my /our /; $code .= "$d\n";
-for my $name (qw(load_profile_definitions _profile_definitions_fingerprint)) { $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "no $name\n"; $code .= "$1\n"; }
+for my $name (qw(load_profile_definitions _profile_definitions_fingerprint _calendars_resolve _calendars_standard _calendar_build _calendar_parse _calendar_flags _calendar_days_text)) { $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "no $name\n"; $code .= "$1\n"; }
 $src =~ /^(# Ensure the mandatory peak helper profile exists.*?^\@profiles = \(\@ordered, \@rest\);)$/ms or die "no normalisation block\n";
 my $block = $1; $block =~ s/^\s*print STDERR .*$//mg; $block =~ s/\bmy \$MANDATORY_PEAK_ABSRUNQ_KEY;\s*\{.*?\n\}\n//s;
-$code .= "sub fingerprint_of { my (\$path) = \@_; our \@profiles = load_profile_definitions(\$path);\n$block\nreturn _profile_definitions_fingerprint(\\\@profiles); }\n";
+$code .= "sub fingerprint_of { my (\$path) = \@_; our \@profiles = load_profile_definitions(\$path);\n$block\nmy \@e = _calendars_resolve(\\\@profiles, {});\ndie join(';', \@e) if \@e;\nreturn _profile_definitions_fingerprint(\\\@profiles); }\n";
 eval "$code 1;" or die "harness: $@\n";
 print UUT::fingerprint_of($cfg), "\n";
 '''
