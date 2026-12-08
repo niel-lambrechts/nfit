@@ -154,6 +154,9 @@ my $EMA_REFERENCE_INTERVAL_S = 60;
 # coarser interval is read at its own cadence (_smoothing_restarts).
 my $SMOOTHING_GAP_INTERVALS     = 2.5;
 my $SMOOTHING_CADENCE_TOLERANCE = 0.10;
+# Smoothing warm-up (v10 step 2b): a run that starts inside the data reads the 24 hours before its first day for the
+# smoothing only (_smoothing_warmup), so that its first minutes are smoothed as a longer run would smooth them.
+my $SMOOTHING_WARMUP_SECONDS    = 86400;
 
 my %EMA_ALPHAS = (
     'low'        => 0.03,
@@ -4129,6 +4132,15 @@ sub _columnar_pass
         return 0 if (exists $vm_excl->{$vm} && exists $vm_excl->{$vm}{$date});
         return 1;
     };
+    # The warm-up before the window (v10 step 2b): its dates, with the same exclusions, feed the smoothing only.
+    my ($warmup_from_str, $window_start_epoch) = _smoothing_warmup($start_date_str);
+    my $warmup_admitted = sub {
+        my ($date, $vm) = @_;
+        return 0 unless (defined $warmup_from_str && $date ge $warmup_from_str && $date lt $start_date_str);
+        return 0 if exists $global_excl->{$date};
+        return 0 if (exists $vm_excl->{$vm} && exists $vm_excl->{$vm}{$date});
+        return 1;
+    };
 
     # Observed range of the cache within the analysis window (all VMs).
     if ($paired_ctx)
@@ -4154,7 +4166,7 @@ sub _columnar_pass
     {
         $vm_count++;
         printf STDERR "\r  ↳  Processing sample store: VM %d of %d", $vm_count, scalar(@vm_names) if $show_progress;
-        my ($epoch, $physc_col, $runq_col, $physb_col, $freq_col) = _sample_store_load($store, $vm, $start_date_str, $end_date_str);
+        my ($epoch, $physc_col, $runq_col, $physb_col, $freq_col) = _sample_store_load($store, $vm, $warmup_from_str // $start_date_str, $end_date_str);
         next unless $epoch;
         my $states  = $states_by_vm->{$vm};
         my @state_span = map { [ $_->{start_time}->epoch, $_->{end_time}->epoch ] } @$states;
@@ -4162,7 +4174,7 @@ sub _columnar_pass
         my $cpu_limit = _cpu_credible_limit($states);
 
         # --- Per sample: date filters, raw peak, bin and the calendars this LPAR's transforms use ---
-        my (%admitted, @bin, @smt, @day, @cpu_bad, %class_list, @class_rules);
+        my (%admitted, @bin, @smt, @day, @cpu_bad, @warm, %class_list, @class_rules);
         foreach my $key (keys %$manifest)
         {
             my $calendar = _calendar_key($manifest->{$key}, $vm);
@@ -4179,20 +4191,22 @@ sub _columnar_pass
                 my @g = gmtime($day * 86400);
                 [ sprintf('%04d-%02d-%02d', $g[5] + 1900, $g[4] + 1, $g[3]), (($g[6] == 0 || $g[6] == 6) ? 1 : 0), $g[6] ];
             };
-            my $admit = $admitted{$day} //= ($date_admitted->($info->[0], $vm) ? 1 : -1);
+            my $is_warm = (defined $window_start_epoch && $ts_epoch < $window_start_epoch) ? 1 : 0;
+            my $admit = $admitted{$day} //= (($is_warm ? $warmup_admitted : $date_admitted)->($info->[0], $vm) ? 1 : -1);
             next if $admit < 0;
             $day[$i] = $day;
+            $warm[$i] = $is_warm;
 
             # An impossible CPU reading is no reading from here on (D-059); the run queue stays.
             if (defined $cpu_limit && looks_like_number($physc_col->[$i]) && $physc_col->[$i] > $cpu_limit)
             {
                 $cpu_bad[$i] = 1;
-                $CPU_EXCLUDED{$vm}++;
+                $CPU_EXCLUDED{$vm}++ unless $is_warm;
             }
 
             # True raw peak and its timestamp (before the state lookup, as in the text pass).
             my $physc = $physc_col->[$i];
-            if (!$cpu_bad[$i] && looks_like_number($physc) && $physc > ($c->{raw_peak_tracker}{$vm} // 0))
+            if (!$is_warm && !$cpu_bad[$i] && looks_like_number($physc) && $physc > ($c->{raw_peak_tracker}{$vm} // 0))
             {
                 $c->{raw_peak_tracker}{$vm} = $physc;
                 my $second = $ts_epoch % 86400;
@@ -4200,9 +4214,18 @@ sub _columnar_pass
                     int($second / 3600), int(($second % 3600) / 60), $second % 60);
             }
 
-            # Bin: the time window (windowed decay) or the configuration state.
+            # Bin: the time window (windowed decay) or the configuration state. A warm-up reading has no bin; it counts
+            # only where a longer run would read it, within a configuration state.
             my ($bin_key, $state_index);
-            if ($windowed)
+            if ($is_warm)
+            {
+                for (my $s = 0; $s < @state_span; $s++)
+                {
+                    if ($ts_epoch >= $state_span[$s][0] && $ts_epoch <= $state_span[$s][1]) { $state_index = $s; last; }
+                }
+                next unless defined $state_index;
+            }
+            elsif ($windowed)
             {
                 $bin_key = _binary_search_window_index($ts_epoch, $windows_aref);
                 if (defined $bin_key)
@@ -4220,7 +4243,7 @@ sub _columnar_pass
                     if ($ts_epoch >= $state_span[$s][0] && $ts_epoch <= $state_span[$s][1]) { $state_index = $s; $bin_key = $s; last; }
                 }
             }
-            next unless (defined $bin_key && defined $state_index);
+            next unless (($is_warm || defined $bin_key) && defined $state_index);
             $bin[$i] = $bin_key;
             $smt[$i] = $states->[$state_index]{metadata}{smt} // $c->{smt_fallback};
 
@@ -4283,7 +4306,7 @@ sub _columnar_pass
             {
                 my $bin_key = $bin[$i];
                 my $physc   = $physc_col->[$i];
-                if ($paired)
+                if ($paired && !$warm[$i])
                 {
                     _paired_update($paired_ctx, $vm, $bin_key, $key, $entry, $epoch->[$i], $physc,
                                    ($physb_col ? $physb_col->[$i] : undef), $ceiling, ($freq_col ? $freq_col->[$i] : undef));
@@ -4306,7 +4329,7 @@ sub _columnar_pass
                     $last_gap = $gap;
                 }
                 $last_ts = $ts;
-                if (!defined $current_bin || $bin_key ne $current_bin)
+                if (!$warm[$i] && (!defined $current_bin || $bin_key ne $current_bin))
                 {
                     $current_bin   = $bin_key;
                     $t_state       = ($c->{transform_states}{$vm}{$bin_key}{$key} //= initialise_transform_state($entry));
@@ -4358,6 +4381,7 @@ sub _columnar_pass
                     }
                 }
 
+                next if $warm[$i];                              # a warm-up reading only smooths (v10 step 2b)
                 if (defined $rolling_avg)
                 {
                     # A smoothed value is always numeric here: the store admits
@@ -4672,6 +4696,8 @@ sub run_single_pass_from_manifest {
     if (defined $start_date_str && $start_date_str ne '') {
         $cache_index = load_or_build_cache_index($nmon_dir, $data_cache_file);
     }
+    # The warm-up before the window (v10 step 2b): read from the day before, for the smoothing only.
+    my ($warmup_from_str, $window_start_epoch) = _smoothing_warmup($start_date_str);
 
     # ==========================================================================
     # SAFETY CHECK: Data Resolution Detection & Window Clamping
@@ -4733,7 +4759,7 @@ sub run_single_pass_from_manifest {
 
     # --- Seek to start date if index available ---
     if ($cache_index) {
-        $seek_offset = seek_to_start_date($data_fh, $cache_index, $start_date_str);
+        $seek_offset = seek_to_start_date($data_fh, $cache_index, $warmup_from_str // $start_date_str);
         if ($seek_offset > 0) {
             my $seek_mb = sprintf("%.1f", $seek_offset / 1_048_576);
             print STDERR "  Seeked to $start_date_str (offset: ${seek_mb}MB)\n" if $verbose;
@@ -4860,9 +4886,11 @@ sub run_single_pass_from_manifest {
             my $line_date = substr($ts_str, 0, 10);
             last if ($line_date gt $end_date_str);
         }
+        my $is_warm = 0;
         if (defined $start_date_str) {
             my $line_date = substr($ts_str, 0, 10);
-            next if ($line_date lt $start_date_str);
+            next if ($line_date lt ($warmup_from_str // $start_date_str));
+            $is_warm = ($line_date lt $start_date_str) ? 1 : 0;
         }
 
         # --- EXCLUSION CHECK (O(1) hash lookup) ---
@@ -4903,11 +4931,11 @@ sub run_single_pass_from_manifest {
             if (defined $cpu_limit && $physc > $cpu_limit)
             {
                 $cpu_excluded = 1;
-                $CPU_EXCLUDED{$vm}++;
+                $CPU_EXCLUDED{$vm}++ unless $is_warm;
             }
         }
 
-        if ($paired_ctx) {
+        if ($paired_ctx && !$is_warm) {
             # Observed range of the cache within the analysis window (all VMs).
             my $e = $tp->epoch;
             $paired_ctx->{range_min} = $e if !defined $paired_ctx->{range_min} || $e < $paired_ctx->{range_min};
@@ -4917,6 +4945,7 @@ sub run_single_pass_from_manifest {
         process_data_point($tp, $vm, $physc, $runq, $manifest, $states_by_vm, \%analysis_data, \%raw_data, \%transform_states, \%persistent_transform_states, \%daily_raw_data, {
             paired_ctx                => $paired_ctx,
             cpu_excluded              => $cpu_excluded,
+            warm                      => $is_warm,
             physb                     => $physb,
             freqpct                   => $freqpct,
             vms_to_process            => \%vms_to_process,
@@ -5118,7 +5147,8 @@ sub process_data_point {
     # Where two samples are tied, the first-seen timestamp is kept (no update on equal).
     my $raw_peak_tracker = $filters->{raw_peak_tracker};
     my $raw_peak_timestamp_tracker = $filters->{raw_peak_timestamp_tracker};
-    if (!$filters->{cpu_excluded} && looks_like_number($physc) && $physc > ($raw_peak_tracker->{$vm} // 0)) {
+    my $warm = $filters->{warm};             # a warm-up reading only smooths (v10 step 2b)
+    if (!$warm && !$filters->{cpu_excluded} && looks_like_number($physc) && $physc > ($raw_peak_tracker->{$vm} // 0)) {
         $raw_peak_tracker->{$vm}           = $physc;
         $raw_peak_timestamp_tracker->{$vm} = $tp->datetime;
     }
@@ -5139,7 +5169,15 @@ sub process_data_point {
     my $state_obj; # State object is still needed for metadata (SMT, max_cpu)
     my $ts_epoch = $tp->epoch;
 
-    if ($filters->{enable_windowed_decay}) {
+    if ($warm) {
+        # --- Warm-up: no bin; within a configuration state only, as a longer run reads it ---
+        foreach my $s (@{$states_by_vm->{$vm}}) {
+            if ($ts_epoch >= $s->{start_time}->epoch && $ts_epoch <= $s->{end_time}->epoch) {
+                $state_obj = $s;
+                last;
+            }
+        }
+    } elsif ($filters->{enable_windowed_decay}) {
         # --- Windowed-Decay Model ---
         # Bin key is the Time Window ID (e.g., "2025_W42")
         # Use the fast binary search helper.
@@ -5172,7 +5210,7 @@ sub process_data_point {
 
     # If no valid bin (state or window) was found, or if state metadata
     # is missing, we cannot process this data point.
-    return unless (defined $bin_key && defined $state_obj);
+    return unless (($warm || defined $bin_key) && defined $state_obj);
 
     # 4. Iterate through all required transforms for this data point.
     # The time of day, weekday and date are properties of the sample, so they
@@ -5188,7 +5226,7 @@ sub process_data_point {
         next unless _calendar_admits(_calendar_key($entry, $vm), $clock_slot);
 
         # --- Paired PhysC/PhysB path (only when the cache has a PhysB column) ---
-        if ($filters->{paired_ctx} && $entry->{metric} eq 'PhysC') {
+        if (!$warm && $filters->{paired_ctx} && $entry->{metric} eq 'PhysC') {
             _paired_update($filters->{paired_ctx}, $vm, $bin_key, $key, $entry, $ts_epoch, $physc, $filters->{physb},
                            _paired_ceiling($filters->{paired_ctx}, $vm, $states_by_vm->{$vm}), $filters->{freqpct});
         }
@@ -5196,7 +5234,7 @@ sub process_data_point {
 
         # --- Data processing continues only if the data point was not filtered out ---
         # This tracks the PEAK of the rolling average, which is bin-specific.
-        my $t_state = $transform_states->{$vm}{$bin_key}{$key} //= initialise_transform_state($entry);
+        my $t_state = $warm ? undef : ($transform_states->{$vm}{$bin_key}{$key} //= initialise_transform_state($entry));
 
         # --- Use the PERSISTENT state for the rolling average calculation ---
         my $p_state = $persistent_transform_states->{$vm}{$key} //= initialise_transform_state($entry);
@@ -5222,6 +5260,7 @@ sub process_data_point {
 
         # 4d. Calculate the rolling average for the selected metric.
         my $rolling_avg = update_transform_state($value_to_process, $p_state);
+        next if $warm;                           # a warm-up reading only smooths (v10 step 2b)
 
 
         # 4e. Store the rolling average in the packed array for percentile calculation.
@@ -5305,6 +5344,16 @@ sub _smoothing_restarts
     return 0 unless (defined $gap && defined $interval && $interval > 0 && $gap > $SMOOTHING_GAP_INTERVALS * $interval);
     return 0 if (defined $previous_gap && $previous_gap > 0 && abs($gap - $previous_gap) <= $SMOOTHING_CADENCE_TOLERANCE * $previous_gap);
     return 1;
+}
+
+sub _smoothing_warmup
+{
+    # (first date to read, the window's first instant) for a start date; () without one.
+    my ($start_date_str) = @_;
+    return () unless (defined $start_date_str && $start_date_str =~ /^(\d{4})-(\d{2})-(\d{2})$/);
+    my $start = timegm(0, 0, 0, $3, $2 - 1, $1);
+    my @g = gmtime($start - $SMOOTHING_WARMUP_SECONDS);
+    return (sprintf('%04d-%02d-%02d', $g[5] + 1900, $g[4] + 1, $g[3]), $start);
 }
 
 sub _smoothing_restart
