@@ -298,8 +298,10 @@ class StagingRunTests(unittest.TestCase):
         self.assertNotIn('data_schema_version', m1)                       # still schema 1
         # 3e: schema-1 manifests carry content revisions too, so nfit's results
         # cache never matches different data by size and mtime alone.
+        # v10 step 1a: the clock of the staged times is recorded (UTC for this stager).
         self.assertEqual(sorted(m1), ['build_timestamp', 'cache_build_status', 'data_end', 'data_revision',
-                                      'data_start', 'staged_by', 'states_revision'])
+                                      'data_start', 'staged_by', 'states_revision', 'timestamp_clock'])
+        self.assertEqual(m1['timestamp_clock'], 'UTC')
         with open(os.path.join(d1, 'S1', '.nfit.cache.data'), 'rb') as fh:
             self.assertEqual(m1['data_revision'], 'sha256:' + hashlib.sha256(fh.read()).hexdigest())
         for key in ('cache_build_status', 'data_start', 'data_end'):
