@@ -99,6 +99,7 @@ class CalendarsProfileTest(unittest.TestCase):
             'rebound': run_app('[CALENDAR:day7]\nhours = 07:00-19:00\ndays = mon-sun\n\n[CALENDAR:night]\nhours = 22:00-06:00\n'
                                'days = mon-fri\n\n[SYNTH_B]\nonline_calendar = day7\nbatch_calendar = night\n'),
             'default': run_app('online_calendar = day7\n\n[CALENDAR:day7]\nhours = 07:00-19:00\ndays = mon-sun\n'),
+            'tracked': run_app('[SYNTH_B]\nonline_calendar = online-7day\n'),
         }
 
     @classmethod
@@ -132,6 +133,14 @@ class CalendarsProfileTest(unittest.TestCase):
     def test_other_lpars_and_all_hours_profiles_keep_their_hours(self):
         self.assertEqual(self.value('rebound', 'SYNTH_A', 'O1-99W5'), self.value('profiles', 'SYNTH_A', 'O1-99W5'))
         self.assertEqual(self.value('rebound', 'SYNTH_B', 'G3-95W15'), self.value('profiles', 'SYNTH_B', 'G3-95W15'))
+
+    def test_the_tracked_seven_day_online_calendar(self):
+        # online-7day (nfit.profiles.cfg) is the standard online hours on every day: the -online flag without -no-weekends.
+        r = self.runs['tracked']
+        self.assertAlmostEqual(self.value('tracked', 'SYNTH_B', 'O1-99W5'),
+                               trace(r['stage'], 'SYNTH_B', 'O1-99W5', '08:00-17:00', 'mon-sun'), places=4)
+        self.assertRegex(re.sub(r'\s+', ' ', r['profiles']),
+                         r"Profile Hours : online hours \(08:00-17:00 Africa/Johannesburg\) \(this LPAR's own; nfit\.vms\.cfg\)")
 
     def test_a_managed_system_default_rebinds_every_lpar(self):
         for vm in ('SYNTH_A', 'SYNTH_B'):
