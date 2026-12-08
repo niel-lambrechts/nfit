@@ -108,8 +108,10 @@ class LocalHoursProfileTest(unittest.TestCase):
         self.assertAlmostEqual(base_value(self.unmarked['profiles'], 'SYNTH_B', 'O1-99W5'), want, places=4)
 
     def test_all_hours_profiles_do_not_move(self):
-        self.assertEqual(base_value(self.local['profiles'], 'SYNTH_B', 'G3-95W15'),
-                         base_value(self.utc['profiles'], 'SYNTH_B', 'G3-95W15'))
+        # The planning profile (G3-95W15) is derived in the log, not the profiles file: another all-hours profile.
+        value = base_value(self.local['profiles'], 'SYNTH_B', 'G4-90W15')
+        self.assertIsNotNone(value)
+        self.assertEqual(value, base_value(self.utc['profiles'], 'SYNTH_B', 'G4-90W15'))
 
 
 if __name__ == '__main__':

@@ -132,7 +132,8 @@ class CalendarsProfileTest(unittest.TestCase):
 
     def test_other_lpars_and_all_hours_profiles_keep_their_hours(self):
         self.assertEqual(self.value('rebound', 'SYNTH_A', 'O1-99W5'), self.value('profiles', 'SYNTH_A', 'O1-99W5'))
-        self.assertEqual(self.value('rebound', 'SYNTH_B', 'G3-95W15'), self.value('profiles', 'SYNTH_B', 'G3-95W15'))
+        self.assertIsNotNone(self.value('rebound', 'SYNTH_B', 'G4-90W15'))
+        self.assertEqual(self.value('rebound', 'SYNTH_B', 'G4-90W15'), self.value('profiles', 'SYNTH_B', 'G4-90W15'))
 
     def test_the_tracked_seven_day_online_calendar(self):
         # online-7day (nfit.profiles.cfg) is the standard online hours on every day: the -online flag without -no-weekends.
