@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/nfit-vm-trace
+# PURPOSE  : Recompute one LPAR's profile value from the staged L1 cache,
+#            independently of the nfit engine, and describe the raw data
+#            behind it. Used to validate a figure of nfit-profile (its
+#            "Initial Base PhysC for Profile", before growth and every
+#            sizing rule) against the samples themselves.
+#
+#            The calculation follows the engine's single pass (nfit
+#            10.26.340.0), restated here in Python:
+#              - samples of the LPAR in time order, admitted by date (UTC
+#                date of the sample, --start and --end inclusive);
+#              - a PhysC reading above the highest VP count of any state
+#                x 1.05 + 0.05 is excluded (D-059);
+#              - each sample belongs to the configuration state whose span
+#                [start_epoch, end_epoch] holds it; a sample outside every
+#                state is not used;
+#              - the profile's filters on the sample's UTC clock: online
+#                08:00-17:00, batch 18:00-06:00, no weekends (Saturday and
+#                Sunday, UTC);
+#              - smoothing: EMA (the engine's default) seeded with the plain
+#                average of the first -w samples, weight per sample from the
+#                decay level at the detected sampling interval; or SMA of
+#                -w samples (--avg-method sma). The smoothing runs on across
+#                filtered-out time and across configuration states, as the
+#                engine's does;
+#              - per configuration state: the smoothed values (stored as
+#                32-bit floats, as the engine stores them), the values below
+#                the --filter-above-perc percentile dropped, then the
+#                profile's percentile by linear interpolation.
+#            With several configuration states the engine's hybrid model
+#            combines the per-state values with time-weighted decay; this
+#            tool reports each state's value and does not combine them.
+#
+#            It also reports the raw (unsmoothed) one-minute PhysC: its
+#            percentiles in the profile's hours and in all hours, by hour of
+#            day in UTC and in a local time zone, and the highest minutes;
+#            and, with --peak-windows, the Credible Measured Peak profile
+#            (Peak_P-99W1) recomputed over all hours, online weekday hours
+#            and batch hours.
+#
+#            Reads the staged cache only; writes nothing. The output names
+#            the LPAR as given: pipe it through dev/nfit-redact before it
+#            leaves the machine.
+# USAGE    : dev/nfit-vm-trace --stage DIR --vm NAME --profile NAME
+#                [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--tz ZONE]
+#                [--profiles-cfg FILE] [--peak-windows] [--top N]
+#            --stage   one managed system's staged directory (stage/<serial>)
+#            --vm      the LPAR's name as staged
+#            --profile a section of nfit.profiles.cfg, e.g. O1-99W5
+#            --tz      local time zone for the hourly table (default
+#                      Africa/Johannesburg)
+# ==============================================================================
+import argparse
+import array
+import bisect
+import csv
+import json
+import shlex
+import statistics
+import sys
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:                                   # Python < 3.9
+    ZoneInfo = None
+
+REPO = Path(__file__).resolve().parent.parent
+EMA_ALPHAS = {'low': 0.03, 'medium': 0.08, 'high': 0.15, 'very-high': 0.30, 'extreme': 0.40}
+EMA_REFERENCE_INTERVAL_S = 60
+CPU_LIMIT_MARGIN, CPU_LIMIT_ABSOLUTE = 1.05, 0.05      # D-059: highest VPs x 1.05 + 0.05
+FLOAT_EPSILON = 1e-9
+PEAK_PROFILE = 'Peak_P-99W1'
+
+
+# --- Profile flags ---------------------------------------------------------------------------
+
+def read_profile(cfg_path, name):
+    """The nfit flags of one section of nfit.profiles.cfg, as the engine reads them."""
+    section, flags = None, None
+    for line in Path(cfg_path).read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if line.startswith('[') and line.endswith(']'):
+            section = line[1:-1]
+        elif section == name and line.startswith('nfit_flags'):
+            flags = line.split('=', 1)[1].strip()
+    if flags is None:
+        raise SystemExit('profile not found in %s: %s' % (cfg_path, name))
+    tokens = shlex.split(flags)
+    p = {'name': name, 'percentile': 95.0, 'window': 15, 'method': 'ema', 'decay': 'medium',
+         'filter_perc': 0.0, 'time_filter': 'none', 'no_weekends': False, 'flags': flags}
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        if t in ('-p', '--percentile'):
+            p['percentile'] = float(nxt); i += 1
+        elif t in ('-w', '--window'):
+            p['window'] = int(nxt); i += 1
+        elif t == '--avg-method':
+            p['method'] = nxt.lower(); i += 1
+        elif t == '--decay':
+            p['decay'] = nxt.lower(); i += 1
+        elif t == '--filter-above-perc':
+            p['filter_perc'] = float(nxt); i += 1
+        elif t in ('-online', '--online'):
+            p['time_filter'] = 'online'
+        elif t in ('-batch', '--batch'):
+            p['time_filter'] = 'batch'
+        elif t in ('-no-weekends', '--no-weekends'):
+            p['no_weekends'] = True
+        i += 1
+    return p
+
+
+# --- Data --------------------------------------------------------------------------------------
+
+def utc_epoch(text):
+    return int(datetime.strptime(text[:19], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc).timestamp())
+
+
+def number(text):
+    try:
+        v = float(text)
+    except (TypeError, ValueError):
+        return None
+    return v if v == v else None
+
+
+def load_samples(stage, vm):
+    """(epoch, PhysC, PhysB) of one LPAR in time order; PhysB is None where the cache has none."""
+    rows = []
+    with open(stage / '.nfit.cache.data', newline='', encoding='utf-8') as fh:
+        reader = csv.reader(fh)
+        header = next(reader)
+        col = {h: i for i, h in enumerate(header)}
+        i_ts, i_vm, i_c = col['Timestamp'], col['VMName'], col['PhysC']
+        i_b = col.get('PhysB')
+        for r in reader:
+            if len(r) <= i_c or r[i_vm] != vm:
+                continue
+            rows.append((utc_epoch(r[i_ts]), number(r[i_c]), number(r[i_b]) if i_b is not None and i_b < len(r) else None))
+    rows.sort(key=lambda x: x[0])                       # stable: equal times keep file order
+    return rows
+
+
+def load_states(stage, vm):
+    states = json.loads((stage / '.nfit.cache.states').read_text(encoding='utf-8')).get(vm) or []
+    return [s for s in states if isinstance(s, dict) and 'start_epoch' in s and 'end_epoch' in s]
+
+
+def cpu_limit(states):
+    vps = None
+    for s in states:
+        md = s.get('metadata') or {}
+        if md.get('proc_type') == 'Unknown':
+            continue
+        v = number(md.get('virtual_cpus'))
+        if v is not None and v >= 1 and (vps is None or v > vps):
+            vps = v
+    return None if vps is None else vps * CPU_LIMIT_MARGIN + CPU_LIMIT_ABSOLUTE
+
+
+def state_of(epoch, states):
+    for i, s in enumerate(states):
+        if s['start_epoch'] <= epoch <= s['end_epoch']:
+            return i
+    return None
+
+
+def detect_interval(rows):
+    gaps = [b[0] - a[0] for a, b in zip(rows, rows[1:]) if 0 < b[0] - a[0] <= 3600]
+    return statistics.median(gaps) if gaps else None
+
+
+def admitted(epoch, time_filter, no_weekends):
+    if no_weekends and datetime.fromtimestamp(epoch, timezone.utc).weekday() >= 5:
+        return False
+    minute = (epoch % 86400) // 60
+    if time_filter == 'online':
+        return 480 <= minute < 1020
+    if time_filter == 'batch':
+        return minute >= 1080 or minute < 360
+    return True
+
+
+# --- The engine's arithmetic -----------------------------------------------------------------
+
+def ema_alpha(decay, interval):
+    ref = EMA_ALPHAS.get(decay, EMA_ALPHAS['medium'])
+    if not interval or interval == EMA_REFERENCE_INTERVAL_S:
+        return ref
+    return 1 - (1 - ref) ** (interval / EMA_REFERENCE_INTERVAL_S)
+
+
+def percentile(sorted_values, p):
+    """Linear interpolation between closest ranks (the engine's calculate_percentiles_from_packed)."""
+    n = len(sorted_values)
+    if n == 0:
+        return None
+    rank = (p / 100.0) * (n - 1)
+    k = int(rank)
+    d = rank - k
+    if k + 1 < n:
+        return sorted_values[k] + d * (sorted_values[k + 1] - sorted_values[k])
+    return sorted_values[k]
+
+
+def filter_threshold(sorted_values, p):
+    """calculate_percentile with the engine's float screen (values within 0.001 of zero, other than 0, are left out)."""
+    data = [v for v in sorted_values if v == 0 or abs(v) >= 0.001]
+    n = len(data)
+    if n == 0:
+        return None
+    if n == 1:
+        return data[0]
+    if p == 0:
+        return data[0]
+    if p == 100:
+        return data[-1]
+    rank = (p / 100.0) * (n - 1)
+    k = int(rank)
+    d = rank - k
+    if k >= n - 1:
+        return data[-1]
+    return data[k] + d * (data[k + 1] - data[k])
+
+
+def profile_values(rows, states, prof, start, end, limit, interval):
+    """Per configuration state: (admitted samples, kept after the filter, threshold, profile value, peak smoothed)."""
+    alpha = ema_alpha(prof['decay'], interval)
+    window = max(int(prof['window']), 1)
+    seed, prev, queue = [], None, []
+    per_state = defaultdict(lambda: array.array('f'))
+    for epoch, physc, _ in rows:
+        day = datetime.fromtimestamp(epoch, timezone.utc).strftime('%Y-%m-%d')
+        if (start and day < start) or (end and day > end):
+            continue
+        if physc is None or (limit is not None and physc > limit):
+            continue
+        s = state_of(epoch, states)
+        if s is None or not admitted(epoch, prof['time_filter'], prof['no_weekends']):
+            continue
+        if prof['method'] == 'sma':
+            queue.append(physc)
+            if len(queue) > window:
+                queue.pop(0)
+            value = sum(queue) / window if len(queue) == window else None
+        else:
+            if prev is None:
+                seed.append(physc)
+                if len(seed) == window:
+                    prev = sum(seed) / window
+                    value = prev
+                else:
+                    value = None
+            else:
+                prev = physc * alpha + prev * (1 - alpha)
+                value = prev
+        if value is not None:
+            per_state[s].append(value)
+    out = {}
+    for s, values in per_state.items():
+        ordered = sorted(values)
+        kept, threshold = ordered, None
+        if prof['filter_perc'] > 0:
+            threshold = filter_threshold(ordered, prof['filter_perc'])
+            if threshold is not None:
+                kept = [v for v in ordered if v >= threshold - FLOAT_EPSILON]
+        out[s] = {'admitted': len(ordered), 'kept': len(kept), 'threshold': threshold,
+                  'value': percentile(kept, prof['percentile']), 'max_smoothed': ordered[-1] if ordered else None}
+    return out
+
+
+# --- Raw descriptions --------------------------------------------------------------------------
+
+def raw_in(rows, start, end, limit, states, time_filter, no_weekends):
+    out = []
+    for epoch, physc, physb in rows:
+        day = datetime.fromtimestamp(epoch, timezone.utc).strftime('%Y-%m-%d')
+        if (start and day < start) or (end and day > end):
+            continue
+        if physc is None or (limit is not None and physc > limit) or state_of(epoch, states) is None:
+            continue
+        if admitted(epoch, time_filter, no_weekends):
+            out.append((epoch, physc, physb))
+    return out
+
+
+def summary(values):
+    s = sorted(values)
+    if not s:
+        return 'no samples'
+    return 'n %d  P50 %.2f  P95 %.2f  P99 %.2f  P99.75 %.2f  max %.2f' % (
+        len(s), percentile(s, 50), percentile(s, 95), percentile(s, 99), percentile(s, 99.75), s[-1])
+
+
+def hourly(samples, zone, weekdays_only):
+    by = defaultdict(list)
+    for epoch, physc, _ in samples:
+        t = datetime.fromtimestamp(epoch, zone)
+        if weekdays_only and t.weekday() >= 5:
+            continue
+        by[t.hour].append(physc)
+    return by
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Recompute one LPAR profile value from the staged L1 cache.')
+    ap.add_argument('--stage', required=True, type=Path)
+    ap.add_argument('--vm', required=True)
+    ap.add_argument('--profile', required=True)
+    ap.add_argument('--start')
+    ap.add_argument('--end')
+    ap.add_argument('--tz', default='Africa/Johannesburg')
+    ap.add_argument('--profiles-cfg', type=Path, default=REPO / 'etc' / 'nfit.profiles.cfg')
+    ap.add_argument('--peak-windows', action='store_true', help='also the Credible Measured Peak over all, online and batch hours')
+    ap.add_argument('--top', type=int, default=15, help='the highest raw minutes to list (default 15)')
+    args = ap.parse_args()
+
+    prof = read_profile(args.profiles_cfg, args.profile)
+    rows = load_samples(args.stage, args.vm)
+    states = load_states(args.stage, args.vm)
+    if not rows:
+        raise SystemExit('no samples for the LPAR named in this stage')
+    if not states:
+        raise SystemExit('no configuration states for the LPAR named in this stage')
+    zone = ZoneInfo(args.tz) if ZoneInfo else timezone.utc
+    limit = cpu_limit(states)
+    interval = detect_interval(rows)
+    first = datetime.fromtimestamp(rows[0][0], timezone.utc)
+    last = datetime.fromtimestamp(rows[-1][0], timezone.utc)
+
+    print('nFit independent profile trace (dev/nfit-vm-trace)')
+    print('  LPAR                : %s' % args.vm)
+    print('  Samples staged      : %d, %s to %s UTC' % (len(rows), first.strftime('%Y-%m-%d %H:%M'), last.strftime('%Y-%m-%d %H:%M')))
+    print('  Window analysed     : %s to %s (UTC dates, inclusive)' % (args.start or 'first sample', args.end or 'last sample'))
+    print('  Sampling interval   : %s s (median); EMA weight %.4f a sample' % (interval, ema_alpha(prof['decay'], interval)))
+    print('  Credible CPU limit  : %s cores (readings above are excluded, D-059)' % ('%.2f' % limit if limit else 'none'))
+    print('  Profile             : %s: %s' % (prof['name'], prof['flags']))
+    print('  Hours of the profile: %s%s, on the UTC clock of the staged data' % (
+        {'none': 'all hours', 'online': '08:00-17:00', 'batch': '18:00-06:00'}[prof['time_filter']],
+        ', weekdays only' if prof['no_weekends'] else ''))
+    print()
+    print('Configuration states')
+    for i, s in enumerate(states):
+        md = s.get('metadata') or {}
+        print('  State %d: %s to %s UTC  EC %s  VPs %s  SMT %s  capped %s  pool %s' % (
+            i + 1, datetime.fromtimestamp(s['start_epoch'], timezone.utc).strftime('%Y-%m-%d %H:%M'),
+            datetime.fromtimestamp(s['end_epoch'], timezone.utc).strftime('%Y-%m-%d %H:%M'),
+            md.get('entitlement'), md.get('virtual_cpus'), md.get('smt'), md.get('capped'), md.get('pool_id')))
+    print()
+
+    result = profile_values(rows, states, prof, args.start, args.end, limit, interval)
+    print('Profile value (recomputed; compare with "Initial Base PhysC for Profile" in the profiles file)')
+    for s in sorted(result):
+        r = result[s]
+        print('  State %d: %s = %.6f cores  (%d smoothed values, %d kept above the P%g filter at %s; highest smoothed %.4f)' % (
+            s + 1, prof['name'], r['value'], r['admitted'], r['kept'], prof['filter_perc'],
+            '%.4f' % r['threshold'] if r['threshold'] is not None else 'none', r['max_smoothed']))
+    if len(result) > 1:
+        print('  Several states: the engine combines them with time-weighted decay (not recomputed here).')
+    print()
+
+    in_hours = raw_in(rows, args.start, args.end, limit, states, prof['time_filter'], prof['no_weekends'])
+    all_hours = raw_in(rows, args.start, args.end, limit, states, 'none', False)
+    print('Raw one-minute PhysC (unsmoothed)')
+    print('  In the profile hours : %s' % summary([x[1] for x in in_hours]))
+    print('  In all hours         : %s' % summary([x[1] for x in all_hours]))
+    physb = [x[2] for x in in_hours if x[2] is not None]
+    if physb:
+        print('  PhysB, profile hours : %s' % summary(physb))
+    print()
+
+    for label, z in (('UTC (the clock the profile filters use)', timezone.utc), (args.tz, zone)):
+        by = hourly(all_hours, z, weekdays_only=True)
+        print('Raw PhysC by hour of day, weekdays, %s' % label)
+        print('  Hour   Samples    P50    P95    P99    Max')
+        for h in range(24):
+            v = sorted(by.get(h, []))
+            if v:
+                print('  %02d     %7d  %5.2f  %5.2f  %5.2f  %5.2f' % (h, len(v), percentile(v, 50), percentile(v, 95), percentile(v, 99), v[-1]))
+        print()
+
+    print('Highest raw minutes (all hours)')
+    for epoch, physc, physb in sorted(all_hours, key=lambda x: -x[1])[:args.top]:
+        t_utc = datetime.fromtimestamp(epoch, timezone.utc)
+        t_loc = datetime.fromtimestamp(epoch, zone)
+        print('  %s UTC  (%s %s)  PhysC %.2f%s%s' % (
+            t_utc.strftime('%a %Y-%m-%d %H:%M'), t_loc.strftime('%H:%M'), args.tz, physc,
+            '  PhysB %.2f' % physb if physb is not None else '',
+            '  [in the profile hours]' if admitted(epoch, prof['time_filter'], prof['no_weekends']) else ''))
+    print()
+
+    if args.peak_windows:
+        peak = read_profile(args.profiles_cfg, PEAK_PROFILE)
+        print('Credible Measured Peak (%s flags) by hours of the day' % PEAK_PROFILE)
+        for label, tf, wk in (('all hours', 'none', False), ('online weekdays (08:00-17:00 UTC)', 'online', True),
+                              ('batch hours (18:00-06:00 UTC)', 'batch', False)):
+            variant = dict(peak, time_filter=tf, no_weekends=wk)
+            res = profile_values(rows, states, variant, args.start, args.end, limit, interval)
+            text = '; '.join('state %d %.4f' % (s + 1, res[s]['value']) for s in sorted(res)) or 'no samples'
+            print('  %-36s: %s' % (label, text))
+        print()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

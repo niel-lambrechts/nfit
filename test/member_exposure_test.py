@@ -615,9 +615,9 @@ class MemberExposureTests(unittest.TestCase):
         # vmB is the positive case; vmA's exposed busy was already above its guarantee and
         # vmS fills its own pool, so neither is advised.
         self.assertEqual(advised, ['vmB'])
-        self.assertIn('Review before applying: 1 cut on 1 LPAR (vmB)', section)
+        self.assertIn('1 reduction on 1 LPAR needs review before it is applied (vmB).', section)
         actions = re.sub(r'\s+', ' ', log[log.index('Recommended Actions'):])
-        self.assertIn('vmB (pool 7): review the cut from 1.00 to 0.90 before applying it', actions)
+        self.assertIn('vmB (pool 7): review the reduction from 1.00 to 0.90 before applying it', actions)
         self.assertIn('No additional action identified by the pool and VP-count checks.', actions)
 
     @staticmethod
