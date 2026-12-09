@@ -11,7 +11,7 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT;\nuse JSON::PP qw(decode_json);\nour (%CALENDAR, %CALENDAR_BY_VM, %CALENDAR_DEFAULT, \$CALENDARS_SPEC);\n";
-for my $name (qw(_calendars_initialise _calendar_define _calendar_operating_day _growth_day_mark _growth_daily_values))
+for my $name (qw(_calendars_initialise _calendar_define _calendar_operating_day _day_run_mark _growth_daily_values))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -42,7 +42,7 @@ is(vec($C->{'cal-night'}{bits}, $slot->(1, 3, 0), 1), 0, 'and Monday 03:00 is no
 
 # Runs of operating days in packing order.
 my @runs;
-UUT::_growth_day_mark(\@runs, $_) for (5, 5, 5, 6, 6, 5);
+UUT::_day_run_mark(\@runs, $_) for (5, 5, 5, 6, 6, 5);
 is_deeply(\@runs, [ [ 5, 3 ], [ 6, 2 ], [ 5, 1 ] ], 'runs of equal days');
 
 # The daily series. Day 19 is a Tuesday ((19 + 4) % 7 = 2); online on weekdays expects 540 readings a day at one
