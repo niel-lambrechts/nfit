@@ -454,6 +454,39 @@ class FigureCompare(unittest.TestCase):
         self.assertFalse(golden.compare_figures(old, new, grown('peak-throughput protection'), since)['material'][0]['explained'],
                          'a VP target set by another witness does not follow the entitlement')
 
+    def test_the_p_peak_rule_explains_p_rows_vios_partners_and_following_standbys(self):
+        golden = _load_golden()
+        since = self._since(golden, 'P sized on the highest')
+        head = 'VM,Planning Profile,Current EC,Current VP,Cycle EC,Cycle VP,Target EC,Target VP,Action,P-99W1 EC,P-99W1 VP\n'
+        online = {'peakSelection': {'selected': {'view': 'Peak_P-99W1@online+no-weekends'}}, 'currentCycle': {'binding': []}}
+        all_hours = {'peakSelection': {'selected': {'view': 'Peak_P-99W1'}}, 'currentCycle': {'binding': []}}
+        old = head + 'p,P-99W1,6.00,12,6.52,12,6.52,7,Raise.,6.52,7\n'
+        new = head + 'p,P-99W1,6.00,12,6.55,12,6.85,7,Raise.,6.85,7\n'
+        plan = lambda profile: {'members': {'p': {'planningProfile': 'P-99W1', 'profiles': {'P-99W1': profile}}}}
+        m = golden.compare_figures(old, new, plan(online), since)['material'][0]
+        self.assertTrue(m['explained'], m)
+        self.assertEqual(m['rules'], ['P sized on the highest eligible credible peak (P peak rule)'])
+        self.assertFalse(golden.compare_figures(old, new, plan(all_hours), since)['material'][0]['explained'],
+                         'P sized on all hours: the rule is not at work')
+        # A VIOS pair sized on the larger member: the member on all hours moves with its partner.
+        old = head + 'v1,P-99W1,4.00,8,4.38,8,4.38,5,Hold.,4.38,5\nv2,P-99W1,4.00,8,4.38,8,4.38,5,Hold.,4.38,5\n'
+        new = head + 'v1,P-99W1,4.00,8,4.55,8,4.55,5,Raise.,4.38,5\nv2,P-99W1,4.00,8,4.55,8,4.55,5,Raise.,4.55,5\n'
+        pair = {'members': {'v1': {'planningProfile': 'P-99W1', 'role': {'type': 'viosPair', 'partners': ['v2']}, 'profiles': {'P-99W1': all_hours}},
+                            'v2': {'planningProfile': 'P-99W1', 'role': {'type': 'viosPair', 'partners': ['v1']}, 'profiles': {'P-99W1': online}}}}
+        f = golden.compare_figures(old, new, pair, since)
+        self.assertEqual([m['explained'] for m in f['material']], [True, True], 'the partner\'s P explains the pair')
+        # A standby on 25% of its primary's target follows it; one whose target moved otherwise does not.
+        head = 'VM,Planning Profile,Current EC,Current VP,Cycle EC,Cycle VP,Target EC,Target VP,Action,G1-99W5 EC,G1-99W5 VP\n'
+        old = head + 's,G1-99W5,6.31,15,6.31,15,2.92,3,PowerHA standby for p: 25% of its 11.66 target = 2.92 entitlement.,1.00,2\n'
+        new = head + 's,G1-99W5,6.31,15,6.31,15,3.18,4,PowerHA standby for p: 25% of its 12.70 target = 3.18 entitlement.,1.00,2\n'
+        standby = {'members': {'s': {'planningProfile': 'G1-99W5', 'profiles': {'G1-99W5': {'currentCycle': {'binding': []}}},
+                                     'role': {'type': 'haStandby', 'share': 0.25, 'primary': 'p', 'primaryTarget': {'entitlement': 12.7}}}}}
+        m = golden.compare_figures(old, new, standby, since)['material'][0]
+        self.assertTrue(m['explained'], m)
+        self.assertTrue(m['standbyFollows'])
+        odd = new.replace('3.18,4,', '3.40,4,')
+        self.assertFalse(golden.compare_figures(old, odd, standby, since)['material'][0]['explained'], 'not the share of the new primary target')
+
     def test_rules_since_reads_git(self):
         golden = _load_golden()
         since = golden.rules_since('HEAD')

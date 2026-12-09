@@ -873,6 +873,45 @@ def _pattern_reread(member, x=None):
     return bool(before and after) and before != after and bool({before, after} & {'O', 'B'})
 
 
+def _p_peak_selected(member):
+    """The P-99W1 profile of a member was sized on a narrower credible-peak view (nfit-profile %P_PEAK_RULE)."""
+    selection = (((member or {}).get('profiles') or {}).get('P-99W1') or {}).get('peakSelection') or {}
+    return (selection.get('selected') or {}).get('view') not in (None, 'Peak_P-99W1')
+
+
+def _p_peak_at_work(member, x=None):
+    """A row planned on P whose P was sized on a narrower view, or a VIOS pair whose partner's was (the pair is sized on
+    the larger member)."""
+    if (member or {}).get('planningProfile') != 'P-99W1':
+        return False
+    if _p_peak_selected(member):
+        return True
+    role = member.get('role') or {}
+    members = (x or {}).get('members') or {}
+    return role.get('type') == 'viosPair' and any(_p_peak_selected(members.get(p)) for p in role.get('partners') or [])
+
+
+def _standby_follows(member, b, c, key, same_basis):
+    """A PowerHA standby sized on a share of its primary's target, whose target moved only because that target moved:
+    the baseline's action states the share of the old target, the saved plan the new one. (moved keys covered)"""
+    role = (member or {}).get('role') or {}
+    share, primary = role.get('share'), (role.get('primaryTarget') or {}).get('entitlement')
+    found = re.search(r'(\d+)% of its ([\d.]+) target', b.get('action') or '')
+    if role.get('type') != 'haStandby' or not isinstance(share, (int, float)) or not isinstance(primary, (int, float)) or not found:
+        return set()
+    old_primary = float(found.group(2))
+    ec = 'targetEC' if same_basis else 'ownEC'
+    if c.get(ec) is None or b.get(ec) is None or abs(old_primary - primary) <= EC_TOLERANCE:
+        return set()
+    if abs(c[ec] - share * primary) > 0.0101 or abs(b[ec] - share * old_primary) > 0.0101:
+        return set()
+    out = {key}
+    vp = 'targetVP' if same_basis else 'ownVP'
+    if all(r.get(vp) is not None and r.get(ec) is not None and r[vp] == max(1, math.ceil(r[ec] - 1e-9)) for r in (b, c)):
+        out.add(key.replace('EC', 'VP'))
+    return out
+
+
 def _growth(member):
     return (_profile(member).get('baseAnalysis') or {}).get('growth') or {}
 
@@ -944,6 +983,10 @@ RULES = (
     # trend no longer lowers a profile; the pooled estimator moves a figure only where a run applied it.
     ("profile hours on the site's clock and from calendars (v10 steps 1a, 1b)", TARGET | {'targetVP', 'cycleVP'},
      lambda m: _profile_hours(m) != 'all hours', {'commits': ('33f02b9', '87f0535', '7c625c1', '87f86cc')}),
+    # P sized on the highest eligible credible peak of its hours (9 December): its own pair, and a VIOS pair whose
+    # partner's P moved. A standby that follows its primary is handled apart (standbyFollows in compare_figures).
+    ("P sized on the highest eligible credible peak (P peak rule)", TARGET | {'targetVP', 'cycleVP'} | ROLE, _p_peak_at_work,
+     {'marker': 'P_PEAK_RULE'}),
     ("planning pattern read on the site's clock (v10 step 1a)", TARGET | {'targetVP', 'cycleVP'}, _pattern_reread,
      {'commits': ('33f02b9',)}),
     ("entitlement on the credible peak of the profile's own hours (v10 step 3)", TARGET, _own_hours_peak, {'commits': ('9c3bc3e',)}),
@@ -1063,7 +1106,7 @@ def compare_figures(base_csv: str, current_csv: str, proposal, since=None, base_
             out['unchanged'] += 1
             continue
         member = members.get(vm)
-        x = {'row': c, 'baseRow': b, 'cur': lpar_detail(cur_log, vm) if cur_log else '',
+        x = {'row': c, 'baseRow': b, 'members': members, 'cur': lpar_detail(cur_log, vm) if cur_log else '',
              'base': profile_section(lpar_detail(base_log, vm), b.get('planning') or c.get('planning') or '') if base_log else ''}
         rules = rules_at_work(member, since, x)
         new_rules = [r for r in rules if r[2]]
@@ -1085,10 +1128,13 @@ def compare_figures(base_csv: str, current_csv: str, proposal, since=None, base_
         vp_follows = {q for q in ('targetVP', 'roleTargetVP') if q in moved and not covered(q)
                       and str(_profile(member or {}).get('vpGovernor') or '').startswith('entitlement delivery floor')
                       and ec_key in moved and covered(ec_key) and direction.get(q) == direction.get(ec_key)}
-        uncovered = sorted(q for q in moved if not covered(q) and not (q == 'cycleEC' and follows) and q not in vp_follows)
+        # A standby sized on a share of its primary's target follows that target (whose own change has its own rule).
+        standby = {q for q in _standby_follows(member, b, c, ec_key, same_basis) if q in moved and not covered(q)}
+        uncovered = sorted(q for q in moved if not covered(q) and not (q == 'cycleEC' and follows) and q not in vp_follows
+                           and q not in standby)
         explained = bool(moved) and not uncovered
         out['material'].append({'vm': vm, 'changes': changes, 'explained': explained, 'uncovered': uncovered,
-                                'follows': bool(follows), 'vpFollows': bool(vp_follows),
+                                'follows': bool(follows), 'vpFollows': bool(vp_follows), 'standbyFollows': bool(standby),
                                 'rules': [r[0] for r in new_rules if any(covers(r[0], q) for q in moved)],
                                 'context': [r[0] for r in rules if r[2] is not True],
                                 'baseAction': b.get('action') or '', 'action': c.get('action') or ''})
@@ -1121,7 +1167,8 @@ def report_figures(out, f: dict, listed: int) -> int:
     for m in shown:
         out.say(f"        {m['vm']}: {'; '.join(m['changes'])} [{', '.join(m['rules'])}"
                 + ('; cycle EC follows the target' if m.get('follows') else '')
-                + ('; VP target follows the entitlement (delivery floor)' if m.get('vpFollows') else '') + ']'
+                + ('; VP target follows the entitlement (delivery floor)' if m.get('vpFollows') else '')
+                + ("; standby follows its primary's target" if m.get('standbyFollows') else '') + ']'
                 + (f" (context: {', '.join(m['context'])})" if m['context'] else ''))
     if listed > 0 and len(explained) > listed:
         out.say(f'        ... {len(explained) - listed} more explained row(s) (--listed 0 lists all)')
