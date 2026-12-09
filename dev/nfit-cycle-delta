@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/nfit-cycle-delta
+# PURPOSE  : The planner-visible effect of a sizing change between two planning
+#            cycles of the same data, read from their redacted copies
+#            (dev/nfit-redact-cycle; the later one with --plans). Written for the
+#            P peak rule (%P_PEAK_RULE in nfit-profile, 9 December 2026):
+#              - P planning rows: which peak each was sized on (from the saved
+#                plan's peakSelection), and how many changed their cycle or target
+#                EC or VPs;
+#              - the largest movements, every changed row outside P planning with
+#                its role (PowerHA standbys follow their primaries), VIOS rows
+#                apart;
+#              - pools (cycle-pools.csv) and managed systems (cycle-footprint.csv)
+#                whose cycle or target EC, balance or verdict moved;
+#              - --check VM:PROFILE: a profile's published pair before and after.
+#            Reads redacted copies only: names are pseudonyms.
+# USAGE    : dev/nfit-cycle-delta --before DIR --after DIR [--model hybrid-state-decay]
+#                [--top 15] [--check vm_xxxxxx:O1-99W5 ...]
+# ==============================================================================
+import argparse
+import csv
+import json
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+
+FIGURES = ('Cycle EC', 'Cycle VP', 'Target EC', 'Target VP')
+
+
+def number(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def by_system(folder, model, kind):
+    """{system pseudonym: path} of one kind of per-system output ('csv', 'plan') of a model."""
+    out = {}
+    for p in sorted(Path(folder).glob('nfit-profile.*.%s.*' % model)):
+        parts = p.name.split('.')
+        system = parts[1]
+        if kind == 'csv' and p.name.endswith('.csv') and '.proposal.' not in p.name:
+            out[system] = p
+        elif kind == 'plan' and '.proposal.' in p.name and p.name.endswith('.json'):
+            out[system] = p
+    return out
+
+
+def rows(path):
+    with open(path, newline='', encoding='utf-8') as fh:
+        result = {}
+        for r in csv.DictReader(fh):
+            if not r.get('VM') or r['VM'].startswith('Total'):
+                continue
+            result[r['VM']] = r
+        return result
+
+
+def table(path, key):
+    if not Path(path).is_file():
+        return {}
+    with open(path, newline='', encoding='utf-8') as fh:
+        return {tuple(r[k] for k in key): r for r in csv.DictReader(fh)}
+
+
+def view_class(selection):
+    if not isinstance(selection, dict):
+        return 'not recorded'
+    view = ((selection.get('selected') or {}).get('view')) or 'Peak_P-99W1'
+    calendar = (selection.get('selected') or {}).get('calendar') or ''
+    if view == 'Peak_P-99W1':
+        return 'all hours'
+    if calendar.startswith('cal-') and not calendar.startswith('cal-nfit-'):
+        return 'custom calendar'
+    return 'online' if 'online' in view else 'batch' if 'batch' in view else view
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Planner-visible effect of a sizing change between two redacted cycles.')
+    ap.add_argument('--before', required=True)
+    ap.add_argument('--after', required=True)
+    ap.add_argument('--model', default='hybrid-state-decay')
+    ap.add_argument('--top', type=int, default=15)
+    ap.add_argument('--check', action='append', default=[])
+    a = ap.parse_args()
+    before, after = by_system(a.before, a.model, 'csv'), by_system(a.after, a.model, 'csv')
+    plans = by_system(a.after, a.model, 'plan')
+    if not before or not after:
+        sys.exit('no per-system CSV of model %s in one of the folders' % a.model)
+    systems = sorted(set(before) & set(after))
+    print('Systems compared: %d (before %d, after %d); saved plans after: %d' % (len(systems), len(before), len(after), len(plans)))
+    views, p_rows, p_changed, moves, others, vios = Counter(), 0, 0, [], [], []
+    candidates_higher, set_aside = 0, Counter()
+    for system in systems:
+        b, c = rows(before[system]), rows(after[system])
+        plan = json.loads(plans[system].read_text(encoding='utf-8')) if system in plans else {}
+        members = plan.get('members') or {}
+        for vm in sorted(set(b) & set(c)):
+            rb, rc = b[vm], c[vm]
+            delta = {f: (number(rb.get(f)), number(rc.get(f))) for f in FIGURES}
+            changed = [f for f, (x, y) in delta.items() if x is not None and y is not None and abs(x - y) > 1e-9]
+            role = rc.get('Role') or ''
+            is_p = (rc.get('Planning Profile') == 'P-99W1')
+            selection = ((members.get(vm) or {}).get('profiles') or {}).get('P-99W1', {}).get('peakSelection')
+            if is_p:
+                p_rows += 1
+                views[view_class(selection)] += 1
+                if isinstance(selection, dict):
+                    higher = [x for x in selection.get('candidates') or [] if x.get('higher')]
+                    candidates_higher += 1 if higher else 0
+                    for x in higher:
+                        if not x.get('eligible'):
+                            set_aside[(x.get('reason') or '').split(':')[0]] += 1
+                if changed:
+                    p_changed += 1
+            if not changed:
+                continue
+            size = sum(abs(y - x) for f, (x, y) in delta.items() if f.endswith('EC') and x is not None and y is not None)
+            entry = (size, system, vm, role or '-', rc.get('Planning Profile'), view_class(selection) if is_p else '-',
+                     '; '.join('%s %s -> %s' % (f, rb.get(f), rc.get(f)) for f in changed))
+            if 'VIOS' in role.upper() or rc.get('System Type', '').upper().startswith('VIOS'):
+                vios.append(entry)
+            elif is_p:
+                moves.append(entry)
+            else:
+                others.append(entry)
+    print('\nP planning rows: %d' % p_rows)
+    for name, n in views.most_common():
+        print('  sized on %-16s %d' % (name, n))
+    print('  with a view higher than all hours: %d; higher views set aside by test: %s'
+          % (candidates_higher, ', '.join('%s %d' % kv for kv in set_aside.most_common()) or 'none'))
+    print('  changed cycle or target EC or VPs: %d' % p_changed)
+    for title, items in (('Largest movements, P planning rows (VIOS apart)', moves), ('VIOS rows changed', vios),
+                         ('Other rows changed (not planned on P)', others)):
+        print('\n%s: %d' % (title, len(items)))
+        for size, system, vm, role, planning, view, text in sorted(items, reverse=True)[:a.top if 'Largest' in title else None]:
+            print('  %s %s [%s; %s%s] %s' % (system, vm, role, planning, '' if view == '-' else ', peak: ' + view, text))
+    pools_b = table(Path(a.before) / 'cycle-pools.csv', ('System', 'Pool ID', 'Model'))
+    pools_c = table(Path(a.after) / 'cycle-pools.csv', ('System', 'Pool ID', 'Model'))
+    print('\nPools whose figures moved:')
+    n = 0
+    for key in sorted(set(pools_b) & set(pools_c)):
+        if key[2] != a.model:
+            continue
+        x, y = pools_b[key], pools_c[key]
+        moved = [f for f in ('Cycle EC', 'Target EC', 'Verdict', 'Proposed Pool Size', 'Cycle Min Pool Size', 'Target Min Pool Size') if x.get(f) != y.get(f)]
+        if moved:
+            n += 1
+            print('  %s pool %s: %s' % (key[0], key[1], '; '.join('%s %s -> %s' % (f, x.get(f) or '-', y.get(f) or '-') for f in moved)))
+    print('  none' if not n else '  %d pool(s)' % n)
+    frames_b = table(Path(a.before) / 'cycle-footprint.csv', ('System', 'Model'))
+    frames_c = table(Path(a.after) / 'cycle-footprint.csv', ('System', 'Model'))
+    print('\nManaged systems whose totals moved:')
+    n = 0
+    for key in sorted(set(frames_b) & set(frames_c)):
+        if key[1] != a.model:
+            continue
+        x, y = frames_b[key], frames_c[key]
+        moved = [f for f in ('Cycle EC', 'Target EC', 'Cycle VP', 'Target VP', 'Cycle Balance', 'Target Balance', 'Assessment') if x.get(f) != y.get(f)]
+        if moved:
+            n += 1
+            print('  %s: %s' % (key[0], '; '.join('%s %s -> %s' % (f, x.get(f), y.get(f)) for f in moved)))
+    print('  none' if not n else '  %d managed system(s)' % n)
+    for check in a.check:
+        vm, _, profile = check.partition(':')
+        for system in systems:
+            b, c = rows(before[system]), rows(after[system])
+            if vm in c:
+                pick = lambda r: '%s EC %s on %s VPs' % (profile, r.get('%s EC' % profile), r.get('%s VP' % profile))
+                print('\n%s %s: before %s; after %s' % (system, vm, pick(b.get(vm, {})), pick(c[vm])))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
