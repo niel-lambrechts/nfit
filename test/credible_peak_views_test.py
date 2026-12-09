@@ -91,6 +91,17 @@ class CrediblePeakViewsTest(unittest.TestCase):
         self.assertRegex(text, r'Peak-throughput protection: credible peak [0-9.]+ cores on online hours')
         self.assertRegex(text, r'On all hours \(credible peak [0-9.]+ cores\) the floor is \d+ VPs')
 
+    def test_the_peak_coverage_basis_names_the_peak_the_floor_started_from(self):
+        # The yield-aware floor starts from the credible peak of the profile's own hours: the statement names that
+        # peak (the one the throughput basis reads), and its hours where they are not all hours.
+        pairs = re.findall(r'Peak coverage basis: [0-9.]+ cores \(yield-aware active-core floor from a Credible Measured '
+                           r'Peak of ([0-9.]+) cores(\)\.|\n\s+on [^\n]+\)\.)\n\s+Throughput basis: [0-9.]+ threads/core at a '
+                           r'([0-9.]+)-core peak', self.profiles)
+        self.assertTrue(pairs, 'no peak coverage statement')
+        for stated, hours, used in pairs:
+            self.assertEqual(stated, used)
+        self.assertTrue(any('online hours' in hours for _, hours, _ in pairs), 'an online profile names its hours')
+
     def test_the_saved_plan_holds_every_view_per_lpar(self):
         views = {'Peak_P-99W1': ('all', 'none', 'all hours'),
                  'Peak_P-99W1@online+no-weekends': ('online', 'online+no-weekends', 'online hours'),
