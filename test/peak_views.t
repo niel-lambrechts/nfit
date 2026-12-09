@@ -12,7 +12,8 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT;\nuse List::Util qw(max);\nuse Scalar::Util qw(looks_like_number);\n"
-         . "our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$LEGACY_MANDATORY_PEAK_PROFILE_FOR_HINT = 'P-99W1';\n";
+         . "our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$LEGACY_MANDATORY_PEAK_PROFILE_FOR_HINT = 'P-99W1';\n"
+         . "our \$MISSION_CRITICAL_PROFILE_NAME = 'P-99W1'; our \$P_SELECTION; sub _p_peak_selection { return \$P_SELECTION; }\n";
 for my $name (qw(_peak_view_name _peak_view_profiles _profile_peak_view _max_defined _resolve_peak_runnable_density
                  _calendar_population_of_flags _episode_class _episode_population _calendar_flags))
 {

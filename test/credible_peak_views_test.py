@@ -123,13 +123,43 @@ class CrediblePeakViewsTest(unittest.TestCase):
                 record = profile.get('peakHours')
                 self.assertIsNotNone(record, '%s %s' % (vm, name))
                 view = {'O': 'Peak_P-99W1@online+no-weekends', 'B': 'Peak_P-99W1@batch'}.get(name[0], 'Peak_P-99W1')
+                if name == 'P-99W1':
+                    view = profile['peakSelection']['selected']['view']        # the peak P is sized on (%P_PEAK_RULE)
                 self.assertEqual(record['entitlement']['view'], view, '%s %s' % (vm, name))
                 self.assertAlmostEqual(record['entitlement']['value'], peaks[view], places=4)
-                if name[0] in 'OB':
+                if name[0] in 'OB' or view != 'Peak_P-99W1':
                     floor = record['vpFloor']
                     self.assertEqual(floor['governing'], 'all hours' if floor['allHoursVPs'] > floor['profileHoursVPs'] else 'profile hours')
                 else:
                     self.assertNotIn('vpFloor', record, '%s %s: all hours is its own hours' % (vm, name))
+
+    def test_p_is_sized_on_the_highest_eligible_peak(self):
+        # %P_PEAK_RULE: the all-hours peak, or the highest view above it whose hours are covered and held at or above it
+        # on two operating days. On the fixture online wins for SYNTH_A and batch for SYNTH_B (see the trace's windows).
+        for vm, expected in (('SYNTH_A', 'Peak_P-99W1@online+no-weekends'), ('SYNTH_B', 'Peak_P-99W1@batch')):
+            want = self.windows(vm)
+            selection = self.plan['members'][vm]['profiles']['P-99W1']['peakSelection']
+            self.assertAlmostEqual(selection['allHours'], want['all'], places=4)
+            eligible = [c for c in selection['candidates'] if c['eligible'] and c['higher']]
+            best = max(eligible, key=lambda c: c['value'])
+            self.assertEqual(best['view'], expected, vm)
+            self.assertEqual(selection['selected']['view'], expected, vm)
+            hours = 'online' if 'online' in expected else 'batch'
+            self.assertAlmostEqual(selection['selected']['value'], want[hours], places=4)
+            for c in selection['candidates']:
+                self.assertEqual(c['higher'], round(c['value'], 4) > round(want['all'], 4))
+                if c['eligible']:
+                    self.assertGreaterEqual(c['daysAtOrAbove'], 2)
+                    self.assertGreaterEqual(c['coverage'], 0.9)
+            text = self.section(vm)
+            used = re.search(r'Peak used for sizing : ([0-9.]+) cores, (\w+) hours', text)
+            self.assertTrue(used, vm)
+            self.assertAlmostEqual(float(used.group(1)), want[hours], places=4)
+            self.assertEqual(used.group(2), hours)
+            self.assertRegex(text, r'All-hours peak : %.4f cores' % want['all'])
+            self.assertRegex(text, r'Eligibility : \d+ days, \d+% of its minutes sampled; at or above the all-hours peak for 5 minutes on \d+ operating days \(2 needed\)')
+            # The CSV keeps the all-hours credible peak (test_the_csv_keeps_the_all_hours_credible_peak).
+            self.assertAlmostEqual(float(self.csv[vm]['Credible Peak']), want['all'], places=2)
 
     def test_the_saved_plan_states_how_each_base_was_reached(self):
         for vm in ('SYNTH_A', 'SYNTH_B'):

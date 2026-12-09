@@ -20,7 +20,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 
 my $code = '';
-for my $name (qw(_episode_class _episode_new _episode_add _episode_expected _episode_result _episode_above
+for my $name (qw(_episode_class _episode_class_of_population _calendar_shift_tails _calendar_operating_day _episode_new _episode_add _episode_expected _episode_result _episode_above
                  _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for _cpu_credible_limit
                  _profile_local_epoch _profile_utc_offset_at _episode_population _calendar_of_vm _profile_calendar_binding _profile_calendar _calendars_standard _calendar_build))
 {
@@ -39,13 +39,14 @@ use JSON::PP;
 $rule
 $width
 $cpu_rule
-our (\%EPISODE_WIDTH, \$SYSTEM_CPU_CADENCE, \$DATA_CACHE_FILE, \$STATES);
+our (\%EPISODE_WIDTH, \%PEAK_RECURRENCE, \$SYSTEM_CPU_CADENCE, \$DATA_CACHE_FILE, \$STATES);
+our \%P_PEAK_RULE = (version => 'p-peak-1', tier => 1, precision => 4);
 our (\$PROFILE_LOCAL_TZ, \%PROFILE_OFFSET_BY_HOUR);    # no site time zone: the staged clock (QA-1)
 our (\$PROFILE_HOURS_CLOCK_NAME, \$CURRENT_MGSYS, \$vms_config, \%PROFILE_CALENDAR, \%PROFILE_CALENDAR_NAMED, \%PROFILE_CALENDAR_BINDING_OF);    # standard calendars, no rebinding (v10 step 1b)
 \$DATA_CACHE_FILE = '.nfit.cache.data';
 sub _exposure_load_states { return \$STATES; }
 } . $code . "\n1;\n";
-$harness =~ s/\bmy (%EPISODE_WIDTH)/$1/g;
+$harness =~ s/\bmy (%EPISODE_WIDTH|%PEAK_RECURRENCE)/$1/g;
 eval $harness or die "harness eval failed: $@\n";
 
 is(UUT::_episode_class('-p 95 -w 15 -online --filter-above-perc 20 -no-weekends --decay medium'), 'online|1', 'online weekdays');
@@ -71,7 +72,8 @@ sub accumulate
         for my $i (0 .. $count - 1)
         {
             next if (defined $skip && $i == $skip);
-            UUT::_episode_add($acc, $day * 1440 + $from + $i, $day, $level);
+            my $minute = $day * 1440 + $from + $i;
+            UUT::_episode_add($acc, $minute, int($minute / 1440), $level);      # the day of the minute, as the pass gives it
         }
     }
     return $acc;
