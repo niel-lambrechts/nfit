@@ -42,7 +42,7 @@ sub JSON::false { return JSON::PP::false; }
 $rule
 $width
 $p_rule
-our (\%PEAK_RECURRENCE, \%EPISODE_WIDTH, \%PROFILE_CALENDAR, \$CURRENT_MGSYS, \@VIEWS);
+our (\%PEAK_RECURRENCE, \%EPISODE_WIDTH, \%PROFILE_CALENDAR, \$CURRENT_MGSYS, \@VIEWS, \$apply_seasonality_event);
 our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1';
 our \$MISSION_CRITICAL_PROFILE_NAME = 'P-99W1';
 # Stubs: the views the run measured; vmR has its batch hours rebound to a night shift (cal-night, 22:00-02:00 Monday to
@@ -81,8 +81,15 @@ sub follow
     my $acc = { %{ UUT::_episode_new(UUT::_episode_minutes_for(1)) }, floor => 0 };
     foreach my $r (@runs)
     {
-        my ($from, $count, $level) = @$r;
-        UUT::_episode_add($acc, $from + $_, UUT::_calendar_operating_day($tails, $from + $_), $level) for 0 .. $count - 1;
+        my ($from, $count, $level, $spike) = @$r;            # $spike: one reading of that height in the run's middle
+        foreach my $i (0 .. $count - 1)
+        {
+            my $minute = $from + $i;
+            my $day = UUT::_calendar_operating_day($tails, $minute);
+            my $value = (defined $spike && $i == int($count / 2)) ? $spike : $level;
+            UUT::_episode_add($acc, $minute, $day, $value);
+            $acc->{top}{$day} = $value if (!defined $acc->{top}{$day} || $value > $acc->{top}{$day});
+        }
     }
     return $acc;
 }
@@ -96,7 +103,7 @@ sub evidence
 {
     my ($acc, %over) = @_;
     my $result = UUT::_episode_result($acc, $over{expected} // 1000, $over{days} // 40, $over{sampled} // 1000);
-    return { result => $result, best => { %{ $acc->{best} } } };
+    return { result => $result, best => { %{ $acc->{best} } }, top => { %{ $acc->{top} // {} } } };
 }
 
 # --- Selection -------------------------------------------------------------------------------------
@@ -126,6 +133,28 @@ like($lines[2], qr/Eligibility\s+: 40 days, 100% of its minutes sampled; at or a
 my %record = UUT::_p_peak_selection_record($sel);
 is_deeply([ @{ $record{peakSelection}{selected} }{qw(view value)}, $record{peakSelection}{allHours} ], [ 'Peak_P-99W1@online+no-weekends', 6.8164, 6.5228 ],
           'the saved plan records the view, its value and the all-hours peak');
+
+# What recurred of the view's height: two mornings hold 6.68, one of them with a single reading of 9.0 (review of
+# 9 December: an exceptional morning can set the view's peak while only the level above all hours recurs).
+%UUT::PEAK_RECURRENCE = (vm1 => { 'online|1' => evidence(follow(UUT::_calendar_shift_tails('online+no-weekends'),
+                                                                 [ $monday * 1440 + 600, 6, 6.68, 9.0 ], [ ($monday + 1) * 1440 + 600, 6, 6.70 ])) });
+$sel = UUT::_p_peak_selection(map_of('vm1', 'Peak_P-99W1@online+no-weekends' => 9.0));
+is($sel->{selected}{view}, 'Peak_P-99W1@online+no-weekends', 'the view is still eligible: the level above all hours recurred');
+is($sel->{selected}{recurringLevel}, 6.68, 'the level held for 5 minutes on two operating days is reported');
+is($sel->{selected}{daysAtPeak}, 1, 'and the selected peak itself was reached on one operating day');
+like((UUT::_p_peak_selection_lines($sel))[3], qr/Recurrence\s+: 6\.6800 cores held for 5 minutes on 2 or more operating days; a reading at or above 9\.0000 on 1 operating day$/m,
+     'the rationale states both');
+%record = UUT::_p_peak_selection_record($sel);
+is_deeply([ @{ $record{peakSelection}{candidates}[0] }{qw(recurringLevel daysAtPeak)} ], [ 6.68, 1 ], 'and the saved plan records them');
+# A seasonal event run: the views' recurrence is not assessed; P stays on all hours and says why.
+{
+    local $UUT::apply_seasonality_event = 'black-friday';
+    $sel = UUT::_p_peak_selection(map_of('vm1', 'Peak_P-99W1@online+no-weekends' => 9.0));
+    ok(!defined $sel->{selected}, 'an event run keeps P on the all-hours peak');
+    like((UUT::_p_peak_selection_lines($sel))[0], qr/Peak used for sizing\s+: 6\.5228 cores, all hours \(seasonal event run/, 'and states the basis');
+    %record = UUT::_p_peak_selection_record($sel);
+    ok($record{peakSelection}{seasonalEventRun}, 'the saved plan marks the event run');
+}
 
 # All hours wins: every view lower.
 $sel = UUT::_p_peak_selection(map_of('vm1', 'Peak_P-99W1@online+no-weekends' => 6.40, 'Peak_P-99W1@batch' => 5.5660));
