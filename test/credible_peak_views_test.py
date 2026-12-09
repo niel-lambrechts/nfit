@@ -4,10 +4,12 @@
 nfit-profile runs on the synthetic fixture with the site's time zone. For each LPAR the profiles file must state, in
 every O and B block, the credible peak of the profile's own hours, equal to dev/nfit-vm-trace's independent
 recomputation (--peak-windows: online weekdays, batch hours), with the all-hours peak beside it; the CSV's Credible
-Peak stays the all-hours value; and the rationale names the hours of the peak-throughput floor.
+Peak stays the all-hours value; the rationale names the hours of the peak-throughput floor; and the saved plan holds
+every view's peak per LPAR and, per profile, the view its entitlement read and the hours that set its VP floor.
 """
 import csv
 import glob
+import json
 import os
 import re
 import shutil
@@ -49,6 +51,8 @@ class CrediblePeakViewsTest(unittest.TestCase):
         cls.profiles = ''.join(open(f).read() for f in glob.glob(os.path.join(out, '*.profiles.txt')))
         sized = [f for f in glob.glob(os.path.join(out, '*.csv')) if '.capacity-plan.' not in f and 'footprint' not in f]
         cls.csv = {r['VM']: r for r in csv.DictReader(open(sized[0]))} if sized else {}
+        plans = glob.glob(os.path.join(out, '*.proposal.*.json'))
+        cls.plan = json.load(open(plans[0])) if plans else {}
 
     @classmethod
     def tearDownClass(cls):
@@ -86,6 +90,35 @@ class CrediblePeakViewsTest(unittest.TestCase):
         text = self.section('SYNTH_B')
         self.assertRegex(text, r'Peak-throughput protection: credible peak [0-9.]+ cores on online hours')
         self.assertRegex(text, r'On all hours \(credible peak [0-9.]+ cores\) the floor is \d+ VPs')
+
+    def test_the_saved_plan_holds_every_view_per_lpar(self):
+        views = {'Peak_P-99W1': ('all', 'none', 'all hours'),
+                 'Peak_P-99W1@online+no-weekends': ('online', 'online+no-weekends', 'online hours'),
+                 'Peak_P-99W1@batch': ('batch', 'batch', 'batch hours')}
+        for vm in ('SYNTH_A', 'SYNTH_B'):
+            want = self.windows(vm)
+            got = {v['view']: v for v in self.plan['members'][vm]['crediblePeaks']}
+            self.assertEqual(sorted(got), sorted(views), vm)
+            for key, (hours, calendar, label) in views.items():
+                self.assertAlmostEqual(got[key]['value'], want[hours], places=4, msg='%s %s' % (vm, key))
+                self.assertEqual(got[key]['calendar'], calendar)
+                self.assertTrue(got[key]['hours'].startswith(label), got[key]['hours'])
+
+    def test_the_saved_plan_names_the_peak_each_profile_read(self):
+        for vm in ('SYNTH_A', 'SYNTH_B'):
+            member = self.plan['members'][vm]
+            peaks = {v['view']: v['value'] for v in member['crediblePeaks']}
+            for name, profile in member['profiles'].items():
+                record = profile.get('peakHours')
+                self.assertIsNotNone(record, '%s %s' % (vm, name))
+                view = {'O': 'Peak_P-99W1@online+no-weekends', 'B': 'Peak_P-99W1@batch'}.get(name[0], 'Peak_P-99W1')
+                self.assertEqual(record['entitlement']['view'], view, '%s %s' % (vm, name))
+                self.assertAlmostEqual(record['entitlement']['value'], peaks[view], places=4)
+                if name[0] in 'OB':
+                    floor = record['vpFloor']
+                    self.assertEqual(floor['governing'], 'all hours' if floor['allHoursVPs'] > floor['profileHoursVPs'] else 'profile hours')
+                else:
+                    self.assertNotIn('vpFloor', record, '%s %s: all hours is its own hours' % (vm, name))
 
 
 if __name__ == '__main__':
