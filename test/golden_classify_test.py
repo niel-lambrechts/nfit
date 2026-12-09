@@ -354,6 +354,66 @@ class FigureCompare(unittest.TestCase):
         self.assertIn('y line', golden.lpar_detail(log, 'y'))
         self.assertEqual(golden.lpar_detail(log, 'z'), '')
 
+    def test_the_v10_measurement_rules_explain_only_where_the_plan_shows_them(self):
+        golden = _load_golden()
+        since = self._since(golden, "profile hours on the site", "entitlement on the credible peak", "VP floor set by",
+                            'growth trend over', 'falling trend', 'pooled Base PhysC', 'smoothing restart')
+        old = self.OLD_HEAD + 'x,P,1.00,2,1.00,2,Hold.,1.00\n'
+        rise = self.NEW_HEAD + 'x,P,1.00,2,1.20,2,1.20,2,Raise.,1.20,2\n'
+        fall = self.NEW_HEAD + 'x,P,1.00,2,0.90,2,0.90,2,Reduce.,0.90,2\n'
+        vp = self.NEW_HEAD + 'x,P,1.00,2,1.00,3,1.00,3,Raise VPs.,1.00,3\n'
+
+        def plan(**profile):
+            profile.setdefault('currentCycle', {'binding': []})
+            return {'members': {'x': {'planningProfile': 'P', 'profiles': {'P': profile}}}}
+
+        def explained(new, proposal, base='', cur=''):
+            return golden.compare_figures(old, new, proposal, since, base, cur)['material'][0]
+
+        # An all-hours profile with no growth and no applied estimator: no v10 measurement rule is at work.
+        all_hours = plan(baseAnalysis={'growth': {'method': 'none'}, 'hours': {'text': 'all hours'}},
+                         peakHours={'entitlement': {'view': 'Peak_P-99W1', 'hours': 'all hours'},
+                                    'vpFloor': {'governing': 'all hours', 'profileHoursVPs': 2, 'allHoursVPs': 3}},
+                         baseEstimator={'applied': False})
+        self.assertFalse(explained(rise, all_hours)['explained'])
+        self.assertFalse(explained(vp, all_hours)['explained'], 'the all-hours peak set the VP floor before step 3 as well')
+        # Online hours on the site clock move what the profile reads, either way.
+        online = plan(baseAnalysis={'growth': {'method': 'none'}, 'hours': {'text': 'online hours (08:00-17:00 SAST)'}})
+        self.assertTrue(explained(fall, online)['explained'])
+        # A falling trend that no longer lowers the profile raises the target, never lowers it.
+        falling = plan(baseAnalysis={'growth': {'method': 'sen_slope_falling', 'applied': 0}, 'hours': {'text': 'all hours'}})
+        m = explained(rise, falling)
+        self.assertTrue(m['explained'], m)
+        self.assertIn('falling trend no longer lowers the profile (v10 step 5)', m['rules'])
+        self.assertFalse(explained(fall, falling)['explained'])
+        # The trend over operating days moves it either way.
+        trend = plan(baseAnalysis={'growth': {'method': 'sen_slope', 'applied': 0.05, 'operatingDays': {'kept': 80, 'leftOut': 1}},
+                                   'hours': {'text': 'all hours'}})
+        self.assertTrue(explained(fall, trend)['explained'])
+        # The profile's own hours above the all-hours VP floor raise the VP target.
+        floor = plan(peakHours={'entitlement': {'view': 'Peak_P-99W1@online', 'hours': 'online hours'},
+                                'vpFloor': {'governing': 'profile hours', 'profileHoursVPs': 3, 'allHoursVPs': 2}})
+        self.assertTrue(explained(vp, floor)['explained'])
+        self.assertTrue(explained(fall, floor)['explained'], "the entitlement read the peak of the profile's own hours")
+        # An applied pooled estimator moves the target; a shadow does not.
+        self.assertTrue(explained(fall, plan(baseEstimator={'applied': True, 'value': 1.0}))['explained'])
+        self.assertFalse(explained(fall, plan(baseEstimator={'applied': False, 'value': 1.0}))['explained'])
+        # The smoothing: only a measured Base PhysC moved by at most 2% between the two rationales.
+        def logs(before, after):
+            base = '\n'.join([self.RULE, '# Rationale for VM: x', self.RULE, 'Profile Processed    : P (planning)',
+                               f'  - Initial Base PhysC (pre-growth)        : {before:.4f} cores', ''])
+            cur = '\n'.join([self.RULE, '# 5. LPAR Detail: x', self.RULE, 'Profile Processed    : Q (other)',
+                              '  - Initial Base PhysC (pre-growth)        : 9.0000 cores', 'Profile Processed    : P (planning)',
+                              f'  - Initial Base PhysC (pre-growth)        : {after:.4f} cores', ''])
+            return base, cur
+        small = self.NEW_HEAD + 'x,P,1.00,2,1.01,2,1.01,2,Raise.,1.01,2\n'
+        self.assertTrue(golden.compare_figures(old, small, all_hours, since, *logs(1.0, 1.015))['material'][0]['explained'])
+        self.assertFalse(golden.compare_figures(old, small, all_hours, since, *logs(1.0, 1.05))['material'][0]['explained'])
+        self.assertFalse(golden.compare_figures(old, small, all_hours, since, *logs(1.0, 1.0))['material'][0]['explained'],
+                         'an unchanged measurement does not explain a changed figure')
+        self.assertFalse(golden.compare_figures(old, small, all_hours, since)['material'][0]['explained'],
+                         'without both rationales there is no evidence')
+
     def test_rules_since_reads_git(self):
         golden = _load_golden()
         since = golden.rules_since('HEAD')

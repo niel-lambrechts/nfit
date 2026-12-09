@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/nfit-base-replay
+# PURPOSE  : The v10 release gate for the Base PhysC estimator (v10 step 7). Replays
+#            each LPAR's history offline and scores how well each estimator would
+#            have protected the weeks that followed it, so that the pooled
+#            estimator becomes the default of a model only on evidence.
+#
+#            For every LPAR of a staged system and every profile: the profile's
+#            smoothed readings are recomputed from the staged data with the
+#            functions of dev/nfit-vm-trace (the engine's arithmetic restated:
+#            profile hours on the site clock, smoothing restarts at gaps, D-059).
+#            The last --weeks test weeks of --test-days end on the last whole
+#            local day of the data; each is preceded by --train-days of training.
+#            On each training window every candidate gives the profile's value:
+#              control        the engine's estimator (legacy): the profile's
+#                             percentile in each configuration state after the
+#                             low-load cut, combined by recency (half-life 30
+#                             days, by the state's last day in the window);
+#              pooled-H<h>    one percentile over every state's readings, each
+#                             weighted 2^(-age/h) by its operating day;
+#              pooled-equal   the same with equal weights: the inverse of the
+#                             empirical CDF without weighting (separates the
+#                             weighting from the rank convention).
+#            Each value is scored on the test week's smoothed readings y as the
+#            estimate of their tau quantile, tau = X + (1 - X) p (p the profile's
+#            percentile, X its low-load cut, both as fractions):
+#              pinball loss      mean of (y - q)(tau - [y < q]);
+#              exceedance rate   share of y above q (nominal 1 - tau);
+#              shortfall         sum of max(0, y - q) x the interval, in
+#                                core-minutes;
+#              longest episode   the longest run of consecutive readings above q,
+#                                in minutes.
+#            Profiles of tier 1 to 3 are scored; P counts as tier 1.
+#
+#            --gate reads the results of every frame and applies the promotion
+#            rule agreed before the run (agreed before the run, v10 step 7): the pooled
+#            estimator (H = 30) becomes the hybrid default if it lowers the mean
+#            pinball loss against the control on at least 8 of 10 frames
+#            (80% of the frames given) for tiers 1-3, and lengthens the longest
+#            shortfall episode of a tier-1 profile on no more than 5% of LPARs.
+#            Every other candidate is reported for information.
+#
+# USAGE    : dev/nfit-base-replay --stage DIR [--stage DIR ...] [--out FILE]
+#                [--tz ZONE] [--recorded-clock] [--profiles A,B,...] [--vm NAME ...]
+#                [--train-days 56] [--test-days 7] [--weeks 4]
+#                [--half-lives 15,30,60] [--resample MINUTES] [--split-states]
+#                [--jobs N]
+#            dev/nfit-base-replay --gate FILE [FILE ...]
+#            --stage        one managed system's staged directory (repeat for each frame)
+#            --out          the results (JSON; holds LPAR names: keep it under
+#                           .private/); default .private/replay/replay-<time>.json
+#            --tz           the site time zone of the profile hours (default
+#                           Africa/Johannesburg); --recorded-clock reads the hours on
+#                           the staged clock instead
+#            --resample     keep only readings on whole multiples of MINUTES (a
+#                           15-minute capture from 1-minute data)
+#            --split-states split every configuration state in two at its middle
+#                           (a harmless split: the pooled values must not move)
+#            The printed summary holds counts, losses and frame numbers only.
+#            Rebound LPAR calendars (online_calendar, batch_calendar) are not
+#            applied: the standard hours are replayed.
+# ==============================================================================
+
+import argparse
+import array
+import bisect
+import importlib.machinery
+import importlib.util
+import json
+import math
+import multiprocessing
+import os
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+_loader = importlib.machinery.SourceFileLoader('nfit_vm_trace', str(REPO / 'dev' / 'nfit-vm-trace'))
+_spec = importlib.util.spec_from_loader('nfit_vm_trace', _loader)
+trace = importlib.util.module_from_spec(_spec)
+_loader.exec_module(trace)
+
+CONTROL_HALF_LIFE = 30.0          # the engine's --decay-half-life-days default
+PROMOTE_HALF_LIFE = 30.0
+PROMOTE_FRAME_SHARE = 0.8         # 8 of 10 frames
+PROMOTE_EPISODE_SHARE = 0.05      # tier-1 longest episode lengthened on at most 5% of LPARs
+GAP_INTERVALS = 2.5               # consecutive readings for an episode, as the smoothing's gap rule
+
+
+# --- Scoring ------------------------------------------------------------------------------------
+
+def tau_of(prof):
+    x, p = prof['filter_perc'] / 100.0, prof['percentile'] / 100.0
+    return x + (1.0 - x) * p
+
+
+def score(test, q, tau, interval):
+    """Pinball loss, exceedance rate, shortfall core-minutes and longest shortfall episode (minutes) of q on test
+    [(epoch, y)]."""
+    if not test or q is None:
+        return None
+    loss = sum((y - q) * (tau - (1.0 if y < q else 0.0)) for _, y in test) / len(test)
+    above = [y > q for _, y in test]
+    shortfall = sum(max(0.0, y - q) for _, y in test) * interval / 60.0
+    longest, run, last = 0.0, 0.0, None
+    for (epoch, y), up in zip(test, above):
+        if up:
+            run = (run + (epoch - last) / 60.0) if (run and last is not None and epoch - last <= GAP_INTERVALS * interval) else interval / 60.0
+            longest = max(longest, run)
+        else:
+            run = 0.0
+        last = epoch
+    return {'loss': loss, 'exceed': sum(above) / len(test), 'shortfall': shortfall, 'episode': longest}
+
+
+# --- Candidates ---------------------------------------------------------------------------------
+
+def control_value(train, prof, state_end_day):
+    """The legacy estimator: per state, the percentile after the low-load cut (linear interpolation); the states
+    combined by recency (half-life 30 days) from each state's last day in the window to the window's last day."""
+    by_state = {}
+    for _, v, s, _ in train:
+        by_state.setdefault(s, []).append(v)
+    if not by_state:
+        return None
+    ref = max(state_end_day.values())
+    lam = math.log(2) / CONTROL_HALF_LIFE
+    num = den = 0.0
+    for s, values in by_state.items():
+        ordered = sorted(values)
+        kept = ordered
+        if prof['filter_perc'] > 0:
+            threshold = trace.filter_threshold(ordered, prof['filter_perc'])
+            if threshold is not None:
+                kept = [v for v in ordered if v >= threshold - trace.FLOAT_EPSILON]
+        value = trace.percentile(kept, prof['percentile'])
+        if value is None:
+            continue
+        w = math.exp(-lam * max(0, (ref - state_end_day[s]).days))
+        num, den = num + w * value, den + w
+    return num / den if den > 0 else None
+
+
+def candidates(train, prof, half_lives, state_end_day):
+    ref = max(d for _, _, _, d in train)
+    pairs = [(v, d) for _, v, _, d in train]
+    out = {'control': control_value(train, prof, state_end_day),
+           'pooled-equal': trace.pooled_value(pairs, prof['percentile'], prof['filter_perc'], lambda d: 1.0)}
+    for h in half_lives:
+        out['pooled-H%g' % h] = trace.pooled_value(pairs, prof['percentile'], prof['filter_perc'],
+                                                    lambda d, h=h: 2.0 ** (-max((ref - d).days, 0) / h))
+    return out
+
+
+# --- One LPAR -----------------------------------------------------------------------------------
+
+def split_states(states):
+    out = []
+    for s in states:
+        mid = (s['start_epoch'] + s['end_epoch']) // 2
+        a, b = dict(s), dict(s)
+        a['end_epoch'], b['start_epoch'] = mid, mid + 1
+        out += [a, b]
+    return out
+
+
+# The frame being replayed and its options, set before the workers are forked: each worker reads them in place, so
+# the readings are never copied to it.
+_FRAME, _OPTS = {}, {}
+
+
+def replay_lpar(vm):
+    """(vm, [{profile, tier, week, candidate, value, states in training, scores}]) of one LPAR."""
+    epochs_all, values_all, states = _FRAME[vm]
+    opts = _OPTS
+    # Readings from the day before the first training window (the smoothing's warm-up) to the end of the last week.
+    first = opts['weeks'][0][0] - (opts['train_days'] + 1) * 86400
+    a = bisect.bisect_left(epochs_all, first)
+    rows = [(e, (None if v != v else v), None) for e, v in zip(epochs_all[a:], values_all[a:])]
+    if opts['split_states']:
+        states = split_states(states)
+    clock = trace.ZoneInfo(opts['tz']) if (opts['tz'] and trace.ZoneInfo) else None
+    limit = trace.cpu_limit(states)
+    interval = trace.detect_interval(rows) or 60
+    out = []
+    for prof in opts['profiles']:
+        samples = []
+        trace.profile_values(rows, states, prof, None, None, limit, interval, clock, None, samples)
+        if not samples:
+            continue
+        epochs = [e for e, _, _, _ in samples]
+        for week, (test_from, test_to) in enumerate(opts['weeks']):
+            train_from = test_from - opts['train_days'] * 86400
+            a, b, c = (bisect.bisect_left(epochs, t) for t in (train_from, test_from, test_to))
+            train, test = samples[a:b], [(e, v) for e, v, _, _ in samples[b:c]]
+            if len(train) < 10 or not test:
+                continue
+            state_end_day = {}
+            for e, _, s, _ in train:
+                day = datetime.fromtimestamp(e, clock or timezone.utc).date()
+                state_end_day[s] = max(state_end_day.get(s, day), day)
+            tau = tau_of(prof)
+            for name, q in candidates(train, prof, opts['half_lives'], state_end_day).items():
+                result = score(test, q, tau, interval)
+                if result:
+                    out.append({'profile': prof['name'], 'tier': prof['tier'], 'week': week, 'candidate': name,
+                                'value': q, 'states': len(state_end_day), **result})
+    return vm, out
+
+
+# --- A frame ------------------------------------------------------------------------------------
+
+def load_frame(stage, vms_wanted, resample):
+    """{vm: (epochs, PhysC with NaN where absent, configuration states)} in one pass over the cache."""
+    import csv
+    data = {}
+    with open(stage / '.nfit.cache.data', newline='', encoding='utf-8') as fh:
+        reader = csv.reader(fh)
+        header = next(reader)
+        col = {h: i for i, h in enumerate(header)}
+        i_ts, i_vm, i_c = col['Timestamp'], col['VMName'], col['PhysC']
+        for r in reader:
+            if len(r) <= i_c or (vms_wanted and r[i_vm] not in vms_wanted):
+                continue
+            if resample and int(r[i_ts][14:16]) % resample:
+                continue
+            e, c = data.setdefault(r[i_vm], (array.array('q'), array.array('d')))
+            e.append(trace.utc_epoch(r[i_ts]))
+            v = trace.number(r[i_c])
+            c.append(float('nan') if v is None else v)
+    states_all = json.loads((stage / '.nfit.cache.states').read_text(encoding='utf-8'))
+    frame = {}
+    for vm, (e, c) in data.items():
+        states = [s for s in (states_all.get(vm) or []) if isinstance(s, dict) and 'start_epoch' in s and 'end_epoch' in s]
+        if not states:
+            continue
+        order = sorted(range(len(e)), key=e.__getitem__)          # stable: equal times keep file order
+        frame[vm] = (array.array('q', (e[i] for i in order)), array.array('d', (c[i] for i in order)), states)
+    return frame
+
+
+def test_weeks(frame, args, clock):
+    """[(from, to)] instants of the test weeks, newest last, ending at local 00:00 after the last whole day."""
+    last = max(epochs[-1] for epochs, _, _ in frame.values() if len(epochs))
+    end_day = datetime.fromtimestamp(last, clock or timezone.utc).date()      # the day the data ends in: not whole
+    weeks = []
+    for k in range(args.weeks, 0, -1):
+        to_day = end_day - timedelta(days=(k - 1) * args.test_days)
+        from_day = to_day - timedelta(days=args.test_days)
+        weeks.append(tuple(int(datetime(d.year, d.month, d.day, tzinfo=clock or timezone.utc).timestamp()) for d in (from_day, to_day)))
+    return weeks
+
+
+def tier_of(name):
+    if name.startswith('P'):
+        return 1
+    digit = next((ch for ch in name[1:3] if ch.isdigit()), None)
+    return int(digit) if digit else None
+
+
+def run_replay(args):
+    cfg = REPO / 'etc' / 'nfit.profiles.cfg'
+    names = args.profiles.split(',') if args.profiles else [
+        n for n in _profile_names(cfg) if n != trace.PEAK_PROFILE and tier_of(n) in (1, 2, 3)]
+    profiles = []
+    for n in names:
+        p = trace.read_profile(cfg, n)
+        p['tier'] = tier_of(n)
+        profiles.append(p)
+    clock = None if args.recorded_clock else (trace.ZoneInfo(args.tz) if trace.ZoneInfo else None)
+    results = {'tool': 'nfit-base-replay-1', 'options': {k: v for k, v in vars(args).items() if k not in ('gate', 'stage', 'out')},
+               'frames': []}
+    for n, stage in enumerate(args.stage, 1):
+        t0 = time.time()
+        frame = load_frame(Path(stage), set(args.vm or []), args.resample)
+        if not frame:
+            print('frame %d: no LPAR with readings and configuration states' % n)
+            continue
+        _FRAME.clear()
+        _FRAME.update(frame)
+        _OPTS.clear()
+        _OPTS.update({'tz': None if args.recorded_clock else args.tz, 'profiles': profiles, 'train_days': args.train_days,
+                      'weeks': test_weeks(frame, args, clock), 'half_lives': args.half_lives, 'split_states': args.split_states})
+        vms = sorted(frame)
+        if args.jobs > 1 and len(vms) > 1:
+            with multiprocessing.get_context('fork').Pool(min(args.jobs, len(vms))) as pool:
+                done = pool.map(replay_lpar, vms, chunksize=1)
+        else:
+            done = [replay_lpar(vm) for vm in vms]
+        results['frames'].append({'stage': str(stage), 'lpars': {vm: rows for vm, rows in done}})
+        summary = frame_summary(results['frames'][-1], args.half_lives)
+        print('frame %d: %d LPAR(s), %.0f s' % (n, len(frame), time.time() - t0))
+        print_frame(summary)
+    out = Path(args.out) if args.out else REPO / '.private' / 'replay' / ('replay-%s.json' % datetime.now().strftime('%Y%m%d-%H%M%S'))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(results), encoding='utf-8')
+    print('results: %s (holds LPAR names: keep it private)' % out)
+
+
+def _profile_names(cfg):
+    names = []
+    for line in Path(cfg).read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if line.startswith('[') and line.endswith(']') and ':' not in line:
+            names.append(line[1:-1])
+    return names
+
+
+# --- Summaries and the gate ---------------------------------------------------------------------
+
+def frame_summary(frame, half_lives=None):
+    """Per candidate, tiers 1-3: mean loss, exceedance against nominal, shortfall, longest episode; single- and
+    multi-state LPARs apart; and per LPAR the tier-1 longest episodes."""
+    agg = {}
+    episodes = {}       # vm -> candidate -> longest tier-1 episode over the weeks and profiles
+    for vm, rows in frame['lpars'].items():
+        for r in rows:
+            if r['tier'] not in (1, 2, 3):
+                continue
+            group = 'multi-state' if r['states'] > 1 else 'single-state'
+            for key in ('all', group):
+                a = agg.setdefault(r['candidate'], {}).setdefault(key, {'n': 0, 'loss': 0.0, 'exceed': 0.0, 'shortfall': 0.0, 'episode': 0.0})
+                a['n'] += 1
+                for m in ('loss', 'exceed', 'shortfall', 'episode'):
+                    a[m] += r[m]
+            if r['tier'] == 1:
+                e = episodes.setdefault(vm, {})
+                e[r['candidate']] = max(e.get(r['candidate'], 0.0), r['episode'])
+    for c in agg.values():
+        for a in c.values():
+            for m in ('loss', 'exceed', 'episode'):
+                a[m] = a[m] / a['n'] if a['n'] else None
+    return {'candidates': agg, 'tier1Episodes': episodes}
+
+
+def print_frame(summary):
+    control = (summary['candidates'].get('control') or {}).get('all') or {}
+    for name in sorted(summary['candidates'], key=lambda c: (c != 'control', c)):
+        for group in ('all', 'single-state', 'multi-state'):
+            a = summary['candidates'][name].get(group)
+            if not a or not a['n']:
+                continue
+            rel = ('%+.1f%%' % (100 * (a['loss'] / control['loss'] - 1))) if (group == 'all' and control.get('loss')) and name != 'control' else ''
+            print('  %-13s %-12s n=%-6d loss %.5f %-8s exceed %.4f shortfall %.1f core-min  longest %.1f min' % (
+                name, group, a['n'], a['loss'], rel, a['exceed'], a['shortfall'], a['episode']))
+
+
+def gate(files):
+    frames = []
+    for f in files:
+        frames += json.loads(Path(f).read_text(encoding='utf-8'))['frames']
+    if not frames:
+        raise SystemExit('no frames in the results given')
+    names = sorted({r['candidate'] for f in frames for rows in f['lpars'].values() for r in rows} - {'control'})
+    print('Promotion rule (agreed before the run, v10 step 7): pooled-H%g becomes the hybrid default if it lowers the mean loss of '
+          'tiers 1-3 on at least %d of %d frames and lengthens a tier-1 longest episode on at most %.0f%% of LPARs.'
+          % (PROMOTE_HALF_LIFE, math.ceil(PROMOTE_FRAME_SHARE * len(frames)), len(frames), 100 * PROMOTE_EPISODE_SHARE))
+    verdict = {}
+    for name in names:
+        better, lpars, longer = 0, 0, 0
+        for n, f in enumerate(frames, 1):
+            s = frame_summary(f)
+            c, p = (s['candidates'].get('control') or {}).get('all'), (s['candidates'].get(name) or {}).get('all')
+            if c and p and c['loss'] is not None and p['loss'] is not None and p['loss'] < c['loss']:
+                better += 1
+            for vm, e in s['tier1Episodes'].items():
+                if 'control' in e and name in e:
+                    lpars += 1
+                    longer += 1 if e[name] > e['control'] + 1e-9 else 0
+        share = (longer / lpars) if lpars else 0.0
+        ok = better >= math.ceil(PROMOTE_FRAME_SHARE * len(frames)) and share <= PROMOTE_EPISODE_SHARE
+        verdict[name] = ok
+        print('  %-13s lower mean loss on %d of %d frame(s); tier-1 longest episode lengthened on %d of %d LPAR(s) (%.1f%%): %s'
+              % (name, better, len(frames), longer, lpars, 100 * share, 'meets the rule' if ok else 'does not meet the rule'))
+    key = 'pooled-H%g' % PROMOTE_HALF_LIFE
+    print('Verdict: %s' % ('PROMOTE %s as the hybrid default (--estimator pooled)' % key if verdict.get(key)
+                           else 'KEEP the legacy estimator; the pooled one stays selectable'))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Replay the Base PhysC estimators on staged history (v10 release gate).')
+    ap.add_argument('--stage', action='append', default=[])
+    ap.add_argument('--out')
+    ap.add_argument('--tz', default='Africa/Johannesburg')
+    ap.add_argument('--recorded-clock', action='store_true')
+    ap.add_argument('--profiles')
+    ap.add_argument('--vm', action='append')
+    ap.add_argument('--train-days', type=int, default=56)
+    ap.add_argument('--test-days', type=int, default=7)
+    ap.add_argument('--weeks', type=int, default=4)
+    ap.add_argument('--half-lives', default='15,30,60')
+    ap.add_argument('--resample', type=int, default=0)
+    ap.add_argument('--split-states', action='store_true')
+    ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    ap.add_argument('--gate', nargs='+')
+    args = ap.parse_args()
+    if args.gate:
+        return gate(args.gate)
+    if not args.stage:
+        ap.error('--stage or --gate is needed')
+    args.half_lives = [float(h) for h in args.half_lives.split(',') if h.strip()]
+    run_replay(args)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
