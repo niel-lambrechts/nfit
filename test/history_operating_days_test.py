@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""History on operating days (v10 step 6, the writer), end to end with nfit-profile --update-history.
+
+On the synthetic fixture with the site's time zone:
+  - a fresh build writes every month on operating days (Metadata.DateBasis) with each day's coverage;
+  - stored months on recorded dates that the staged data fully covers are rewritten once (DateBasisMigration) and then
+    equal a fresh build from the same readings; a month the data does not fully cover is kept as stored; blocks the
+    rewrite does not build, and an LPAR without staged readings, survive; the update reports the counts;
+  - an immediate repeat rebuilds nothing and leaves every partition byte-identical;
+  - an interrupted migration resumes with the first month not yet rewritten;
+  - a month first built from data that stops mid-day and then updated from the full data equals a single full build.
+"""
+import concurrent.futures
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+FIXTURE = os.path.join(HERE, 'fixtures', 'stage-schema2', 'SYN0001')
+PROFILE = os.environ.get('NFIT_PROFILE', os.path.join(REPO, 'nfit-profile'))
+ENGINE = os.environ.get('NFIT_ENGINE', os.path.join(REPO, 'nfit'))
+ZONE = 'Africa/Johannesburg'
+L2 = {'a': [{'analysisType': 'hybrid_decay_aggregated'}], 'b': [{'analysisType': 'windowed_decay_aggregated'}]}
+
+
+def make_root(base, name, keep=None):
+    root = os.path.join(base, name)
+    for d in ('etc', 'stage', 'output', 'history'):
+        os.makedirs(os.path.join(root, d))
+    shutil.copy(PROFILE, os.path.join(root, 'nfit-profile'))
+    shutil.copy(ENGINE, os.path.join(root, 'nfit'))
+    shutil.copy(os.path.join(REPO, 'etc', 'nfit.profiles.cfg'), os.path.join(root, 'etc'))
+    open(os.path.join(root, 'etc', 'nfit.seasonality.cfg'), 'w').close()
+    with open(os.path.join(root, 'etc', 'nfit.vms.cfg'), 'w') as fh:
+        fh.write('[GLOBAL]\ntimezone = %s\n' % ZONE)
+    stage = os.path.join(root, 'stage', 'SYN0001')
+    stage_data(stage, keep)
+    return root
+
+
+def stage_data(stage, keep=None):
+    """(Re)stage the fixture, every line or those keep(timestamp) selects."""
+    if os.path.isdir(stage):
+        shutil.rmtree(stage)
+    shutil.copytree(FIXTURE, stage)
+    with open(os.path.join(stage, '.nfit.cache.manifest'), 'a') as fh:
+        fh.write('timestamp_clock: UTC\n')
+    with open(os.path.join(stage, '.nfit.cache.results'), 'w') as fh:
+        json.dump(L2, fh)
+    if keep:
+        with open(os.path.join(FIXTURE, '.nfit.cache.data')) as src, open(os.path.join(stage, '.nfit.cache.data'), 'w') as dst:
+            dst.write(next(src))
+            dst.writelines(line for line in src if keep(line[:19]))
+
+
+def update(root):
+    res = subprocess.run(['perl', os.path.join(root, 'nfit-profile'), '--update-history', '--min-history-days', '1',
+                          '--nmondir', os.path.join(root, 'stage', 'SYN0001')],
+                         capture_output=True, text=True, timeout=280, cwd=root)
+    assert res.returncode == 0, res.stderr[-1500:]
+    return res.stderr
+
+
+def months(root):
+    out = {}
+    for f in sorted(glob.glob(os.path.join(root, 'history', 'SYN0001', 'nfit.hist.*.json'))):
+        key = re.search(r'(\d{4}-\d{2})', os.path.basename(f)).group(1)
+        with open(f) as fh:
+            out[key] = json.load(fh)[key]
+    return out
+
+
+def write_month(root, key, month):
+    os.makedirs(os.path.join(root, 'history', 'SYN0001'), exist_ok=True)
+    with open(os.path.join(root, 'history', 'SYN0001', 'nfit.hist.%s.json' % key), 'w') as fh:
+        json.dump({key: month}, fh)
+
+
+def as_legacy(month, probe=False):
+    """A stored month as written before v10: no date basis, no coverage (optionally with blocks the rewrite keeps)."""
+    month = json.loads(json.dumps(month))
+    for vm in month['MonthlyWorkloadAnalysis'].values():
+        vm.pop('DailyCoverage', None)
+    for key in ('DateBasis', 'DataEnd', 'DateBasisMigration'):
+        month['Metadata'].pop(key, None)
+    if probe:
+        month['ZoneThreeProbe'] = {'kept': True}
+        month['Metadata']['ProbeKey'] = 'kept'
+        month['MonthlyWorkloadAnalysis']['GHOST'] = json.loads(json.dumps(month['MonthlyWorkloadAnalysis']['SYNTH_A']))
+    return month
+
+
+def digests(root):
+    out = {}
+    for f in glob.glob(os.path.join(root, 'history', 'SYN0001', 'nfit.hist.*.json')):
+        with open(f, 'rb') as fh:
+            out[f] = hashlib.md5(fh.read()).hexdigest()
+    return out
+
+
+def daily(month):
+    return {vm: {k: v.get(k) for k in ('DailyProfileSeries', 'DailyPeakSeries', 'DailyCoverage')}
+            for vm, v in month['MonthlyWorkloadAnalysis'].items()}
+
+
+class HistoryOperatingDaysTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.base = tempfile.mkdtemp(prefix='nfit-hist-opday-')
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+        cls.fresh = make_root(cls.base, 'fresh')
+        # Data to 16:33 local on 15 October (14:33 UTC).
+        cls.cut = make_root(cls.base, 'cut', keep=lambda ts: ts < '2026-10-15 14:33')
+        first = [pool.submit(update, cls.fresh), pool.submit(update, cls.cut)]
+        cls.fresh_log = first[0].result()
+        first[1].result()
+        cls.fresh_months = months(cls.fresh)
+
+        # Stored months on recorded dates; and the same with October already rewritten (an interrupted migration).
+        cls.legacy = make_root(cls.base, 'legacy')
+        cls.resume = make_root(cls.base, 'resume')
+        for key, month in cls.fresh_months.items():
+            write_month(cls.legacy, key, as_legacy(month, probe=(key == '2026-10')))
+            write_month(cls.resume, key, month if key == '2026-10' else as_legacy(month))
+        stage_data(os.path.join(cls.cut, 'stage', 'SYN0001'))          # the full data staged since
+        second = [pool.submit(update, r) for r in (cls.legacy, cls.resume, cls.cut)]
+        cls.legacy_log, cls.resume_log, _ = [f.result() for f in second]
+        cls.legacy_digests = digests(cls.legacy)
+        cls.repeat_log = update(cls.legacy)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.base, ignore_errors=True)
+
+    def test_a_fresh_build_is_on_operating_days(self):
+        for key, month in self.fresh_months.items():
+            self.assertEqual(month['Metadata']['DateBasis'], 'operating:' + ZONE)
+            self.assertNotIn('DateBasisMigration', month['Metadata'])
+            cov = month['MonthlyWorkloadAnalysis']['SYNTH_B']['DailyCoverage']
+            self.assertEqual(sorted(cov['G3-95W15']), sorted(month['MonthlyWorkloadAnalysis']['SYNTH_B']['DailyProfileSeries']['G3-95W15']))
+        october = self.fresh_months['2026-10']['MonthlyWorkloadAnalysis']['SYNTH_B']['DailyCoverage']
+        self.assertEqual({v[2] for p in october.values() for v in p.values()}, {'complete'})
+        self.assertEqual(self.fresh_months['2026-11']['MonthlyWorkloadAnalysis']['SYNTH_B']['DailyCoverage']['G3-95W15']['2026-11-04'][2],
+                         'provisional', 'the day the data ends in')
+
+    def test_covered_months_are_rewritten_and_equal_a_fresh_build(self):
+        rewritten = months(self.legacy)
+        self.assertIn('2 month(s) to rewrite on operating days, 1 kept on recorded dates; migration rebuilds: 2', self.legacy_log)
+        for key in ('2026-10', '2026-11'):
+            month = rewritten[key]
+            self.assertEqual(month['Metadata']['DateBasis'], 'operating:' + ZONE)
+            self.assertEqual(month['Metadata']['DateBasisMigration'], 'operating-day-1')
+            mine = {vm: v for vm, v in month['MonthlyWorkloadAnalysis'].items() if vm != 'GHOST'}
+            self.assertEqual(mine, self.fresh_months[key]['MonthlyWorkloadAnalysis'], key + ' = a fresh build')
+        self.assertNotIn('DateBasis', rewritten['2026-09']['Metadata'], 'September is not fully staged: kept')
+        self.assertEqual(rewritten['2026-09']['MonthlyWorkloadAnalysis'], as_legacy(self.fresh_months['2026-09'])['MonthlyWorkloadAnalysis'])
+
+    def test_the_rewrite_keeps_what_it_does_not_build(self):
+        october = months(self.legacy)['2026-10']
+        self.assertEqual(october['ZoneThreeProbe'], {'kept': True})
+        self.assertEqual(october['Metadata']['ProbeKey'], 'kept')
+        self.assertEqual(october['MonthlyWorkloadAnalysis']['GHOST']['DateBasis'], 'recorded', 'an LPAR without staged readings')
+        self.assertNotIn('DailyCoverage', october['MonthlyWorkloadAnalysis']['GHOST'])
+
+    def test_a_repeat_rebuilds_nothing(self):
+        self.assertIn('migration rebuilds: 0', self.repeat_log)
+        self.assertEqual(digests(self.legacy), self.legacy_digests, 'every partition byte-identical')
+
+    def test_an_interrupted_migration_resumes(self):
+        self.assertIn('1 month(s) to rewrite on operating days, 1 kept on recorded dates; migration rebuilds: 1', self.resume_log)
+        self.assertNotIn('2026-10 is on recorded dates', self.resume_log)
+        self.assertEqual(months(self.resume)['2026-11']['MonthlyWorkloadAnalysis'], self.fresh_months['2026-11']['MonthlyWorkloadAnalysis'])
+
+    def test_an_interrupted_month_completed_equals_a_full_build(self):
+        completed = months(self.cut)
+        for key in ('2026-10', '2026-11'):
+            self.assertEqual(daily(completed[key]), daily(self.fresh_months[key]), key)
+
+
+if __name__ == '__main__':
+    unittest.main()

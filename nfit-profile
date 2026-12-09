@@ -661,6 +661,12 @@ my $POOL_HISTORY_PROJECTION = 'observed-pool-busy-1';   # what a reader may expe
 # Profile-hours populations a pool day is also summarised in (busyByProfileHours); all hours is the day's `busy`.
 my @POOL_PROFILE_HOURS = qw(online online+no-weekends batch batch+no-weekends);
 my $POOL_HISTORY_FEATURE    = 'PoolBusy-observed-1';
+# History date basis (v10 step 6): new months key their daily series by operating day on the site clock; months
+# written before v10 (no Metadata.DateBasis) are on recorded-clock dates. A recorded-date month the staged data still
+# fully covers is rewritten once on operating days, marked with this migration version.
+my $HISTORY_DATE_BASIS_MIGRATION = 'operating-day-1';
+my $HISTORY_SHIFT_TAIL_MINUTES   = 360;      # the standard batch night ends at 06:00
+my %DAILY_COVERAGE_RANK = (complete => 3, 'complete-seeded' => 2, provisional => 1);
 my $POOL_OBSERVATIONS_FILE  = '.nfit.cache.pool.observations.csv.gz';
 # Pool evidence store (v10 milestone 1.1d): see _pool_day_sources.
 my $POOL_STORE_DIR    = File::Spec->catdir('.nfit.store', 'pool');
@@ -29274,6 +29280,11 @@ sub update_monthly_history {
     # --- Step 1: Load existing history ONCE ---
     my $history_data = read_unified_history($system_cache_dir);
     my @months_to_process;
+    # The date basis of the daily series (v10 step 6): new months on operating days; stored recorded-date months the
+    # staged data fully covers rewritten once, the others kept as they are.
+    my $date_basis = _history_date_basis($system_cache_dir);
+    my $data_end   = gmtime($cache_end_obj->epoch)->datetime . 'Z';
+    my (@months_converted, @months_legacy);
     my @missing_physb_months;  # record explicit absence once, without running the paired engine
     my @physb_months;      # stored months whose PhysC analysis is kept; PhysB blocks only
 
@@ -29292,9 +29303,24 @@ sub update_monthly_history {
         my $days_in_period = ($effective_start_obj <= $effective_end_obj) ? (int(($effective_end_obj->epoch - $effective_start_obj->epoch) / 86400) + 1) : 0;
 
         my $should_process = 0;
+        my $migrate = 0;
 
         # Logic: Process if new, if data is more complete, OR if forced.
-        if (exists $history_data->{$month_key}) {
+        if (exists $history_data->{$month_key} && ref(_safe_dig($history_data, $month_key, 'MonthlyWorkloadAnalysis')) eq 'HASH'
+            && !_history_month_operating($history_data->{$month_key})) {
+            # A month on recorded dates (v10 step 6): rewritten once where the staged data fully covers it, else kept.
+            if (_history_month_covered($month_key, $cache_start_obj->epoch)) {
+                print STDERR "  ↳  $month_key is on recorded dates and fully staged: rewritten on operating days\n";
+                ($should_process, $migrate) = (1, 1);
+                push @months_converted, $month_key;
+            } else {
+                my $stored_days = $history_data->{$month_key}{Metadata}{ProcessedDays} // 0;
+                print STDERR "  ↳  $month_key is on recorded dates and not fully staged: kept as stored"
+                    . (($days_in_period > $stored_days) ? sprintf(' (%d staged day(s) not added)', $days_in_period - $stored_days) : '') . "\n";
+                push @months_legacy, $month_key;
+            }
+        }
+        elsif (exists $history_data->{$month_key}) {
             my $stored_days = $history_data->{$month_key}{Metadata}{ProcessedDays} // 0;
 
             # --- FIX: Check force_flag here ---
@@ -29306,13 +29332,20 @@ sub update_monthly_history {
                  print STDERR "  ↳  Discovered additional data for $month_key ($days_in_period > $stored_days days)\n";
                  $should_process = 1;
             }
+            elsif (_history_month_has_provisional($history_data->{$month_key})
+                   && ($history_data->{$month_key}{Metadata}{DataEnd} // '') lt $data_end) {
+                 # A provisional day may now be completed by readings staged since (v10 step 6).
+                 print STDERR "  ↳  Provisional days of $month_key may be completed by newer staged data\n";
+                 $should_process = 1;
+            }
         } elsif ($days_in_period >= $min_days_for_history) {
             # New month detected
             $should_process = 1;
         }
 
         if ($should_process) {
-            push @months_to_process, { key => $month_key, start_obj => $effective_start_obj, end_obj => $effective_end_obj, days => $days_in_period };
+            push @months_to_process, { key => $month_key, start_obj => $effective_start_obj, end_obj => $effective_end_obj, days => $days_in_period,
+                                       dateBasis => $date_basis, dataEnd => $data_end, migrate => $migrate };
         }
         elsif ($physb && $days_in_period > 0
                && ref(_safe_dig($history_data, $month_key, 'MonthlyWorkloadAnalysis')) eq 'HASH'
@@ -29351,6 +29384,11 @@ sub update_monthly_history {
         $iterator_month = $iterator_month->add_months(1);
     }
     print STDERR "  ✓ Data Cache examination complete\n";
+    # What the date basis migration does in this update (v10 step 6).
+    my $stored_legacy = scalar(grep { ref(_safe_dig($history_data, $_, 'MonthlyWorkloadAnalysis')) eq 'HASH' && !_history_month_operating($history_data->{$_}) }
+                               grep { /^\d{4}-\d{2}$/ } keys %$history_data);
+    printf STDERR "  ↳  Date basis (%s): %d month(s) to rewrite on operating days, %d kept on recorded dates; migration rebuilds: %d\n",
+        $date_basis, scalar(@months_converted), $stored_legacy - scalar(@months_converted), scalar(@months_converted);
 
     # Stored occurrences near their ceiling without ceiling evidence (v10 D-049), outside the months processed anew.
     my ($evidence_jobs, $evidence_skipped) = ([], {});
@@ -29365,8 +29403,10 @@ sub update_monthly_history {
 
     # Pre-execution validation for the first month to be processed
     if (@months_to_process) {
-        my $first_month_key = $months_to_process[0]{key};
-        _validate_pre_update_conditions($system_cache_dir, $first_month_key, $force_flag);
+        # A month rewritten on operating days keeps its seasonal snapshots (v10 step 6): the check against
+        # overwriting forecast enrichment applies to the first month analysed anew.
+        my ($first_rebuild) = grep { !$_->{migrate} } @months_to_process;
+        _validate_pre_update_conditions($system_cache_dir, ($first_rebuild ? $first_rebuild->{key} : ''), $force_flag);
     }
     if (@months_to_process || @physb_months || @missing_physb_months || @pool_months || @$evidence_jobs) {
         # Create checkpoint backup before any modifications
@@ -29466,6 +29506,7 @@ sub _generate_monthly_and_seasonal_history {
         # --- PHASE 1: Generate MonthlyWorkloadAnalysis ---
         print "\n--- Processing Month: $month_key (Period: $start_str to $end_str) ---\n";
         my $workload_analysis = _generate_monthly_workload_analysis($system_cache_dir, $start_str, $end_str, $adaptive_runq_saturation_thresh, $physb);
+        my $migrate = $month_job->{migrate} ? 1 : 0;     # a recorded-date month rewritten on operating days (v10 step 6)
 
         # --- PhysB blocks: never lost when a month is re-analysed ---
         # New blocks come with the analysis when --physb-history is active;
@@ -29479,56 +29520,37 @@ sub _generate_monthly_and_seasonal_history {
         my $physb_stats = _graft_physb_metrics($workload_analysis, \%new_physb, $previous_mwa);
 
         my %peak_dates;      # LPAR => { stored => { date }, added => { date } }
-        # --- Merge DailyPeakSeries: first-write-wins against existing history ---
-        # Capture the existing DailyPeakSeries from this month's partition before the
-        # wholesale overwrite below.  For each (VM, profile) in the new L1 output,
-        # merge incoming dates against existing dates and write the merged result back
-        # into $workload_analysis before it is committed to $history_data_href.
-        #
-        # This is the only place in the write path where DailyPeakSeries merge occurs.
-        # DailyProfileSeries does not yet have an equivalent wired merge; that is a
-        # pre-existing condition and is out of scope for this step.
+        # --- The daily series against the stored month (v10 step 6) ---
+        # Operating-day months: per date, the better-supported value (complete above complete-seeded above provisional;
+        # between provisional values the one with more readings; else the stored value). A month rewritten on operating
+        # days replaces the recorded-date series of each LPAR it rebuilds. LPARs the run does not rebuild are kept.
         {
             my $existing_mwa = _safe_dig($history_data_href, $month_key, 'MonthlyWorkloadAnalysis') // {};
-            my $total_added   = 0;
-            my $total_skipped = 0;
-            %peak_dates = ();
-
+            my %totals = (added => 0, replaced => 0, kept => 0);
             foreach my $vm_name (keys %$workload_analysis) {
-                my $l1_dps = $workload_analysis->{$vm_name}{DailyPeakSeries};
-                next unless $l1_dps && ref($l1_dps) eq 'HASH' && %$l1_dps;
-
-                foreach my $profile_name (keys %$l1_dps) {
-                    my $l1_series      = $l1_dps->{$profile_name};
-                    my $existing_series = _safe_dig($existing_mwa, $vm_name, 'DailyPeakSeries', $profile_name);
-
-                    my ($merged_aref, $stats) = _merge_daily_peak_series($existing_series, $l1_series);
-                    # For the series' provenance: which days were stored before, which this run adds.
-                    my %stored = map { ($_->{date} // '') => 1 } grep { ref($_) eq 'HASH' } @{ (ref($existing_series) eq 'ARRAY') ? $existing_series : [] };
-                    $peak_dates{$vm_name}{stored}{$_} = 1 for keys %stored;
-                    $peak_dates{$vm_name}{added}{ $_->{date} } = 1 for grep { !$stored{ $_->{date} } } @$merged_aref;
-
-                    $total_added   += $stats->{added};
-                    $total_skipped += $stats->{skipped};
-
-                    if (@$merged_aref) {
-                        $workload_analysis->{$vm_name}{DailyPeakSeries}{$profile_name} = $merged_aref;
-                    } else {
-                        delete $workload_analysis->{$vm_name}{DailyPeakSeries}{$profile_name};
-                    }
-                }
+                next unless (ref($workload_analysis->{$vm_name}) eq 'HASH');
+                my $existing_vm = $migrate ? {} : ($existing_mwa->{$vm_name} // {});
+                my $stats = _merge_daily_with_coverage($existing_vm, $workload_analysis->{$vm_name});
+                $totals{$_} += $stats->{$_} for keys %totals;
+                $peak_dates{$vm_name} = { stored => $stats->{storedPeakDates}, added => $stats->{addedPeakDates} };
             }
-
-            if ($total_added > 0 || $total_skipped > 0) {
-                print STDERR "  [INFO] DailyPeakSeries merge for $month_key: "
-                    . "$total_added date(s) added, $total_skipped preserved (first-write-wins).\n";
+            my @carried = grep { !exists $workload_analysis->{$_} && ref($existing_mwa->{$_}) eq 'HASH' } sort keys %$existing_mwa;
+            foreach my $vm_name (@carried) {
+                # Its readings are not in the staged data: its stored analysis is kept as it was written.
+                $workload_analysis->{$vm_name} = $existing_mwa->{$vm_name};
+                $workload_analysis->{$vm_name}{DateBasis} //= 'recorded'
+                    if ($migrate || !_history_month_operating($history_data_href->{$month_key}));
             }
+            print STDERR "  [INFO] Daily series for $month_key: $totals{added} daily value(s) added, $totals{replaced} replaced by a "
+                . "better-supported value, $totals{kept} kept" . (@carried ? sprintf('; %d LPAR(s) not in the staged data kept as stored', scalar @carried) : '') . ".\n"
+                if ($totals{added} || $totals{replaced} || $totals{kept} || @carried);
         }
 
         # A stored pool or member exposure block is never lost when a month is re-analysed.
         my $previous_pool_history = _safe_dig($history_data_href, $month_key, 'PoolHistory');
         my $previous_exposure     = _safe_dig($history_data_href, $month_key, 'MemberExposure');
         my $previous_contested    = _safe_dig($history_data_href, $month_key, 'ContestedBusy');
+        my $previous_month        = $history_data_href->{$month_key} // {};
 
         # --- Populate the in-memory hash ---
         $history_data_href->{$month_key} = {
@@ -29538,6 +29560,11 @@ sub _generate_monthly_and_seasonal_history {
                 ProcessedEndDate   => $end_str,
                 ProcessedDays      => $month_job->{days},
                 LastUpdated        => localtime()->datetime(),
+                # The date basis of the daily series and the last staged reading they saw (v10 step 6).
+                DateBasis          => $month_job->{dateBasis},
+                (defined $month_job->{dataEnd} ? (DataEnd => $month_job->{dataEnd}) : ()),
+                ($migrate ? (DateBasisMigration => $HISTORY_DATE_BASIS_MIGRATION)
+                          : (defined $previous_metadata->{DateBasisMigration} ? (DateBasisMigration => $previous_metadata->{DateBasisMigration}) : ())),
             }
         };
         $history_data_href->{$month_key}{Metadata}{Derivation} =
@@ -29580,6 +29607,20 @@ sub _generate_monthly_and_seasonal_history {
         {
             print STDERR "  [INFO] PhysB blocks for $month_key: $physb_stats->{written} written, $physb_stats->{kept} kept "
                        . "(wider stored window), $physb_stats->{carried} carried.\n";
+        }
+
+        # A month rewritten on operating days (v10 step 6) keeps every other product as stored: its seasonal snapshots
+        # (their fingerprints decide whether a reader rebuilds or withholds them) and any other block. It is written
+        # at once, so that an interrupted update resumes with the next month.
+        if ($migrate) {
+            foreach my $block (grep { !exists $history_data_href->{$month_key}{$_} } keys %$previous_month) {
+                $history_data_href->{$month_key}{$block} = $previous_month->{$block};
+            }
+            my $metadata = $history_data_href->{$month_key}{Metadata};
+            $metadata->{$_} = $previous_metadata->{$_} for grep { !exists $metadata->{$_} } keys %$previous_metadata;
+            _write_full_history($system_cache_dir, $history_data_href, [ $month_key ]);
+            print STDERR "  ✓ $month_key rewritten on operating days ($HISTORY_DATE_BASIS_MIGRATION)\n";
+            next;
         }
 
         # --- PHASE 2: Generate SeasonalEventSnapshots for this month ---
@@ -30196,7 +30237,8 @@ sub _validate_history_structure {
 #   - None
 # ==============================================================================
 sub _write_full_history {
-    my ($system_cache_dir, $history_data_href) = @_;
+    my ($system_cache_dir, $history_data_href, $only_months_aref) = @_;   # optionally only these months (v10 step 6)
+    my %only = map { $_ => 1 } @{ $only_months_aref // [] };
 
     # 1. Validation
     # ======================================================================
@@ -30236,6 +30278,7 @@ sub _write_full_history {
 
         # Skip metadata/non-month keys if any creep in
         next unless $month_key =~ /^\d{4}-\d{2}$/;
+        next if (%only && !$only{$month_key});
 
         my $filename = "nfit.hist.${month_key}.json";
         my $filepath = File::Spec->catfile($partition_dir, $filename);
@@ -30295,7 +30338,7 @@ sub _write_full_history {
     # If we successfully wrote partitions, we ensure no stale monolith exists
     # to confuse readers, though _migrate should have handled this.
     my $legacy_file = File::Spec->catfile($system_cache_dir, $UNIFIED_HISTORY_FILE);
-    if (-f $legacy_file && !$write_errors) {
+    if (-f $legacy_file && !$write_errors && !%only) {
         rename($legacy_file, $legacy_file . ".migrated");
     }
 
@@ -30515,6 +30558,114 @@ sub _merge_daily_profile_series {
             ProcessedDays => $processed_days,
         },
     };
+}
+
+# ==============================================================================
+# History on operating days (v10 step 6).
+# ==============================================================================
+
+# Whether a stored month holds a provisional day (v10 step 6).
+sub _history_month_has_provisional
+{
+    my ($month) = @_;
+    foreach my $vm (values %{ _safe_dig($month, 'MonthlyWorkloadAnalysis') // {} })
+    {
+        foreach my $days (values %{ (ref($vm) eq 'HASH' ? $vm->{DailyCoverage} : undef) // {} })
+        {
+            return 1 if grep { ref($_) eq 'ARRAY' && ($_->[2] // '') eq 'provisional' } values %$days;
+        }
+    }
+    return 0;
+}
+
+# Whether a stored month's daily series are on operating days.
+sub _history_month_operating
+{
+    my ($month) = @_;
+    return ((_safe_dig($month, 'Metadata', 'DateBasis') // '') =~ /^operating:/) ? 1 : 0;
+}
+
+# The date basis of new months for a staged directory: operating:<zone>, or operating:recorded where the profile hours
+# are read on the recorded clock.
+sub _history_date_basis
+{
+    my ($system_cache_dir) = @_;
+    my $clock = _profile_clock($system_cache_dir);
+    return 'operating:' . ($clock->{convert} ? $clock->{zone} : 'recorded');
+}
+
+# The instant of local 00:00 of a date on the clock of the profile hours (the clock _profile_clock set).
+sub _history_local_midnight
+{
+    my ($date) = @_;
+    my $local = Time::Piece->strptime($date, '%Y-%m-%d')->epoch;
+    return $local - _profile_utc_offset_at($local - _profile_utc_offset_at($local)) if (defined $PROFILE_LOCAL_TZ);
+    return $local;
+}
+
+# Whether the staged data fully covers a month for a rewrite on operating days: it holds the 24-hour warm-up before
+# local 00:00 of the month's first day. A month the data ends inside is in progress: rewritten through its latest
+# closed day, its open day provisional.
+sub _history_month_covered
+{
+    my ($month_key, $cache_start_epoch) = @_;
+    return ($cache_start_epoch <= _history_local_midnight("$month_key-01") - 86400) ? 1 : 0;
+}
+
+# Merges a VM's new daily series into its stored ones by coverage (v10 step 6), in place in $new_vm: per profile and
+# date, the stored value stays unless the new one ranks higher (complete above complete-seeded above provisional; a
+# value without coverage ranks lowest), or both are provisional and the new one has more readings. Dates only stored
+# are kept. Returns { added, replaced, kept, storedPeakDates, addedPeakDates }.
+sub _merge_daily_with_coverage
+{
+    my ($existing_vm, $new_vm) = @_;
+    my %stats = (added => 0, replaced => 0, kept => 0, storedPeakDates => {}, addedPeakDates => {});
+    my $peaks = sub { my ($s) = @_; return { map { ($_->{date} => $_->{raw_peak_value}) } grep { ref($_) eq 'HASH' && defined $_->{date} } @{ (ref($s) eq 'ARRAY') ? $s : [] } }; };
+    my %profiles = map { $_ => 1 } map { keys %{ (ref($_) eq 'HASH') ? $_ : {} } }
+                   map { ($existing_vm->{$_}, $new_vm->{$_}) } qw(DailyProfileSeries DailyPeakSeries DailyCoverage);
+    my (%series, %peak, %coverage);
+    foreach my $profile (sort keys %profiles)
+    {
+        my ($old_s, $new_s) = map { _safe_dig($_, 'DailyProfileSeries', $profile) // {} } ($existing_vm, $new_vm);
+        my ($old_p, $new_p) = map { $peaks->(_safe_dig($_, 'DailyPeakSeries', $profile)) } ($existing_vm, $new_vm);
+        my ($old_c, $new_c) = map { _safe_dig($_, 'DailyCoverage', $profile) // {} } ($existing_vm, $new_vm);
+        $stats{storedPeakDates}{$_} = 1 for keys %$old_p;
+        my %dates = map { $_ => 1 } (keys %$old_s, keys %$new_s, keys %$old_p, keys %$new_p, keys %$old_c, keys %$new_c);
+        foreach my $date (keys %dates)
+        {
+            my $stored = (exists $old_s->{$date} || exists $old_p->{$date}) ? 1 : 0;
+            my $fresh  = (exists $new_s->{$date} || exists $new_p->{$date}) ? 1 : 0;
+            my ($rank_old, $rank_new) = map { (ref($_->{$date}) eq 'ARRAY') ? ($DAILY_COVERAGE_RANK{ $_->{$date}[2] // '' } // 0) : 0 } ($old_c, $new_c);
+            my $take_new = !$stored ? $fresh
+                         : !$fresh ? 0
+                         : ($rank_new > $rank_old) ? 1
+                         : ($rank_new == 1 && $rank_old == 1 && ($new_c->{$date}[0] // 0) > ($old_c->{$date}[0] // 0)) ? 1 : 0;
+            my ($s, $p, $c) = $take_new ? ($new_s, $new_p, $new_c) : ($old_s, $old_p, $old_c);
+            $series{$profile}{$date}   = $s->{$date} if exists $s->{$date};
+            $peak{$profile}{$date}     = $p->{$date} if exists $p->{$date};
+            $coverage{$profile}{$date} = $c->{$date} if exists $c->{$date};
+            if ($take_new)
+            {
+                $stats{ $stored ? 'replaced' : 'added' }++;
+                $stats{addedPeakDates}{$date} = 1 if exists $new_p->{$date};
+            }
+            elsif ($stored && $fresh)
+            {
+                $stats{kept}++;
+            }
+        }
+    }
+    $new_vm->{DailyProfileSeries} = { map { ($_ => $series{$_}) } keys %series };
+    if (%peak)
+    {
+        $new_vm->{DailyPeakSeries} = { map { my $p = $_; ($p => [ map { { date => $_, raw_peak_value => 0 + $peak{$p}{$_} } } sort keys %{ $peak{$p} } ]) } keys %peak };
+    }
+    else
+    {
+        delete $new_vm->{DailyPeakSeries};
+    }
+    if (%coverage) { $new_vm->{DailyCoverage} = \%coverage; } else { delete $new_vm->{DailyCoverage}; }
+    return \%stats;
 }
 
 # ==============================================================================
@@ -32783,6 +32934,11 @@ sub _assemble_monthly_analysis {
             if (ref($daily_peak_series) eq 'ARRAY' && scalar(@$daily_peak_series) > 0) {
                 $collated_results_table{$vm_name}{_DailyPeakSeries}{$profile_name} = $daily_peak_series;
             }
+            # Each operating day's coverage (v10 step 6): [observed, expected, state], for both daily series.
+            my $daily_coverage = _safe_dig($last_state_data, 'metrics', 'physc', $profile_name, 'DailyCoverage');
+            if (ref($daily_coverage) eq 'HASH' && %$daily_coverage) {
+                $collated_results_table{$vm_name}{_DailyCoverage}{$profile_name} = $daily_coverage;
+            }
         }
 
         # ------------------------------------------------------------------
@@ -32822,6 +32978,8 @@ sub _assemble_monthly_analysis {
                 $collated_results_table{$vm_name}{_DailyPeakSeries};
         }
         delete $collated_results_table{$vm_name}{_DailyPeakSeries};
+        $analysis_results{$vm_name}{DailyCoverage} = delete $collated_results_table{$vm_name}{_DailyCoverage}
+            if (exists $collated_results_table{$vm_name}{_DailyCoverage});
     }
 
     return \%analysis_results;
@@ -40525,7 +40683,8 @@ sub _backfill_physb_history
         my $end_str   = $job->{end_obj}->strftime('%Y-%m-%d');
         print "\n--- PhysB back-fill: $month_key (Period: $start_str to $end_str) ---\n";
         my $fresh = _generate_monthly_workload_analysis($system_cache_dir, $start_str, $end_str,
-                                                        $adaptive_runq_saturation_thresh, $physb);
+                                                        $adaptive_runq_saturation_thresh, $physb,
+                                                        !_history_month_operating($history_data_href->{$month_key}));
         my %blocks = map { $_ => $fresh->{$_}{PhysBMetrics} } grep { $fresh->{$_}{PhysBMetrics} } keys %$fresh;
         my $mwa   = $history_data_href->{$month_key}{MonthlyWorkloadAnalysis};
         my $stats = _graft_physb_metrics($mwa, \%blocks, $mwa);
@@ -40548,7 +40707,7 @@ sub _backfill_physb_history
 #             I/O reduction (16x for a typical 16-profile configuration).
 # ==============================================================================
 sub _generate_monthly_workload_analysis {
-    my ($system_cache_dir, $start_date_str, $end_date_str, $adaptive_runq_saturation_thresh, $physb) = @_;
+    my ($system_cache_dir, $start_date_str, $end_date_str, $adaptive_runq_saturation_thresh, $physb, $recorded_dates) = @_;
 
     print STDERR "\n  [+] Single Pass Engine (monthly analysis)\n";
 
@@ -40597,6 +40756,8 @@ sub _generate_monthly_workload_analysis {
     # unchanged by the flag (I2).
     $nfit_cmd .= " --physb-paired" if $physb;
     $nfit_cmd .= _engine_clock_flag($system_cache_dir);
+    # The month's days are operating days on the site clock (v10 step 6), except for a month kept on recorded dates.
+    $nfit_cmd .= " --operating-day-bounds" unless $recorded_dates;
 
     # Execute nfit once for all profiles
     print STDERR "  • Invoking nFit engine for date range: $start_date_str to $end_date_str\n";
