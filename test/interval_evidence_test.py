@@ -118,8 +118,11 @@ class IntervalEvidenceTest(unittest.TestCase):
         self.assertNotIn('pool evidence insufficient', self.coarse.flat)
 
     def test_absence_of_competition_does_not_enable_the_exemption(self):
-        gates = self.coarse.gates('vmS')
-        self.assertIn('applied (legacy: pool evidence at 15-minute resolution)', gates)
+        # Since v10 step 3 the B entitlements of vmS follow its quiet batch hours, so the rule no longer binds for
+        # the profiles that saw no contested minute; the coarse-cadence branch itself is covered by
+        # uplift_gate_cadence.t. Here: at a 15-minute cadence no LPAR has the rule withheld.
+        gates = set().union(*(self.coarse.gates(vm) for vm in self.coarse.members))
+        self.assertTrue(gates)
         self.assertFalse([g for g in gates if g.startswith('withheld')], gates)   # no profile has the rule withheld
         self.assertNotIn('not applied: no pool competition observed', self.coarse.flat)
 
