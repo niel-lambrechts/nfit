@@ -427,6 +427,33 @@ class FigureCompare(unittest.TestCase):
         plain = {'members': {'x': {'planningProfile': 'P', 'role': {'type': 'haStandbyFixed'}, 'profiles': {'P': {'currentCycle': {'binding': []}}}}}}
         self.assertFalse(golden.compare_figures(old, new, plain, since)['material'][0]['explained'])
 
+    def test_a_pattern_read_on_the_site_clock_and_a_vp_target_that_follows_the_entitlement(self):
+        golden = _load_golden()
+        since = self._since(golden, 'planning pattern read', 'growth trend over')
+        head = 'VM,Planning Profile,Current EC,Current VP,Cycle EC,Cycle VP,Target EC,Target VP,Action,O3-95W15 EC,O3-95W15 VP,G3-95W15 EC,G3-95W15 VP\n'
+        old = head + 'x,O3-95W15,6.00,20,2.71,10,0.95,3,Reduce.,0.95,3,0.65,5\n'
+        new = head + 'x,G3-95W15,6.00,20,2.71,10,0.65,5,Reduce.,0.95,3,0.65,5\n'
+        plan = {'members': {'x': {'planningProfile': 'G3-95W15', 'profiles': {'G3-95W15': {'currentCycle': {'binding': ['RATIO_GUARD']}}}}}}
+        m = golden.compare_figures(old, new, plan, since)['material'][0]
+        self.assertTrue(m['explained'], m)
+        self.assertEqual(m['rules'], ["planning pattern read on the site's clock (v10 step 1a)"])
+        same = head + 'x,O3-95W15,6.00,20,2.71,10,0.65,5,Reduce.,0.65,5,0.65,5\n'
+        self.assertFalse(golden.compare_figures(old, same, plan, since)['material'][0]['explained'], 'the same pattern on both sides')
+        # Growth raises the entitlement target; the delivery floor raises the VP target with it.
+        old = self.OLD_HEAD.replace('NFIT - Action,P', 'NFIT - Action,Target EC,Target VP,P') + 'x,P,3.50,4,1.90,4,Reduce.,1.90,2,1.90\n'
+        new = self.NEW_HEAD + 'x,P,3.50,4,2.16,4,2.16,3,Reduce.,2.16,3\n'
+
+        def grown(governor):
+            return {'members': {'x': {'planningProfile': 'P', 'profiles': {'P': {
+                'vpGovernor': governor, 'currentCycle': {'binding': []},
+                'baseAnalysis': {'growth': {'method': 'sen_slope', 'applied': 0.35, 'operatingDays': {'kept': 23, 'leftOut': 0}},
+                                 'hours': {'text': 'all hours'}}}}}}}
+        m = golden.compare_figures(old, new, grown('entitlement delivery floor'), since)['material'][0]
+        self.assertTrue(m['explained'], m)
+        self.assertTrue(m['vpFollows'])
+        self.assertFalse(golden.compare_figures(old, new, grown('peak-throughput protection'), since)['material'][0]['explained'],
+                         'a VP target set by another witness does not follow the entitlement')
+
     def test_rules_since_reads_git(self):
         golden = _load_golden()
         since = golden.rules_since('HEAD')
