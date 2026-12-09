@@ -2515,7 +2515,9 @@ sub _calendars_initialise
     {
         _calendar_define('none' . $week->[0], [ [ 0, 1440 ] ], $week->[1]);
         _calendar_define('online' . $week->[0], [ [ 480, 1020 ] ], $week->[1]);
-        _calendar_define('batch' . $week->[0], [ [ 0, 360 ], [ 1080, 1440 ] ], $week->[1]);
+        # Batch on every day is the 18:00-06:00 shift (the same minutes as two ranges; a night is one operating day);
+        # on weekdays only, two ranges, each reading on its own day.
+        _calendar_define('batch' . $week->[0], ((@{ $week->[1] } == 7) ? [ [ 1080, 360 ] ] : [ [ 0, 360 ], [ 1080, 1440 ] ]), $week->[1]);
     }
     return unless defined $file;
     my $text = do { open my $fh, '<', $file or die "Error: cannot open the calendars file $file: $!\n"; local $/; <$fh> };
@@ -2558,6 +2560,7 @@ sub _calendar_define
     my ($key, $ranges, $days) = @_;
     my %day = map { $_ => 1 } @$days;
     my $bits = "\0" x (7 * 1440 / 8);
+    my $prev = "\0" x (7 * 1440 / 8);   # minutes that belong to a shift started the day before (operating day)
     my $minutes = 0;
     foreach my $r (@$ranges)
     {
@@ -2570,6 +2573,7 @@ sub _calendar_define
             {
                 vec($bits, $weekday * 1440 + $_, 1) = 1 for ($from .. 1439);
                 vec($bits, (($weekday + 1) % 7) * 1440 + $_, 1) = 1 for (0 .. $to - 1);
+                vec($prev, (($weekday + 1) % 7) * 1440 + $_, 1) = 1 for (0 .. $to - 1);
             }
             else
             {
@@ -2577,7 +2581,7 @@ sub _calendar_define
             }
         }
     }
-    $CALENDAR{$key} = { bits => $bits, ranges => [ map { [@$_] } @$ranges ], days => \%day, minutes => $minutes };
+    $CALENDAR{$key} = { bits => $bits, prev => $prev, ranges => [ map { [@$_] } @$ranges ], days => \%day, minutes => $minutes };
     return;
 }
 
@@ -2612,6 +2616,71 @@ sub _calendar_day_intervals
     my $c = $CALENDAR{$key} or die "Error: calendar '$key' is not defined.\n";
     return () unless $c->{days}{$weekday};
     return map { [ $_->[0] * 60, (($_->[1] <= $_->[0]) ? $_->[1] + 1440 : $_->[1]) * 60 ] } @{ $c->{ranges} };
+}
+
+# The operating day of a reading for a calendar (v10 step 5): its day number on the clock of the profile hours, or the
+# day before where the reading lies in the part of a shift after midnight. $slot is weekday * 1440 + minute.
+sub _calendar_operating_day
+{
+    my ($key, $day, $slot) = @_;
+    my $c = $CALENDAR{$key} or die "Error: calendar '$key' is not defined.\n";
+    return $day - vec($c->{prev}, $slot, 1);
+}
+
+# The growth trend's day tags (v10 step 5): one more smoothed value of a bin on an operating day, kept as runs
+# [ operating day, values ] in the order the values were packed.
+sub _growth_day_mark
+{
+    my ($runs_ref, $operating_day) = @_;
+    if (@$runs_ref && $runs_ref->[-1][0] == $operating_day)
+    {
+        $runs_ref->[-1][1]++;
+    }
+    else
+    {
+        push @$runs_ref, [ $operating_day, 1 ];
+    }
+    return;
+}
+
+# The daily series of the growth trend (v10 step 5): the smoothed values of a transform grouped by operating day (the
+# runs of _growth_day_mark, bin by bin), a day kept where it holds at least 75% of the readings the calendar expects
+# of it. Returns ([ [ day offset from the first day kept, values ] ], kept, dropped). Pure but for %CALENDAR.
+sub _growth_daily_values
+{
+    my ($bins_aref, $calendar, $interval_seconds) = @_;
+    my %values;
+    foreach my $bin (@$bins_aref)
+    {
+        my ($samples, $runs) = @$bin;
+        my $at = 0;
+        foreach my $run (@{ $runs // [] })
+        {
+            last if ($at > $#$samples);
+            my $last = $at + $run->[1] - 1;
+            $last = $#$samples if ($last > $#$samples);
+            push @{ $values{ $run->[0] } }, @{$samples}[$at .. $last];
+            $at += $run->[1];
+        }
+    }
+    my $c = $CALENDAR{$calendar} or die "Error: calendar '$calendar' is not defined.\n";
+    my $expected = int($c->{minutes} * 60 / $interval_seconds);
+    my $threshold = ($expected * 0.75 > 1) ? int($expected * 0.75) : 1;
+    my (@kept, $dropped, $first);
+    foreach my $day (sort { $a <=> $b } keys %values)
+    {
+        my $admitted = $c->{days}{ ($day + 4) % 7 } ? 1 : 0;
+        if ($admitted && @{ $values{$day} } >= $threshold)
+        {
+            $first //= $day;
+            push @kept, [ $day - $first, $values{$day} ];
+        }
+        else
+        {
+            $dropped++;
+        }
+    }
+    return (\@kept, scalar(@kept), $dropped // 0);
 }
 
 # Every transform's calendar is defined (an unknown time filter is refused, not read as no hours).
@@ -4174,7 +4243,8 @@ sub _columnar_pass
         my $cpu_limit = _cpu_credible_limit($states);
 
         # --- Per sample: date filters, raw peak, bin and the calendars this LPAR's transforms use ---
-        my (%admitted, @bin, @smt, @day, @cpu_bad, @warm, %class_list, @class_rules);
+        my (%admitted, @bin, @smt, @day, @cpu_bad, @warm, %class_list, @class_rules, @slot, @lday);
+        my $growth = $c->{growth_days};
         foreach my $key (keys %$manifest)
         {
             my $calendar = _calendar_key($manifest->{$key}, $vm);
@@ -4253,11 +4323,14 @@ sub _columnar_pass
             {
                 my $local = _local_epoch($ts_epoch);
                 $slot = ((int($local / 86400) + 4) % 7) * 1440 + int(($local % 86400) / 60);
+                $lday[$i] = int($local / 86400) if $growth;
             }
             else
             {
                 $slot = $info->[2] * 1440 + int(($ts_epoch % 86400) / 60);
+                $lday[$i] = $day if $growth;
             }
+            $slot[$i] = $slot if $growth;
             foreach my $rule (@class_rules)
             {
                 push @{ $rule->[1] }, $i if vec($rule->[0], $slot, 1);
@@ -4280,6 +4353,10 @@ sub _columnar_pass
             my $want_raw        = ($clipping && $is_physc);
             my $p_state = $c->{persistent_transform_states}{$vm}{$key} //= initialise_transform_state($entry);
             my (%packed, %raw_physc, %raw_runq, %raw_epoch, %daily, %daily_peak, $peak_ts);
+            # The operating day of each packed value, for the growth trend (v10 step 5).
+            my $want_growth = ($growth && $is_physc) ? 1 : 0;
+            my $growth_calendar = $want_growth ? _calendar_key($entry, $vm) : undef;
+            my (%growth_runs, $growth_ref);
             $peak_ts = $peak_ts_ref->{$vm}{$key} if $want_peak_ts;
 
             # The smoothing state, as update_transform_state keeps it. The
@@ -4337,6 +4414,7 @@ sub _columnar_pass
                     $raw_physc_ref = \$raw_physc{$bin_key};
                     $raw_runq_ref  = \$raw_runq{$bin_key};
                     $raw_epoch_ref = \$raw_epoch{$bin_key};
+                    $growth_ref    = ($growth_runs{$bin_key} //= []) if $want_growth;
                 }
 
                 my $value;
@@ -4390,6 +4468,7 @@ sub _columnar_pass
                         if (!defined $t_state->{peak_value} || $rolling_avg > $t_state->{peak_value});
                     my $cell = pack('f<', $rolling_avg);
                     $$packed_ref .= $cell;
+                    _growth_day_mark($growth_ref, _calendar_operating_day($growth_calendar, $lday[$i], $slot[$i])) if $want_growth;
                     if ($is_physc)
                     {
                         if ($day[$i] != $current_day) { $current_day = $day[$i]; $daily_ref = \$daily{$current_day}; }
@@ -4427,6 +4506,7 @@ sub _columnar_pass
             delete $daily{$_} for grep { !defined $daily{$_} } keys %daily;
             $c->{analysis_data}{$vm}{$_}{$key} = $packed{$_} for keys %packed;
             $c->{daily_raw_data}{$vm}{$key}{ $day_info{$_}[0] } = $daily{$_} for keys %daily;
+            $growth->{$vm}{$_}{$key} = $growth_runs{$_} for keys %growth_runs;
             $daily_peak_ref->{$vm}{$key}{ $day_info{$_}[0] } = $daily_peak{$_} for keys %daily_peak;
             $peak_ts_ref->{$vm}{$key} = $peak_ts if ($want_peak_ts && defined $peak_ts);
             if ($want_raw)
@@ -4668,6 +4748,10 @@ sub run_single_pass_from_manifest {
     # Structure: $daily_raw_data{$vm}{$transform_key}{$date_str} = packed_binary
     my %daily_raw_data;
 
+    # The operating day of each smoothed PhysC value, for the growth trend (v10 step 5), as runs:
+    # $growth_days{$vm}{$bin}{$transform_key} = [ [ operating day, values ], ... ]
+    my %growth_days;
+
     # Per-day raw peak accumulator — Track 2 Layer B source (DailyPeakSeries).
     # Stores the highest raw PhysC observed for each (VM, transform_key, calendar day)
     # that passes the transform's time filter.  Unlike %daily_raw_data, which packs
@@ -4843,6 +4927,7 @@ sub run_single_pass_from_manifest {
             transform_states            => \%transform_states,
             persistent_transform_states => \%persistent_transform_states,
             daily_raw_data              => \%daily_raw_data,
+            growth_days                 => ($enable_growth_prediction ? \%growth_days : undef),
             daily_peak_raw_data_ref     => \%daily_peak_raw_data,
             raw_peak_tracker            => \%raw_peak_tracker,
             raw_peak_timestamp_tracker  => \%raw_peak_timestamp_tracker,
@@ -4955,6 +5040,7 @@ sub run_single_pass_from_manifest {
             raw_peak_tracker          => \%raw_peak_tracker,
             raw_peak_timestamp_tracker => \%raw_peak_timestamp_tracker,
             daily_peak_raw_data_ref   => \%daily_peak_raw_data,
+            growth_days               => ($enable_growth_prediction ? \%growth_days : undef),
             peak_transform_ts_tracker  => \%peak_transform_ts_tracker,
             enable_clipping_detection => $enable_clipping_detection,
 
@@ -5054,7 +5140,8 @@ sub run_single_pass_from_manifest {
                     $time_windows_aref,          # Pass window context
                     $states_by_vm->{$vm_name},   # Pass state context
                     $args_ref,
-                    $analysis_ref_obj
+                    $analysis_ref_obj,
+                    \%growth_days                # The operating day of each value (v10 step 5)
                 );
             }
         } # End foreach $vm_name
@@ -5219,6 +5306,8 @@ sub process_data_point {
     my $clock_tp  = defined($local_timezone) ? scalar(gmtime(_local_epoch($tp->epoch))) : $tp;
     my $clock_slot = $clock_tp->day_of_week * 1440 + $clock_tp->hour * 60 + $clock_tp->min;
     my $date_key  = $tp->ymd;
+    my $growth_days = $filters->{growth_days};
+    my $clock_day = int($clock_tp->epoch / 86400);
     foreach my $key (keys %$manifest) {
         my $entry = $manifest->{$key};
 
@@ -5266,6 +5355,10 @@ sub process_data_point {
         # 4e. Store the rolling average in the packed array for percentile calculation.
         if (defined $rolling_avg) {
             update_packed_array($analysis_data, $vm, $bin_key, $key, $rolling_avg, $t_state);
+            if ($growth_days && $entry->{metric} eq 'PhysC') {
+                my $calendar = _calendar_key($entry, $vm);
+                _growth_day_mark($growth_days->{$vm}{$bin_key}{$key} //= [], _calendar_operating_day($calendar, $clock_day, $clock_slot));
+            }
 
             # --- NEW: Out-of-Band Daily Bucketing ---
             # We store this in a completely separate structure to avoid polluting the main analysis hash.
@@ -6207,7 +6300,7 @@ sub assemble_aggregated_output {
 # SUBROUTINE: calculate_per_profile_growth_adjustments
 # PURPOSE:    Calculate statistically robust growth adjustments for each profile
 #             using Theil-Sen robust trend analysis with Hamed-Rao autocorrelation
-#             correction on logically-chunked time-series data.
+#             correction on a daily series of operating days.
 #
 # ARGUMENTS:
 #   1. $vm_name              - VM identifier (string)
@@ -6219,44 +6312,29 @@ sub assemble_aggregated_output {
 #   7. $state_context_aref   - Array ref: state bins (if hybrid model)
 #   8. $args_ref             - Hash ref: analysis parameters and flags
 #   9. $analysis_ref_obj     - Time::Piece object: reference date for analysis
+#  10. $growth_days_href     - Hash ref: the operating day of each packed value, as
+#                              runs per VM, bin and transform (_growth_day_mark)
 #
 # RETURNS:
 #   Hash ref: { profile_name => { growth_adj => N, rationale => {...} } }
 #
-# METHODOLOGY: "LOGICAL DAY CHUNKING"
-#   This implementation uses a statistically robust approach that abandons the
-#   flawed "temporal smearing" algorithm in favour of direct sample chunking:
-#
-#   1. COLLATE: Gather all smoothed samples from all bins into a time-ordered stream.
-#   2. DEFINE LOGICAL DAY: Calculate expected samples per "logical day" based on
-#      the profile's time filter (e.g., 'online' = 9h × 60 samples/hr = 540 samples).
-#   3. CHUNK: Iterate through the sample stream in chunks of this logical day size.
-#   4. QC & AGGREGATE: Apply 75% completeness check to each chunk. Valid chunks
-#      are aggregated into a single percentile value (one data point per logical day).
-#   5. STATISTICAL ANALYSIS: Pass the resulting clean, autocorrelated time-series
-#      to Theil-Sen robust trend analysis with Hamed-Rao correction.
-#   6. CAPPING: Cap positive growth to configured maximum percentage.
-#
-# WHY THIS APPROACH IS CORRECT:
-#   - Preserves Natural Autocorrelation: Correctly "stitches" active workload
-#     periods together, maintaining the day-to-day correlation that Hamed-Rao
-#     requires (typically ρ ≈ 0.3-0.5 for real workloads).
-#   - Handles Gaps Gracefully: Data gaps (VM shutdowns, NMON errors) become
-#     partial chunks that fail QC and are correctly excluded.
-#   - Statistically Valid: Avoids the "temporal smearing" bug that created
-#     pathological gappy series (e.g., 46 points followed by 45 NULLs).
-#   - Works for All Profiles: Single algorithm handles 'none' (24h), 'online' (9h),
-#     and 'batch' (12h) profiles correctly.
-#
-# PROFILE TIME FILTERS:
-#   Time filtering is applied upstream in process_data_point, so the packed
-#   samples already contain only active-period data:
-#   - 'online': 08:00-17:00 (9 hours)  → ~540 samples/day @ 1-min interval
-#   - 'batch':  18:00-06:00 (12 hours) → ~720 samples/day @ 1-min interval
-#   - 'none':   00:00-24:00 (24 hours) → ~1440 samples/day @ 1-min interval
+# METHODOLOGY: "OPERATING DAYS" (v10 step 5)
+#   1. Each smoothed value carries its operating day: its date on the clock of
+#      the profile hours (the site's time zone where one is set), and for the
+#      part of a shift after midnight the date the shift started.
+#   2. The values of a day are gathered across bins (a configuration change
+#      inside a day does not split it).
+#   3. A day is kept where it holds at least 75% of the readings its calendar
+#      expects of it; partial days at the window edges and days with gaps drop.
+#   4. Each kept day gives one value, the profile's percentile, at its offset in
+#      calendar days from the first day kept: the slope is per calendar day, the
+#      unit of the projection horizon.
+#   5. Theil-Sen with Mann-Kendall (Hamed-Rao) significance on that series.
+#   6. A rising adjustment is capped at the profile's maximum percentage; a
+#      falling one is reported and not applied (QA-3).
 #
 # NOTES:
-#   - Requires minimum $GROWTH_MIN_HISTORICAL_PERIODS logical days for trend analysis.
+#   - Requires minimum $GROWTH_MIN_HISTORICAL_PERIODS operating days for trend analysis.
 #   - Growth adjustments are capped per profile's max_growth_inflation_percent.
 #   - All decisions logged in rationale hash for audit trail.
 #   - Compatible with both windowed and hybrid (state-based) decay models.
@@ -6264,7 +6342,7 @@ sub assemble_aggregated_output {
 sub calculate_per_profile_growth_adjustments {
     my ($vm_name, $aggregated_results_href, $analysis_data_href,
         $manifest_href, $model_is_windowed, $window_context_aref, $state_context_aref,
-        $args_ref, $analysis_ref_obj) = @_;
+        $args_ref, $analysis_ref_obj, $growth_days_href) = @_;
 
     my %growth_results_for_vm;
 
@@ -6379,14 +6457,11 @@ sub calculate_per_profile_growth_adjustments {
         my $samples_per_logical_day = int($active_duration_per_day_seconds /
                                           $expected_interval_seconds);
 
-        # Quality control threshold: require 75% completeness (minimum 1 sample)
-        my $min_samples_threshold = max(1, int($samples_per_logical_day * 0.75));
-
         # ──────────────────────────────────────────────────────────────────────
-        # Collate all smoothed samples from all bins into a single time-ordered stream
+        # The smoothed samples of each bin with their operating days (v10 step 5)
         # ──────────────────────────────────────────────────────────────────────
 
-        my @all_smoothed_samples;
+        my @bins_with_days;
 
         $bin_iterator = _create_bin_iterator(
             $model_is_windowed, $window_context_aref, $state_context_aref
@@ -6418,46 +6493,25 @@ sub calculate_per_profile_growth_adjustments {
                     @bin_samples = @bin_samples[0 .. $last_valid_idx];
                 }
 
-                # Append valid samples to the stream
-                push @all_smoothed_samples, @bin_samples;
+                # The samples with the runs of their operating days (a trimmed tail shortens the last runs)
+                push @bins_with_days, [ \@bin_samples, _safe_dig($growth_days_href, $vm_name, $bin_id, $transform_key) ];
             }
         }
 
         # ──────────────────────────────────────────────────────────────────────
-        # Chunk the sample stream by logical day size and build time series
+        # The daily series: one value per operating day on the local clock (a shift on the day it started), a day kept
+        # where it holds at least 75% of the readings its calendar expects (v10 step 5)
         # ──────────────────────────────────────────────────────────────────────
 
         my @series_for_trend;
-        my $total_samples = scalar(@all_smoothed_samples);
-        my $days_processed = 0;
-
-        for (my $i = 0; $i < $total_samples; $i += $samples_per_logical_day) {
-            # Extract chunk (may be partial at the end of the data stream)
-            my $chunk_end = min($i + $samples_per_logical_day - 1, $total_samples - 1);
-            my @chunk = @all_smoothed_samples[$i .. $chunk_end];
-
-            my $chunk_size = scalar(@chunk);
-
-            # Quality control: require minimum 75% completeness for this logical day
-            if ($chunk_size >= $min_samples_threshold) {
-                my $daily_percentile = calculate_percentile(\@chunk, $p_val, { floats => 1 });
-
-                # Add this logical day's aggregated value to the time series
-                push @series_for_trend, [$days_processed, $daily_percentile];
-                $days_processed++;
-            } elsif ($args_ref->{verbose}) {
-                warn sprintf(
-                    "INFO: Logical day %d for profile '%s' (filter=%s) has insufficient data: " .
-                    "%d samples < %d threshold (%.0f%% of %d expected). Excluding from trend.\n",
-                    $days_processed,
-                    $profile_name,
-                    _calendar_key($transform_info, $vm_name),
-                    $chunk_size,
-                    $min_samples_threshold,
-                    75,
-                    $samples_per_logical_day
-                );
-            }
+        my ($daily_values, $days_kept, $days_dropped) = _growth_daily_values(\@bins_with_days,
+            _calendar_key($transform_info, $vm_name), $expected_interval_seconds);
+        foreach my $d (@$daily_values) {
+            push @series_for_trend, [ $d->[0], calculate_percentile($d->[1], $p_val, { floats => 1 }) ];
+        }
+        if ($args_ref->{verbose} && $days_dropped) {
+            warn sprintf("INFO: %d operating day(s) for profile '%s' (calendar %s) hold less than 75%% of the expected %d samples. Excluded from trend.\n",
+                $days_dropped, $profile_name, _calendar_key($transform_info, $vm_name), $samples_per_logical_day);
         }
 
         # ──────────────────────────────────────────────────────────────────────
@@ -6485,8 +6539,17 @@ sub calculate_per_profile_growth_adjustments {
             # Calculate the absolute cap limit based on the baseline value
             my $cap_abs = $baseline_val * ($max_growth_perc / 100.0);
 
-            # Check if the magnitude of the raw adjustment exceeds the cap
-            if (abs($raw_growth_adj) > $cap_abs) {
+            # A falling trend is reported and not applied (v10 step 5, QA-3): a projected decline does not lower a profile.
+            if ($raw_growth_adj < 0) {
+                $final_growth_adj = 0;
+                $robust_rationale_hash->{falling_growth_adj} = $raw_growth_adj;
+                $robust_rationale_hash->{method_used} = 'sen_slope_falling';
+                $robust_rationale_hash->{skip_reason} = sprintf(
+                    'Falling trend: projected %.4f cores over %d days, reported and not applied (a projected decline does not lower the profile)',
+                    $raw_growth_adj, $projection_days);
+            }
+            # Check if the rising adjustment exceeds the cap
+            elsif (abs($raw_growth_adj) > $cap_abs) {
 
                 # Apply the cap while preserving the trend direction
                 if ($raw_growth_adj > 0) {
@@ -6504,6 +6567,10 @@ sub calculate_per_profile_growth_adjustments {
 
             # Store the daily slope for diagnostics (ensure this is recorded for all significant trends)
             $robust_rationale_hash->{sen_slope_per_day} = $sen_slope;
+            # The daily series: operating days on the profile hours' clock, kept by coverage (v10 step 5).
+            $robust_rationale_hash->{day_basis}    = 'operating';
+            $robust_rationale_hash->{days_kept}    = $days_kept;
+            $robust_rationale_hash->{days_dropped} = $days_dropped;
 
             # Update the rationale with the final (potentially capped) growth value
             $robust_rationale_hash->{growth_adj} = $final_growth_adj;
