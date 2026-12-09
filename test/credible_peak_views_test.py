@@ -120,6 +120,19 @@ class CrediblePeakViewsTest(unittest.TestCase):
                 else:
                     self.assertNotIn('vpFloor', record, '%s %s: all hours is its own hours' % (vm, name))
 
+    def test_the_saved_plan_states_how_each_base_was_reached(self):
+        for vm in ('SYNTH_A', 'SYNTH_B'):
+            for name, profile in self.plan['members'][vm]['profiles'].items():
+                a = profile['baseAnalysis']
+                self.assertIsInstance(a['preGrowthBase'], float, name)
+                self.assertIsInstance(a['growth']['applied'], (int, float))
+                self.assertTrue(a['growth']['method'])
+                self.assertTrue(a['hours']['text'])
+            o1 = self.plan['members'][vm]['profiles']['O1-99W5']['baseAnalysis']
+            self.assertEqual(o1['hours']['calendar'], 'online+no-weekends')
+            self.assertTrue(o1['hours']['text'].startswith('online hours (08:00-17:00 Africa/Johannesburg)'))
+            self.assertIn('operatingDays', o1['growth'])
+
 
 if __name__ == '__main__':
     unittest.main()

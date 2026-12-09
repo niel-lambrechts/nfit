@@ -10,7 +10,9 @@ On the synthetic fixture with the site's time zone:
   - an interrupted migration resumes with the first month not yet rewritten;
   - a month first built from data that stops mid-day and then updated from the full data equals a single full build;
   - every series names its measurement definition, held in the month's registry; when a profile's definition changes
-    inside a month, the stored series is left as it was and the new days go to a side block under the new definition.
+    inside a month, the stored series is left as it was and the new days go to a side block under the new definition;
+  - each LPAR holds a daily credible peak per view (all hours, the standard online and batch hours, and its own hours
+    where it is rebound), keyed by definition, with coverage.
 """
 import concurrent.futures
 import glob
@@ -32,7 +34,7 @@ ZONE = 'Africa/Johannesburg'
 L2 = {'a': [{'analysisType': 'hybrid_decay_aggregated'}], 'b': [{'analysisType': 'windowed_decay_aggregated'}]}
 
 
-def make_root(base, name, keep=None):
+def make_root(base, name, keep=None, vms_extra=''):
     root = os.path.join(base, name)
     for d in ('etc', 'stage', 'output', 'history'):
         os.makedirs(os.path.join(root, d))
@@ -41,7 +43,7 @@ def make_root(base, name, keep=None):
     shutil.copy(os.path.join(REPO, 'etc', 'nfit.profiles.cfg'), os.path.join(root, 'etc'))
     open(os.path.join(root, 'etc', 'nfit.seasonality.cfg'), 'w').close()
     with open(os.path.join(root, 'etc', 'nfit.vms.cfg'), 'w') as fh:
-        fh.write('[GLOBAL]\ntimezone = %s\n' % ZONE)
+        fh.write('[GLOBAL]\ntimezone = %s\n' % ZONE + vms_extra)
     stage = os.path.join(root, 'stage', 'SYN0001')
     stage_data(stage, keep)
     return root
@@ -121,9 +123,13 @@ class HistoryOperatingDaysTest(unittest.TestCase):
         cls.fresh = make_root(cls.base, 'fresh')
         # Data to 16:33 local on 15 October (14:33 UTC).
         cls.cut = make_root(cls.base, 'cut', keep=lambda ts: ts < '2026-10-15 14:33')
-        first = [pool.submit(update, cls.fresh), pool.submit(update, cls.cut)]
+        # SYNTH_B's online hours rebound to its own calendar.
+        cls.rebound = make_root(cls.base, 'rebound', vms_extra='\n[CALENDAR:extended]\nhours = 07:00-19:00\ndays = mon-sun\n'
+                                                               '\n[SYNTH_B]\nonline_calendar = extended\n')
+        first = [pool.submit(update, cls.fresh), pool.submit(update, cls.cut), pool.submit(update, cls.rebound)]
         cls.fresh_log = first[0].result()
         first[1].result()
+        first[2].result()
         cls.fresh_months = months(cls.fresh)
 
         # Stored months on recorded dates; and the same with October already rewritten (an interrupted migration).
@@ -237,6 +243,34 @@ class HistoryOperatingDaysTest(unittest.TestCase):
         self.assertNotIn('DailyPeakSeriesByDefinition', vm)
         # Another profile, unchanged, has no side block.
         self.assertFalse(any('G1-99W5' in b for b in vm['DailyProfileSeriesByDefinition'].values()))
+
+    def test_daily_credible_peaks_per_view(self):
+        october = self.fresh_months['2026-10']
+        registry = october['Metadata']['MeasurementDefinitions']
+        for vm in ('SYNTH_A', 'SYNTH_B'):
+            block = october['MonthlyWorkloadAnalysis'][vm]
+            peaks = block['DailyCrediblePeak']
+            self.assertEqual(len(peaks), 3, vm + ': all hours, online and batch')
+            hours = sorted(tuple(map(tuple, registry[i]['calendar']['ranges'])) for i in peaks)
+            self.assertEqual(hours, [((0, 1440),), ((480, 1020),), ((1080, 360),)])
+            for i, days in peaks.items():
+                self.assertEqual(registry[i]['percentile'], 99.75)
+                self.assertEqual({d['state'] for d in days.values()}, {'complete'})
+            all_hours = next(i for i in peaks if registry[i]['calendar']['ranges'] == [[0, 1440]])
+            self.assertEqual({d: v['value'] for d, v in peaks[all_hours].items()},
+                             {d: float(v) for d, v in block['DailyProfileSeries']['Peak_P-99W1'].items()},
+                             'the all-hours view is the credible-peak profile\'s daily series')
+            self.assertNotIn('Peak_P-99W1@online+no-weekends', block['DailyProfileSeries'], 'views are not profile series')
+
+    def test_a_rebound_lpar_keeps_the_standard_views_beside_its_own(self):
+        october = months(self.rebound)['2026-10']
+        registry = october['Metadata']['MeasurementDefinitions']
+        own = october['MonthlyWorkloadAnalysis']['SYNTH_B']['DailyCrediblePeak']
+        other = october['MonthlyWorkloadAnalysis']['SYNTH_A']['DailyCrediblePeak']
+        self.assertEqual(len(own), 4, 'all hours, standard online, standard batch and its own online hours')
+        self.assertIn([[420, 1140]], [registry[i]['calendar']['ranges'] for i in own])
+        self.assertEqual(len(other), 3, 'an LPAR on the standard hours stores each view once')
+        self.assertEqual(set(other) & set(own), set(other), 'the standard views are the same measurement for both')
 
 
 if __name__ == '__main__':

@@ -22153,6 +22153,8 @@ sub _write_standard_csv_report {
                     _peak_hours_record($core->{Profile_rVCPU_Explain}{$name}, $vm_name),
                     # The pooled Base PhysC estimator, where the run computed it (v10 step 4).
                     _base_estimator_record(($vm_map_ref->{EstimatorByProfile} // {})->{$name}),
+                    # How the profile's Base PhysC was reached (v10 step 6): before growth, growth, the hours.
+                    _base_analysis_record($vm_map_ref, $name, $vm_name),
                     entitlementBoundedVPs => $numeric_cell->("${name}_rVCPU_EntBounded"),
                     tacticalVPs => $numeric_cell->("${name}_rVCPU_Tactical"),
                     _tier_floor_record($core->{ProfileDebugInfo}{$name}),
@@ -29521,7 +29523,7 @@ sub _generate_monthly_and_seasonal_history {
         my $migrate = $month_job->{migrate} ? 1 : 0;     # a recorded-date month rewritten on operating days (v10 step 6)
         # The measurement definitions of this run's daily series, per LPAR (v10 step 6).
         my $clock = _profile_clock($system_cache_dir);
-        my $history_manifest = _physb_history_manifest($physb ? $physb->{semantics} : undef);
+        my $history_manifest = _history_manifest_with_views($physb ? $physb->{semantics} : undef, basename(abs_path($system_cache_dir) // $system_cache_dir));
         my %run_definitions = map { ($_ => _daily_measurement_definitions($history_manifest, $_, \@derivation_intervals, $clock)) }
                               grep { ref($workload_analysis->{$_}) eq 'HASH' } keys %$workload_analysis;
 
@@ -29547,7 +29549,10 @@ sub _generate_monthly_and_seasonal_history {
             foreach my $vm_name (keys %$workload_analysis) {
                 next unless (ref($workload_analysis->{$vm_name}) eq 'HASH');
                 my $existing_vm = $migrate ? {} : ($existing_mwa->{$vm_name} // {});
-                my $moved = _divert_changed_definitions($existing_vm, $workload_analysis->{$vm_name}, $run_definitions{$vm_name});
+                my $views = delete $workload_analysis->{$vm_name}{_PeakViews};
+                my $series_definitions = { map { ($_ => $run_definitions{$vm_name}{$_}) } grep { !/\@/ } keys %{ $run_definitions{$vm_name} // {} } };
+                my $moved = _divert_changed_definitions($existing_vm, $workload_analysis->{$vm_name}, $series_definitions);
+                _merge_credible_peaks($existing_vm, $workload_analysis->{$vm_name}, $views, $run_definitions{$vm_name});
                 print STDERR "  [INFO] $month_key: the definition of " . join(', ', @$moved) . " changed inside the month; "
                     . "its new days are kept apart under the new definition\n" if (@$moved);
                 my $stats = _merge_daily_with_coverage($existing_vm, $workload_analysis->{$vm_name});
@@ -30653,10 +30658,12 @@ sub _daily_measurement_definitions
         my $population = ($filter =~ /^cal-/) ? $filter : $filter . ($entry->{no_weekends} ? '+no-weekends' : '');
         my $key = _calendar_of_vm($population, $vm);
         my $c = _profile_calendar($key) // {};
+        # A calendar is stated by what it admits, not by its name: the same hours under two names are one measurement.
+        # The standard batch hours on every day are the 18:00-06:00 shift, as the engine reads them.
+        my @ranges = ($key eq 'batch') ? ([ 1080, 360 ]) : map { [ 0 + $_->[0], 0 + $_->[1] ] } @{ $c->{ranges} // [] };
         my %base = (
             metric => 'PhysC', unit => 'cores', cadenceS => [ map { 0 + $_ } @{ $intervals_aref // [] } ],
-            calendar => { key => $key, ranges => [ map { [ 0 + $_->[0], 0 + $_->[1] ] } @{ $c->{ranges} // [] } ],
-                          days => [ map { 0 + $_ } sort keys %{ $c->{days} // {} } ],
+            calendar => { ranges => \@ranges, days => [ map { 0 + $_ } sort keys %{ $c->{days} // {} } ],
                           timeZone => ($clock->{convert} ? $clock->{zone} : 'recorded'), dateRule => 'operating-day-1' },
             clock => $clock->{clock} // 'unknown', cpuLimit => 'D-059',
         );
@@ -30696,8 +30703,50 @@ sub _month_measurement_definitions
             $used{$_} = 1 for values %{ $vm->{"${block}Definition"} // {} };
             $used{$_} = 1 for keys %{ $vm->{"${block}ByDefinition"} // {} };
         }
+        $used{$_} = 1 for keys %{ $vm->{DailyCrediblePeak} // {} };
     }
     return { map { ($_ => $known{$_}) } grep { exists $known{$_} } keys %used };
+}
+
+# A VM's daily credible peaks (v10 step 6): DailyCrediblePeak{definition id}{date} = { value, observed, expected, state },
+# one per view by what it measures (a view on the same hours as another is the same measurement), merged with the
+# stored ones day by day as the daily series are (the better-supported value; stored days kept).
+sub _merge_credible_peaks
+{
+    my ($existing_vm, $new_vm, $views, $definitions) = @_;
+    my (%series, %coverage);
+    foreach my $view (sort keys %{ $views // {} })
+    {
+        my $id = ((_safe_dig($definitions, $view, 'series') // [])->[0]) or next;
+        next if exists $series{$id};
+        $series{$id}   = $views->{$view}{series};
+        $coverage{$id} = $views->{$view}{coverage};
+    }
+    my $stored = $existing_vm->{DailyCrediblePeak} // {};
+    my %as_series = (DailyProfileSeries => {}, DailyCoverage => {});
+    foreach my $id (keys %$stored)
+    {
+        foreach my $date (keys %{ $stored->{$id} })
+        {
+            my $d = $stored->{$id}{$date};
+            next unless (ref($d) eq 'HASH');
+            $as_series{DailyProfileSeries}{$id}{$date} = $d->{value};
+            $as_series{DailyCoverage}{$id}{$date} = [ $d->{observed}, $d->{expected}, $d->{state} ];
+        }
+    }
+    my $fresh = { DailyProfileSeries => \%series, DailyCoverage => \%coverage };
+    _merge_daily_with_coverage(\%as_series, $fresh);
+    my %out;
+    foreach my $id (keys %{ $fresh->{DailyProfileSeries} })
+    {
+        foreach my $date (keys %{ $fresh->{DailyProfileSeries}{$id} })
+        {
+            my $c = _safe_dig($fresh, 'DailyCoverage', $id, $date) // [];
+            $out{$id}{$date} = { value => 0 + $fresh->{DailyProfileSeries}{$id}{$date}, observed => $c->[0], expected => $c->[1], state => $c->[2] };
+        }
+    }
+    if (%out) { $new_vm->{DailyCrediblePeak} = \%out; } else { delete $new_vm->{DailyCrediblePeak}; }
+    return;
 }
 
 # Sets a VM's definition ids and moves the new days of a series whose definition changed inside the month to its side
@@ -33308,6 +33357,7 @@ sub _assemble_physb_metrics
             my $state_id = $object->{state}{id};
             foreach my $profile (sort keys %{ $object->{metrics}{physb} })
             {
+                next if (index($profile, '@') >= 0);       # the history's peak views (v10 step 6) are not profiles
                 my $r   = $object->{metrics}{physb}{$profile};
                 my $key = $population_of{$profile} // 'unknown';
                 my $pop = $populations{$key} //= {
@@ -34989,6 +35039,58 @@ sub _calendar_of_vm
     return (($binding->{by_vm}{$vm} // {})->{$filter}) // $binding->{default}{$filter} // $key;
 }
 
+# The standard hours of the peak views as calendars of their own (v10 step 6), for a managed system where an LPAR's
+# online or batch hours are rebound: a view on them is not rebound, so every LPAR keeps a daily credible peak on the
+# standard hours beside the one on its own. Registered as cal-nfit-<population>; returns the populations' keys.
+sub _standard_view_calendars
+{
+    my ($mgsys, $profiles_aref) = @_;
+    my $binding = _profile_calendar_binding($mgsys);
+    my %rebound = map { ($_ => 1) } (keys %{ $binding->{default} }, map { keys %$_ } values %{ $binding->{by_vm} });
+    return () unless %rebound;
+    my @keys;
+    foreach my $view (_peak_view_profiles($profiles_aref // \@profiles))
+    {
+        my ($population) = $view->{name} =~ /\@(.+)$/;
+        next unless (defined $population && $population =~ /^(online|batch)/ && $rebound{$1});
+        my $c = _profile_calendar($population) or next;
+        my $key = 'cal-nfit-' . ($population =~ s/\+/-/r);
+        $PROFILE_CALENDAR{$key} //= _calendar_build(($population eq 'batch') ? [ [ 1080, 360 ] ] : $c->{ranges}, [ sort keys %{ $c->{days} } ]);
+        push @keys, $key;
+    }
+    return @keys;
+}
+
+# The history's peak views (v10 step 6): the credible-peak profile on each hours class the profiles use, and on the
+# standard hours where an LPAR is rebound; PhysC transforms only, added to the monthly manifest. Each LPAR's daily
+# value of a view is its daily credible peak on those hours.
+sub _history_peak_view_profiles
+{
+    my ($mgsys) = @_;
+    my ($peak) = grep { ($_->{name} // '') eq $MANDATORY_PEAK_PROFILE_FOR_HINT } @profiles;
+    return () unless $peak;
+    return (_peak_view_profiles(\@profiles),
+            map { { %$peak, name => _peak_view_name($_), flags => join(' ', $peak->{flags}, _calendar_flags($_)), csv_output => 0 } }
+            _standard_view_calendars($mgsys));
+}
+
+# The monthly manifest with the peak views' PhysC transforms added (v10 step 6).
+sub _history_manifest_with_views
+{
+    my ($semantics, $mgsys) = @_;
+    my $manifest = _physb_history_manifest($semantics);
+    my @views = _history_peak_view_profiles($mgsys);
+    return $manifest unless @views;
+    my $runq_behavior = $runq_perc_behavior_mode // 'none';
+    my $extra = _sanitise_manifest_for_history(build_transform_manifest(\@views, $nfit_runq_avg_method_str, $runq_behavior));
+    foreach my $key (grep { ref($extra->{$_}) eq 'HASH' && ($extra->{$_}{metric} // '') eq 'PhysC' } keys %$extra)
+    {
+        if (ref($manifest->{$key}) eq 'HASH') { $manifest->{$key}{profiles}{$_} //= $extra->{$key}{profiles}{$_} for keys %{ $extra->{$key}{profiles} }; }
+        else { $manifest->{$key} = $extra->{$key}; }
+    }
+    return $manifest;
+}
+
 # The --calendars file for nfit, written once per staged system where a configured calendar or a rebinding exists.
 sub _engine_calendars_flag
 {
@@ -34997,6 +35099,7 @@ sub _engine_calendars_flag
     my $file = $PROFILE_CALENDARS_FILE_OF{$dir} //= do
     {
         my $binding = _profile_calendar_binding(basename($dir));
+        _standard_view_calendars(basename($dir));          # the standard hours of the history's peak views (v10 step 6)
         my %definitions = map { ($_ => { ranges => $PROFILE_CALENDAR{$_}{ranges}, days => [ map { 0 + $_ } sort keys %{ $PROFILE_CALENDAR{$_}{days} } ] }) }
                           grep { /^cal-/ } keys %PROFILE_CALENDAR;
         my %by_vm = map { ($_ => $binding->{by_vm}{$_}) } grep { %{ $binding->{by_vm}{$_} } } keys %{ $binding->{by_vm} };
@@ -40865,8 +40968,11 @@ sub _generate_monthly_workload_analysis {
     }
 
     # ======================================================================
-    # Use the exact manifest fingerprinted by the history scheduler.
+    # Use the exact manifest fingerprinted by the history scheduler, with the peak views (v10 step 6; not fingerprinted:
+    # they add daily credible peaks and change nothing the PhysB blocks hold).
     my $historical_manifest = _physb_history_manifest($physb ? $physb->{semantics} : undef);
+    my $views_manifest = $recorded_dates ? $historical_manifest
+                       : _history_manifest_with_views($physb ? $physb->{semantics} : undef, basename(abs_path($system_cache_dir) // $system_cache_dir));
 
     # ======================================================================
     # STEP 3: Write manifest to temporary file
@@ -40880,7 +40986,7 @@ sub _generate_monthly_workload_analysis {
     );
 
     # Write the manifest using canonical JSON encoding for consistency
-    print $fh_manifest JSON->new->pretty->canonical->encode($historical_manifest);
+    print $fh_manifest JSON->new->pretty->canonical->encode($views_manifest);
     close $fh_manifest;
 
     # ======================================================================
@@ -40956,6 +41062,18 @@ sub _generate_monthly_workload_analysis {
         $start_date_str,  # Boundary for filtering
         $end_date_str     # Boundary for filtering
     );
+
+    # Each LPAR's daily credible peak per view (v10 step 6): the views' daily values and coverage, for the writer.
+    foreach my $vm (keys %$parsed_results)
+    {
+        next unless (ref($analysis_results->{$vm}) eq 'HASH' && ref($parsed_results->{$vm}) eq 'ARRAY' && @{ $parsed_results->{$vm} });
+        my $physc = _safe_dig($parsed_results->{$vm}[-1], 'metrics', 'physc') // {};
+        foreach my $view (grep { index($_, "$MANDATORY_PEAK_PROFILE_FOR_HINT\@") == 0 || $_ eq $MANDATORY_PEAK_PROFILE_FOR_HINT } keys %$physc)
+        {
+            next unless (ref($physc->{$view}{DailySeries}) eq 'HASH');
+            $analysis_results->{$vm}{_PeakViews}{$view} = { series => $physc->{$view}{DailySeries}, coverage => $physc->{$view}{DailyCoverage} // {} };
+        }
+    }
 
     if ($physb)
     {
@@ -42253,6 +42371,29 @@ sub run_single_pass_analysis {
 
     # 5. Parse and return the final results.
     return parse_nfit_json_output($raw_nfit_output);
+}
+
+# How a profile's Base PhysC was reached, for the saved plan (v10 step 6): (baseAnalysis => record) or (). The run's
+# window and analysis date are the plan's own (window, settings.analysisReferenceDate). Pure.
+sub _base_analysis_record
+{
+    my ($vm_map_ref, $profile, $vm) = @_;
+    my $base = _safe_dig($vm_map_ref, 'Growth', 'base_values', $profile);
+    return () unless (defined $base && looks_like_number($base));
+    my $applied = _safe_dig($vm_map_ref, 'Growth', 'adjustments', $profile) // 0;
+    my $g = _safe_dig($vm_map_ref, 'GrowthRationaleByProfile', $profile) // {};
+    my $raw = $g->{falling_growth_adj} // $g->{original_growth_adj} // $g->{growth_adj};
+    my ($p) = grep { ($_->{name} // '') eq $profile } @profiles;
+    my $population = $p ? _calendar_population_of_flags($p->{flags} // '') : 'none';
+    return (baseAnalysis => {
+        preGrowthBase => 0 + sprintf('%.4f', $base),
+        growth => { applied => 0 + sprintf('%.4f', (looks_like_number($applied) ? $applied : 0)),
+                    (looks_like_number($raw // '') ? (projected => 0 + sprintf('%.4f', $raw)) : ()),
+                    method => $g->{method_used} // 'none',
+                    (defined $g->{projection_days} ? (projectionDays => 0 + $g->{projection_days}) : ()),
+                    (defined $g->{days_kept} ? (operatingDays => { kept => 0 + $g->{days_kept}, leftOut => 0 + ($g->{days_dropped} // 0) }) : ()) },
+        hours => { calendar => _calendar_of_vm($population, $vm), text => _exposure_population_label($population, $vm) },
+    });
 }
 
 # The Base PhysC estimator for the saved plan (v10 step 4): (baseEstimator => record) or (). Pure.
