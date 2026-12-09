@@ -487,6 +487,23 @@ class FigureCompare(unittest.TestCase):
         odd = new.replace('3.18,4,', '3.40,4,')
         self.assertFalse(golden.compare_figures(old, odd, standby, since)['material'][0]['explained'], 'not the share of the new primary target')
 
+    def test_growth_that_holds_the_vp_step_explains_the_cycle_vps(self):
+        golden = _load_golden()
+        since = self._since(golden, 'growth trend over', 'VP reduction held a step')
+        head = 'VM,Planning Profile,Current EC,Current VP,Cycle EC,Cycle VP,Target EC,Target VP,Action,G3-95W15 EC,G3-95W15 VP\n'
+        old = head + 'x,G3-95W15,10.00,15,4.83,10,4.83,7,Reduce.,4.83,7\n'
+        new = head + 'x,G3-95W15,10.00,15,6.51,14,6.00,7,Reduce.,6.00,7\n'
+        plan = {'members': {'x': {'planningProfile': 'G3-95W15', 'profiles': {'G3-95W15': {
+            'currentCycle': {'binding': ['RATIO_GUARD']},
+            'baseAnalysis': {'growth': {'method': 'sen_slope', 'applied': 1.1992, 'operatingDays': {'kept': 83, 'leftOut': 1}}}}}}}}
+        since['staging guard (VP:EC ratio)'] = True
+        cur = '\n'.join([self.RULE, '# 5. LPAR Detail: x', self.RULE, '    Basis : CAUTION: limited to 1 VP this cycle (positive growth',
+                          '            adjustment 1.20 cores); immediate pair validated', ''])
+        m = golden.compare_figures(old, new, plan, since, '', cur)['material'][0]
+        self.assertTrue(m['explained'], m)
+        self.assertIn('VP reduction held a step by growth over operating days (v10 step 5)', m['rules'])
+        self.assertFalse(golden.compare_figures(old, new, plan, since, '', '')['material'][0]['explained'], 'without the rationale, no evidence')
+
     def test_rules_since_reads_git(self):
         golden = _load_golden()
         since = golden.rules_since('HEAD')
