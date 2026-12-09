@@ -414,6 +414,19 @@ class FigureCompare(unittest.TestCase):
         self.assertFalse(golden.compare_figures(old, small, all_hours, since)['material'][0]['explained'],
                          'without both rationales there is no evidence')
 
+    def test_a_raised_fixed_standby_explains_its_role_figures(self):
+        golden = _load_golden()
+        since = self._since(golden, 'fixed standby raised')
+        old = self.OLD_HEAD + 'x,P,0.50,4,0.30,4,Reduce.,0.30\n'
+        new = self.NEW_HEAD + 'x,P,0.50,4,0.20,4,0.20,4,Reduce.,0.30,4\n'
+        raised = {'members': {'x': {'planningProfile': 'P', 'role': {'type': 'haStandbyFixed', 'raised': {'entitlement': 0.20, 'VPs': 4}},
+                                    'profiles': {'P': {'currentCycle': {'binding': []}}}}}}
+        m = golden.compare_figures(old, new, raised, since)['material'][0]
+        self.assertTrue(m['explained'], m)
+        self.assertEqual(m['rules'], ['fixed standby raised to the minimum for its VP width (R5)'])
+        plain = {'members': {'x': {'planningProfile': 'P', 'role': {'type': 'haStandbyFixed'}, 'profiles': {'P': {'currentCycle': {'binding': []}}}}}}
+        self.assertFalse(golden.compare_figures(old, new, plain, since)['material'][0]['explained'])
+
     def test_rules_since_reads_git(self):
         golden = _load_golden()
         since = golden.rules_since('HEAD')
