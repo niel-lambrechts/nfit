@@ -39,7 +39,7 @@ def load():
     with open(FORECAST, encoding='utf-8') as fh:
         tree = ast.parse(fh.read())
     names = {'_zone2_number', 'zone1_observations_usable', 'zone1_observed_results', '_iso_day', 'occurrence_window',
-             'occurrence_complete_by', 'event_profile_target', 'occurrence_record', 'occurrence_window_partial', 'censored_response',
+             'occurrence_complete_by', 'event_profile_target', 'occurrence_record', 'occurrence_window_partial', 'history_date_basis_census', 'history_date_basis_summary', 'censored_response',
              'event_peak_tables'}
     methods = {'_build_occurrence_peak_lookup', '_load_historical_snapshots_from_memory', 'load_full_history_as_dataframe'}
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
