@@ -150,6 +150,7 @@ class CrediblePeakViewsTest(unittest.TestCase):
                 self.assertEqual(c['higher'], round(c['value'], 4) > round(want['all'], 4))
                 if c['eligible']:
                     self.assertGreaterEqual(c['daysAtOrAbove'], 2)
+                    self.assertGreaterEqual(c['daysAtPeak'], 2)          # p-peak-2: the peak itself reached twice
                     self.assertGreaterEqual(c['coverage'], 0.9)
             text = self.section(vm)
             used = re.search(r'Peak used for sizing : ([0-9.]+) cores, (\w+) hours', text)
@@ -157,7 +158,8 @@ class CrediblePeakViewsTest(unittest.TestCase):
             self.assertAlmostEqual(float(used.group(1)), want[hours], places=4)
             self.assertEqual(used.group(2), hours)
             self.assertRegex(text, r'All-hours peak : %.4f cores' % want['all'])
-            self.assertRegex(text, r'Eligibility : \d+ days, \d+% of its minutes sampled; at or above the all-hours peak for 5 minutes on \d+ operating days \(2 needed\)')
+            self.assertRegex(text, r'Eligibility : \d+ days, \d+% of its minutes sampled; at or above the all-hours peak for 5 minutes on \d+ operating '
+                                   r'days, and a reading at or above its peak on \d+ \(2 needed for each\)')
             # The CSV keeps the all-hours credible peak (test_the_csv_keeps_the_all_hours_credible_peak).
             self.assertAlmostEqual(float(self.csv[vm]['Credible Peak']), want['all'], places=2)
 

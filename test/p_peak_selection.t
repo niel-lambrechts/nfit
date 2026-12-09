@@ -113,11 +113,13 @@ sub map_of
     my ($vm, %values) = @_;
     return { Configuration => { vm_name => $vm }, CoreResults => { ProfileValues => { 'Peak_P-99W1' => 6.5228, %values } } };
 }
-my $two_days = sub { my ($level) = @_; return follow(UUT::_calendar_shift_tails('online+no-weekends'),
-                                                      [ $monday * 1440 + 600, 6, $level ], [ ($monday + 1) * 1440 + 600, 6, $level ]); };
+# Two mornings held at $level for six minutes, each with one reading of $spike (default: none) in its middle.
+my $two_days = sub { my ($level, $spike) = @_; return follow(UUT::_calendar_shift_tails('online+no-weekends'),
+                                                      [ $monday * 1440 + 600, 6, $level, $spike ], [ ($monday + 1) * 1440 + 600, 6, $level, $spike ]); };
 
-# The worked case's shape: online 6.8164 above the all-hours 6.5228, held above it on two days, fully covered.
-%UUT::PEAK_RECURRENCE = (vm1 => { 'online|1' => evidence($two_days->(6.68)), 'batch|0' => evidence(follow($batch)) });
+# The worked case's shape: online 6.8164 above the all-hours 6.5228, held above it on two days and reached on both,
+# fully covered.
+%UUT::PEAK_RECURRENCE = (vm1 => { 'online|1' => evidence($two_days->(6.68, 6.82)), 'batch|0' => evidence(follow($batch)) });
 my $sel = UUT::_p_peak_selection(map_of('vm1', 'Peak_P-99W1@online+no-weekends' => 6.8164, 'Peak_P-99W1@batch' => 5.5660));
 is($sel->{selected}{view}, 'Peak_P-99W1@online+no-weekends', 'online is higher and eligible: it is used');
 is($sel->{selected}{value}, 6.8164, 'at its own value');
@@ -128,7 +130,7 @@ is_deeply([ UUT::_profile_peak_view(map_of('vm1', 'Peak_P-99W1@online+no-weekend
 my @lines = UUT::_p_peak_selection_lines($sel);
 like($lines[0], qr/Peak used for sizing\s+: 6\.8164 cores, hours of online\+no-weekends/, 'the rationale names the peak used and its hours');
 like($lines[1], qr/All-hours peak\s+: 6\.5228 cores/, 'and the all-hours peak beside it');
-like($lines[2], qr/Eligibility\s+: 40 days, 100% of its minutes sampled; at or above the all-hours peak for 5 minutes on 2 operating days \(2 needed\)/,
+like($lines[2], qr/Eligibility\s+: 40 days, 100% of its minutes sampled; at or above the all-hours peak for 5 minutes on 2 operating days, and a reading at or above its peak on 2 \(2 needed for each\)/,
      'and the evidence');
 my %record = UUT::_p_peak_selection_record($sel);
 is_deeply([ @{ $record{peakSelection}{selected} }{qw(view value)}, $record{peakSelection}{allHours} ], [ 'Peak_P-99W1@online+no-weekends', 6.8164, 6.5228 ],
@@ -139,13 +141,20 @@ is_deeply([ @{ $record{peakSelection}{selected} }{qw(view value)}, $record{peakS
 %UUT::PEAK_RECURRENCE = (vm1 => { 'online|1' => evidence(follow(UUT::_calendar_shift_tails('online+no-weekends'),
                                                                  [ $monday * 1440 + 600, 6, 6.68, 9.0 ], [ ($monday + 1) * 1440 + 600, 6, 6.70 ])) });
 $sel = UUT::_p_peak_selection(map_of('vm1', 'Peak_P-99W1@online+no-weekends' => 9.0));
-is($sel->{selected}{view}, 'Peak_P-99W1@online+no-weekends', 'the view is still eligible: the level above all hours recurred');
-is($sel->{selected}{recurringLevel}, 6.68, 'the level held for 5 minutes on two operating days is reported');
-is($sel->{selected}{daysAtPeak}, 1, 'and the selected peak itself was reached on one operating day');
-like((UUT::_p_peak_selection_lines($sel))[3], qr/Recurrence\s+: 6\.6800 cores held for 5 minutes on 2 or more operating days; a reading at or above 9\.0000 on 1 operating day$/m,
-     'the rationale states both');
+ok(!defined $sel->{selected}, 'the level above all hours recurred, but the peak itself was reached on one day: all hours stays (p-peak-2)');
+is($sel->{candidates}[0]{recurringLevel}, 6.68, 'the level held for 5 minutes on two operating days is reported');
+is($sel->{candidates}[0]{daysAtPeak}, 1, 'and the operating days the view\'s peak was reached');
+like($sel->{candidates}[0]{reason}, qr/^peak reached: a reading at or above 9\.0000 on 1 operating day \(2 needed\)$/, 'the reason says so');
+like((UUT::_p_peak_selection_lines($sel))[1], qr/Not eligible\s+: 9\.0000 cores, hours of online\+no-weekends: peak reached/, 'and the rationale');
 %record = UUT::_p_peak_selection_record($sel);
 is_deeply([ @{ $record{peakSelection}{candidates}[0] }{qw(recurringLevel daysAtPeak)} ], [ 6.68, 1 ], 'and the saved plan records them');
+# One valid minute at the peak on the second morning as well: the height P protects was delivered twice.
+%UUT::PEAK_RECURRENCE = (vm1 => { 'online|1' => evidence($two_days->(6.68, 9.0)) });
+$sel = UUT::_p_peak_selection(map_of('vm1', 'Peak_P-99W1@online+no-weekends' => 9.0));
+is($sel->{selected}{view}, 'Peak_P-99W1@online+no-weekends', 'a reading at the peak on a second operating day makes the view eligible');
+is($sel->{selected}{daysAtPeak}, 2, 'on two operating days');
+like((UUT::_p_peak_selection_lines($sel))[3], qr/Recurrence\s+: 6\.6800 cores held for 5 minutes on 2 or more operating days; a reading at or above 9\.0000 on 2 operating days$/m,
+     'the rationale states both figures');
 # A seasonal event run: the views' recurrence is not assessed; P stays on all hours and says why.
 {
     local $UUT::apply_seasonality_event = 'black-friday';
@@ -197,7 +206,7 @@ like($sel->{candidates}[0]{reason}, qr/one-minute intervals/, 'and the reason sa
 # A cross-midnight custom calendar wins: vmR's batch hours are its night shift (22:00-02:00, weekdays). Two nights, each
 # held above the all-hours peak from 23:58 to 00:03, count as two operating days; a single night counts once.
 my $shift = UUT::_calendar_shift_tails('cal-night');
-%UUT::PEAK_RECURRENCE = (vmR => { 'batch|0' => evidence(follow($shift, [ $monday * 1440 + 1438, 6, 7.1 ], [ ($monday + 1) * 1440 + 1438, 6, 7.1 ])),
+%UUT::PEAK_RECURRENCE = (vmR => { 'batch|0' => evidence(follow($shift, [ $monday * 1440 + 1438, 6, 7.1, 7.2 ], [ ($monday + 1) * 1440 + 1438, 6, 7.1, 7.2 ])),
                                   'online|1' => evidence($two_days->(6.9)) });
 $sel = UUT::_p_peak_selection(map_of('vmR', 'Peak_P-99W1@online+no-weekends' => 6.90, 'Peak_P-99W1@batch' => 7.20));
 is($sel->{selected}{view}, 'Peak_P-99W1@batch', 'the highest eligible view wins: the rebound night shift');
