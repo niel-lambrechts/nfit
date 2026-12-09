@@ -20,10 +20,10 @@ my $SRC = $ENV{NFIT_PROFILE} or die "NFIT_PROFILE not set\n";
 open my $fh, '<', $SRC or die "cannot read $SRC: $!\n";
 my $src = do { local $/; <$fh> };
 close $fh;
-foreach my $name (qw(_profile_definitions_fingerprint _exclusion_definitions_fingerprint))
+foreach my $name (qw(_profile_definitions_fingerprint _fingerprint_site_terms _exclusion_definitions_fingerprint))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
-    eval "package UUT; $1 1;" or die "harness eval failed: $@\n";
+    eval "package UUT; our \$vms_config; $1 1;" or die "harness eval failed: $@\n";
 }
 
 my @base = (
@@ -47,6 +47,16 @@ isnt(UUT::_profile_definitions_fingerprint($clone->('Peak_P-99W1', '-p 99 -w 1 -
 isnt(UUT::_profile_definitions_fingerprint([ @base[0, 1] ]), $fp, 'a profile removed changes it');
 is(UUT::_profile_definitions_fingerprint([ reverse @base ]), $fp, 'the order of the profiles does not');
 is(UUT::_profile_definitions_fingerprint($clone->('G3-95W15', "  -p 95\t -w  15 ")), $fp, 'spacing in the flags does not');
+# The site time zone of nfit.vms.cfg [GLOBAL] is part of the definitions (v10 step 6).
+{
+    no warnings 'once';
+    local $UUT::vms_config = { global => { timezone => 'Africa/Johannesburg' } };
+    isnt(UUT::_profile_definitions_fingerprint(\@base), $fp, 'a site time zone changes it');
+    local $UUT::vms_config = { global => { timezone => 'Africa/Johannesburg' }, mgsys => { X => { timezone => 'UTC' } } };
+    my $with = UUT::_profile_definitions_fingerprint(\@base);
+    local $UUT::vms_config = { global => { timezone => 'Africa/Johannesburg' } };
+    is(UUT::_profile_definitions_fingerprint(\@base), $with, 'a managed system setting does not (the [GLOBAL] zone is stated)');
+}
 
 # The value records held before the scheme: a hash of the names alone, no prefix. It is not the
 # fingerprint of the same definitions, so a reader can never certify one against the other.

@@ -18,7 +18,7 @@ my $code = "package UUT;\nuse File::Basename qw(basename);\n"
          . "our \@CALENDAR_DAY_NAMES = qw(sun mon tue wed thu fri sat);\n";
 for my $name (qw(_calendars_standard _calendar_build _calendar_parse _calendar_days_text _profile_calendar _calendar_flags
                  _calendars_resolve _profile_calendar_binding _calendar_of_vm _calendar_population_of_flags _episode_class
-                 _episode_population _exposure_population_label _profile_definitions_fingerprint))
+                 _episode_population _exposure_population_label _profile_definitions_fingerprint _fingerprint_site_terms))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";

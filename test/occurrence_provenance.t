@@ -29,9 +29,9 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT;\nuse JSON ();\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(sum sum0 min max);\nuse Time::Piece; use Time::Seconds;\nuse JSON::PP;\n"
          . "our (\$FLOAT_EPSILON, \$DEFAULT_PERCENTILE, \$MANDATORY_PEAK_PROFILE_FOR_HINT) = (1e-9, 95, 'P-99W1');\n"
-         . "our (\$OCCURRENCE_EVIDENCE_VERSION, \$OCCURRENCE_EVIDENCE_FROM) = (1, 0.90);\n";
+         . "our (\$OCCURRENCE_EVIDENCE_VERSION, \$OCCURRENCE_EVIDENCE_FROM) = (1, 0.90); our \$vms_config;\n";
 for my $name (qw(_assemble_seasonal_snapshot clean_perc_label _safe_dig _occurrence_sampling_interval _annotate_occurrence_cadence
-                 _occurrence_window_partial _expand_date_range _profile_definitions_fingerprint _exclusion_definitions_fingerprint
+                 _occurrence_window_partial _expand_date_range _profile_definitions_fingerprint _fingerprint_site_terms _exclusion_definitions_fingerprint
                  _ceiling_kind _occurrence_ceiling_evidence _occurrence_needs_ceiling_evidence _reproduce_ceiling_evidence
                  _plan_ceiling_evidence_backfill))
 {

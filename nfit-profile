@@ -667,6 +667,8 @@ my $POOL_HISTORY_FEATURE    = 'PoolBusy-observed-1';
 my $HISTORY_DATE_BASIS_MIGRATION = 'operating-day-1';
 my $HISTORY_SHIFT_TAIL_MINUTES   = 360;      # the standard batch night ends at 06:00
 my %DAILY_COVERAGE_RANK = (complete => 3, 'complete-seeded' => 2, provisional => 1);
+# The engine's smoothing rules of v10 a daily value is made under (its measurement definition states them).
+my %DAILY_SMOOTHING_RULES = (gapIntervals => 2.5, cadenceTolerance => 0.10, warmUpHours => 24, sessionRestart => JSON::true);
 my $POOL_OBSERVATIONS_FILE  = '.nfit.cache.pool.observations.csv.gz';
 # Pool evidence store (v10 milestone 1.1d): see _pool_day_sources.
 my $POOL_STORE_DIR    = File::Spec->catdir('.nfit.store', 'pool');
@@ -28603,7 +28605,17 @@ sub _profile_definitions_fingerprint
         $flags .= ' @calendar=' . $p->{calendar_text} if (defined $p->{calendar_text});
         push @parts, ($p->{name} // '') . '=' . $flags;
     }
+    push @parts, _fingerprint_site_terms();
     return 'flags-1:' . Digest::MD5::md5_hex(join('|', @parts));
+}
+
+# What the profile definitions fingerprint states beyond the profiles (v10 step 6): the history's date rule (daily
+# series on operating days), and the site time zone where nfit.vms.cfg [GLOBAL] sets one. The pooled estimator is
+# not stated: the seasonal and history paths the fingerprint guards always use the legacy estimator.
+sub _fingerprint_site_terms
+{
+    my $zone = (ref($vms_config) eq 'HASH' && ref($vms_config->{global}) eq 'HASH') ? $vms_config->{global}{timezone} : undef;
+    return ('@dates=operating-day-1', ((defined $zone && $zone =~ /\S/) ? ('@timezone=' . $zone) : ()));
 }
 
 # The fingerprint of an event's exclusions: 'NONE', or a hash of the excluded dates in order.
@@ -29507,6 +29519,11 @@ sub _generate_monthly_and_seasonal_history {
         print "\n--- Processing Month: $month_key (Period: $start_str to $end_str) ---\n";
         my $workload_analysis = _generate_monthly_workload_analysis($system_cache_dir, $start_str, $end_str, $adaptive_runq_saturation_thresh, $physb);
         my $migrate = $month_job->{migrate} ? 1 : 0;     # a recorded-date month rewritten on operating days (v10 step 6)
+        # The measurement definitions of this run's daily series, per LPAR (v10 step 6).
+        my $clock = _profile_clock($system_cache_dir);
+        my $history_manifest = _physb_history_manifest($physb ? $physb->{semantics} : undef);
+        my %run_definitions = map { ($_ => _daily_measurement_definitions($history_manifest, $_, \@derivation_intervals, $clock)) }
+                              grep { ref($workload_analysis->{$_}) eq 'HASH' } keys %$workload_analysis;
 
         # --- PhysB blocks: never lost when a month is re-analysed ---
         # New blocks come with the analysis when --physb-history is active;
@@ -29530,6 +29547,9 @@ sub _generate_monthly_and_seasonal_history {
             foreach my $vm_name (keys %$workload_analysis) {
                 next unless (ref($workload_analysis->{$vm_name}) eq 'HASH');
                 my $existing_vm = $migrate ? {} : ($existing_mwa->{$vm_name} // {});
+                my $moved = _divert_changed_definitions($existing_vm, $workload_analysis->{$vm_name}, $run_definitions{$vm_name});
+                print STDERR "  [INFO] $month_key: the definition of " . join(', ', @$moved) . " changed inside the month; "
+                    . "its new days are kept apart under the new definition\n" if (@$moved);
                 my $stats = _merge_daily_with_coverage($existing_vm, $workload_analysis->{$vm_name});
                 $totals{$_} += $stats->{$_} for keys %totals;
                 $peak_dates{$vm_name} = { stored => $stats->{storedPeakDates}, added => $stats->{addedPeakDates} };
@@ -29563,6 +29583,9 @@ sub _generate_monthly_and_seasonal_history {
                 # The date basis of the daily series and the last staged reading they saw (v10 step 6).
                 DateBasis          => $month_job->{dateBasis},
                 (defined $month_job->{dataEnd} ? (DataEnd => $month_job->{dataEnd}) : ()),
+                # Every measurement definition a series of the month refers to (v10 step 6).
+                MeasurementDefinitions => _month_measurement_definitions($workload_analysis, \%run_definitions,
+                                                                        $previous_metadata->{MeasurementDefinitions}),
                 ($migrate ? (DateBasisMigration => $HISTORY_DATE_BASIS_MIGRATION)
                           : (defined $previous_metadata->{DateBasisMigration} ? (DateBasisMigration => $previous_metadata->{DateBasisMigration}) : ())),
             }
@@ -30612,6 +30635,124 @@ sub _history_month_covered
     return ($cache_start_epoch <= _history_local_midnight("$month_key-01") - 86400) ? 1 : 0;
 }
 
+# The measurement definitions of a VM's daily series (v10 step 6): { profile => { series => [ id, definition ],
+# peak => [ id, definition ] } }. A definition states what a stored day means: metric and unit, the cadence of the
+# readings, the hours and days as resolved for the LPAR with the time zone and the date rule, the clock of the staged
+# data and, for the daily profile series, the smoothing and the percentile (no low-load cut: the daily value is the
+# profile's percentile of all the day's smoothed values). The id is the first 16 hex digits of the SHA-256 of its
+# canonical JSON: an identical measurement has the same id; any change gives another.
+sub _daily_measurement_definitions
+{
+    my ($manifest, $vm, $intervals_aref, $clock) = @_;
+    require Digest::SHA;
+    my $json = JSON->new->canonical;
+    my %out;
+    foreach my $entry (grep { ref($_) eq 'HASH' && ($_->{metric} // '') eq 'PhysC' && ref($_->{profiles}) eq 'HASH' } values %$manifest)
+    {
+        my $filter = $entry->{time_filter} // 'none';
+        my $population = ($filter =~ /^cal-/) ? $filter : $filter . ($entry->{no_weekends} ? '+no-weekends' : '');
+        my $key = _calendar_of_vm($population, $vm);
+        my $c = _profile_calendar($key) // {};
+        my %base = (
+            metric => 'PhysC', unit => 'cores', cadenceS => [ map { 0 + $_ } @{ $intervals_aref // [] } ],
+            calendar => { key => $key, ranges => [ map { [ 0 + $_->[0], 0 + $_->[1] ] } @{ $c->{ranges} // [] } ],
+                          days => [ map { 0 + $_ } sort keys %{ $c->{days} // {} } ],
+                          timeZone => ($clock->{convert} ? $clock->{zone} : 'recorded'), dateRule => 'operating-day-1' },
+            clock => $clock->{clock} // 'unknown', cpuLimit => 'D-059',
+        );
+        foreach my $profile (keys %{ $entry->{profiles} })
+        {
+            my $p = (ref($entry->{profiles}{$profile}{percentiles}) eq 'ARRAY') ? $entry->{profiles}{$profile}{percentiles}[0] : undef;
+            my %definition = (
+                series => { %base, statistic => 'percentile of the smoothed readings', percentile => (defined $p ? 0 + $p : undef),
+                            smoothing => { method => uc($entry->{method} // ''), decay => $entry->{decay}, windowMinutes => 0 + ($entry->{window} // 0),
+                                           %DAILY_SMOOTHING_RULES } },
+                peak   => { %base, statistic => 'highest reading' },
+            );
+            $out{$profile}{$_} = [ substr(Digest::SHA::sha256_hex($json->encode($definition{$_})), 0, 16), $definition{$_} ] for keys %definition;
+        }
+    }
+    return \%out;
+}
+
+# The registry of a month (v10 step 6): { id => definition } for every id its LPARs' series and side blocks refer to,
+# from this run's definitions or the month's stored registry.
+sub _month_measurement_definitions
+{
+    my ($mwa, $run_definitions, $stored) = @_;
+    my %known = %{ (ref($stored) eq 'HASH') ? $stored : {} };
+    foreach my $by_profile (values %{ $run_definitions // {} })
+    {
+        foreach my $kinds (values %$by_profile)
+        {
+            $known{ $_->[0] } = $_->[1] for values %$kinds;
+        }
+    }
+    my %used;
+    foreach my $vm (grep { ref($_) eq 'HASH' } values %{ $mwa // {} })
+    {
+        foreach my $block (qw(DailyProfileSeries DailyPeakSeries))
+        {
+            $used{$_} = 1 for values %{ $vm->{"${block}Definition"} // {} };
+            $used{$_} = 1 for keys %{ $vm->{"${block}ByDefinition"} // {} };
+        }
+    }
+    return { map { ($_ => $known{$_}) } grep { exists $known{$_} } keys %used };
+}
+
+# Sets a VM's definition ids and moves the new days of a series whose definition changed inside the month to its side
+# block (v10 step 6): DailyProfileSeriesByDefinition{id}{profile} and DailyPeakSeriesByDefinition{id}{profile}, each
+# with the day's coverage, merged with what that block holds. A series stored without an id takes the new one.
+# Returns the profiles moved, as "profile (old id -> new id)".
+sub _divert_changed_definitions
+{
+    my ($existing_vm, $new_vm, $definitions) = @_;
+    my @moved;
+    foreach my $profile (sort keys %$definitions)
+    {
+        my $covered = _safe_dig($new_vm, 'DailyCoverage', $profile);
+        my %changed;
+        foreach my $kind ([ 'series', 'DailyProfileSeries' ], [ 'peak', 'DailyPeakSeries' ])
+        {
+            my ($k, $block) = @$kind;
+            my $id = $definitions->{$profile}{$k}[0];
+            my $stored = _safe_dig($existing_vm, "${block}Definition", $profile);
+            my $has_days = _safe_dig($existing_vm, $block, $profile);
+            if (defined $stored && $stored ne $id && $has_days && (ref($has_days) eq 'ARRAY' ? @$has_days : %$has_days))
+            {
+                $changed{$k} = 1;
+                # The side block holds one profile's series and coverage; merged as a VM block of that one profile.
+                my $held = _safe_dig($existing_vm, "${block}ByDefinition", $id, $profile) // {};
+                my $held_vm = { map { defined $held->{$_} ? ($_ => { $profile => $held->{$_} }) : () } ($block, 'DailyCoverage') };
+                my $side_vm = { $block => { $profile => delete $new_vm->{$block}{$profile} },
+                                (ref($covered) eq 'HASH' ? (DailyCoverage => { $profile => $covered }) : ()) };
+                _merge_daily_with_coverage($held_vm, $side_vm);
+                $new_vm->{"${block}ByDefinition"}{$id}{$profile} = { map { (ref($side_vm->{$_}) eq 'HASH' && defined $side_vm->{$_}{$profile})
+                                                                          ? ($_ => $side_vm->{$_}{$profile}) : () } ($block, 'DailyCoverage') };
+                $new_vm->{"${block}Definition"}{$profile} = $stored;               # the main series keeps its definition
+                push @moved, "$profile ($stored -> $id)";
+            }
+            else
+            {
+                $new_vm->{"${block}Definition"}{$profile} = $stored // $id;
+            }
+        }
+        delete $new_vm->{DailyCoverage}{$profile} if ($changed{series} && $changed{peak});
+    }
+    # Side blocks the stored VM holds and this run does not add to are kept.
+    foreach my $block (qw(DailyProfileSeriesByDefinition DailyPeakSeriesByDefinition))
+    {
+        foreach my $id (keys %{ $existing_vm->{$block} // {} })
+        {
+            foreach my $profile (keys %{ $existing_vm->{$block}{$id} })
+            {
+                $new_vm->{$block}{$id}{$profile} //= $existing_vm->{$block}{$id}{$profile};
+            }
+        }
+    }
+    return \@moved;
+}
+
 # Merges a VM's new daily series into its stored ones by coverage (v10 step 6), in place in $new_vm: per profile and
 # date, the stored value stays unless the new one ranks higher (complete above complete-seeded above provisional; a
 # value without coverage ranks lowest), or both are provisional and the new one has more readings. Dates only stored
@@ -30641,9 +30782,10 @@ sub _merge_daily_with_coverage
                          : ($rank_new > $rank_old) ? 1
                          : ($rank_new == 1 && $rank_old == 1 && ($new_c->{$date}[0] // 0) > ($old_c->{$date}[0] // 0)) ? 1 : 0;
             my ($s, $p, $c) = $take_new ? ($new_s, $new_p, $new_c) : ($old_s, $old_p, $old_c);
-            $series{$profile}{$date}   = $s->{$date} if exists $s->{$date};
-            $peak{$profile}{$date}     = $p->{$date} if exists $p->{$date};
-            $coverage{$profile}{$date} = $c->{$date} if exists $c->{$date};
+            my ($s2, $p2, $c2) = $take_new ? ($old_s, $old_p, $old_c) : ($new_s, $new_p, $new_c);   # where the chosen run has none
+            $series{$profile}{$date}   = exists $s->{$date} ? $s->{$date} : $s2->{$date} if (exists $s->{$date} || exists $s2->{$date});
+            $peak{$profile}{$date}     = exists $p->{$date} ? $p->{$date} : $p2->{$date} if (exists $p->{$date} || exists $p2->{$date});
+            $coverage{$profile}{$date} = exists $c->{$date} ? $c->{$date} : $c2->{$date} if (exists $c->{$date} || exists $c2->{$date});
             if ($take_new)
             {
                 $stats{ $stored ? 'replaced' : 'added' }++;

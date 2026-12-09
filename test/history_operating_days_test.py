@@ -8,7 +8,9 @@ On the synthetic fixture with the site's time zone:
     rewrite does not build, and an LPAR without staged readings, survive; the update reports the counts;
   - an immediate repeat rebuilds nothing and leaves every partition byte-identical;
   - an interrupted migration resumes with the first month not yet rewritten;
-  - a month first built from data that stops mid-day and then updated from the full data equals a single full build.
+  - a month first built from data that stops mid-day and then updated from the full data equals a single full build;
+  - every series names its measurement definition, held in the month's registry; when a profile's definition changes
+    inside a month, the stored series is left as it was and the new days go to a side block under the new definition.
 """
 import concurrent.futures
 import glob
@@ -60,9 +62,9 @@ def stage_data(stage, keep=None):
             dst.writelines(line for line in src if keep(line[:19]))
 
 
-def update(root):
+def update(root, *flags):
     res = subprocess.run(['perl', os.path.join(root, 'nfit-profile'), '--update-history', '--min-history-days', '1',
-                          '--nmondir', os.path.join(root, 'stage', 'SYN0001')],
+                          '--nmondir', os.path.join(root, 'stage', 'SYN0001')] + list(flags),
                          capture_output=True, text=True, timeout=280, cwd=root)
     assert res.returncode == 0, res.stderr[-1500:]
     return res.stderr
@@ -131,8 +133,19 @@ class HistoryOperatingDaysTest(unittest.TestCase):
             write_month(cls.legacy, key, as_legacy(month, probe=(key == '2026-10')))
             write_month(cls.resume, key, month if key == '2026-10' else as_legacy(month))
         stage_data(os.path.join(cls.cut, 'stage', 'SYN0001'))          # the full data staged since
-        second = [pool.submit(update, r) for r in (cls.legacy, cls.resume, cls.cut)]
-        cls.legacy_log, cls.resume_log, _ = [f.result() for f in second]
+        # The same history, analysed again after one profile's percentile was edited.
+        cls.changed = make_root(cls.base, 'changed')
+        for key, month in cls.fresh_months.items():
+            write_month(cls.changed, key, month)
+        cfg = os.path.join(cls.changed, 'etc', 'nfit.profiles.cfg')
+        with open(cfg) as fh:
+            text = fh.read()
+        text, n = re.subn(r'(\[G3-95W15\]\s*\nnfit_flags = -p )95 ', r'\g<1>94 ', text)
+        assert n == 1
+        with open(cfg, 'w') as fh:
+            fh.write(text)
+        second = [pool.submit(update, r) for r in (cls.legacy, cls.resume, cls.cut)] + [pool.submit(update, cls.changed, '--force')]
+        cls.legacy_log, cls.resume_log, _, cls.changed_log = [f.result() for f in second]
         cls.legacy_digests = digests(cls.legacy)
         cls.repeat_log = update(cls.legacy)
 
@@ -183,6 +196,47 @@ class HistoryOperatingDaysTest(unittest.TestCase):
         completed = months(self.cut)
         for key in ('2026-10', '2026-11'):
             self.assertEqual(daily(completed[key]), daily(self.fresh_months[key]), key)
+
+    def test_every_series_names_its_definition(self):
+        for key, month in self.fresh_months.items():
+            registry = month['Metadata']['MeasurementDefinitions']
+            for vm, block in month['MonthlyWorkloadAnalysis'].items():
+                for series in ('DailyProfileSeries', 'DailyPeakSeries'):
+                    ids = block[series + 'Definition']
+                    self.assertEqual(sorted(ids), sorted(block[series]), '%s %s %s' % (key, vm, series))
+                    for profile, mid in ids.items():
+                        self.assertRegex(mid, r'^[0-9a-f]{16}$')
+                        self.assertIn(mid, registry)
+            definition = registry[month['MonthlyWorkloadAnalysis']['SYNTH_B']['DailyProfileSeriesDefinition']['B2-98W10']]
+            self.assertEqual(definition['calendar']['timeZone'], ZONE)
+            self.assertEqual(definition['calendar']['dateRule'], 'operating-day-1')
+            self.assertEqual(definition['percentile'], 98)
+            peak = registry[month['MonthlyWorkloadAnalysis']['SYNTH_B']['DailyPeakSeriesDefinition']['B2-98W10']]
+            self.assertNotIn('smoothing', peak)
+        # One definition for the same measurement in every month and LPAR.
+        ids = {m['MonthlyWorkloadAnalysis']['SYNTH_A']['DailyPeakSeriesDefinition']['G1-99W5'] for m in self.fresh_months.values()}
+        self.assertEqual(len(ids), 1)
+
+    def test_a_definition_change_inside_a_month_is_kept_apart(self):
+        self.assertRegex(self.changed_log, r'2026-10: the definition of .*G3-95W15 \([0-9a-f]{16} -> [0-9a-f]{16}\) changed inside the month')
+        before = self.fresh_months['2026-10']['MonthlyWorkloadAnalysis']['SYNTH_B']
+        after = months(self.changed)['2026-10']
+        vm = after['MonthlyWorkloadAnalysis']['SYNTH_B']
+        old_id = before['DailyProfileSeriesDefinition']['G3-95W15']
+        self.assertEqual(vm['DailyProfileSeriesDefinition']['G3-95W15'], old_id, 'the stored series keeps its definition')
+        self.assertEqual(vm['DailyProfileSeries']['G3-95W15'], before['DailyProfileSeries']['G3-95W15'], 'and its values')
+        side = {i: b for i, b in vm['DailyProfileSeriesByDefinition'].items() if 'G3-95W15' in b}
+        self.assertEqual(len(side), 1)
+        new_id, block = next(iter(side.items()))
+        self.assertNotEqual(new_id, old_id)
+        self.assertEqual(sorted(block['G3-95W15']['DailyProfileSeries']), sorted(before['DailyProfileSeries']['G3-95W15']))
+        self.assertEqual(after['Metadata']['MeasurementDefinitions'][new_id]['percentile'], 94)
+        self.assertIn(old_id, after['Metadata']['MeasurementDefinitions'])
+        # The raw daily peak's definition did not change (only the percentile did): it stays one series.
+        self.assertEqual(vm['DailyPeakSeriesDefinition']['G3-95W15'], before['DailyPeakSeriesDefinition']['G3-95W15'])
+        self.assertNotIn('DailyPeakSeriesByDefinition', vm)
+        # Another profile, unchanged, has no side block.
+        self.assertFalse(any('G1-99W5' in b for b in vm['DailyProfileSeriesByDefinition'].values()))
 
 
 if __name__ == '__main__':

@@ -315,18 +315,28 @@ class SelectedDemandTests(unittest.TestCase):
         with open(with_calendar, 'w') as dst, open(profiles) as src:
             dst.write(src.read() + calendar_text.replace('19:00', '18:00'))
         self.assertNotEqual(ns['profile_definitions_fingerprint'](with_calendar), perl.stdout.strip())
+        # The site time zone of nfit.vms.cfg [GLOBAL] (v10 step 6): both state it, and it changes the fingerprint.
+        vms = os.path.join(self.scratch, 'zone.vms.cfg')
+        with open(vms, 'w') as fh:
+            fh.write('[GLOBAL]\ntimezone = Africa/Johannesburg   ; the site clock\n[MGSYS:X]\ntimezone = UTC\n')
+        perl = subprocess.run(['perl', '-e', PERL_FINGERPRINT, os.path.join(REPO, 'nfit-profile'), profiles, 'Africa/Johannesburg'],
+                              capture_output=True, text=True, env=dict(os.environ, PERL5LIB=os.path.join(REPO, '.claude', 'perl5')))
+        self.assertEqual(perl.returncode, 0, perl.stderr)
+        self.assertEqual(ns['profile_definitions_fingerprint'](profiles, vms), perl.stdout.strip())
+        self.assertNotEqual(perl.stdout.strip(), ns['profile_definitions_fingerprint'](profiles))
         self.assertEqual(ns['exclusion_definitions_fingerprint']({'exclude_dates': ' 2026-01-02 ,2026-01-01'}),
                          hashlib.md5(b'2026-01-01,2026-01-02').hexdigest())
 
 
 # nfit-profile's own reading of a profile file and its normalisation (the subs and the main-program block, extracted).
 PERL_FINGERPRINT = r'''
-my ($src_path, $cfg) = @ARGV;
+my ($src_path, $cfg, $zone) = @ARGV;
 open my $fh, '<', $src_path or die; my $src = do { local $/; <$fh> }; close $fh;
 my $code = "package UUT; use strict; use warnings; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$LEGACY_MANDATORY_PEAK_PROFILE_FOR_HINT = 'P-99W1'; our \$MISSION_CRITICAL_PROFILE_NAME = 'P-99W1';\n"
+          . "our \$vms_config = " . (defined $zone ? "{ global => { timezone => '$zone' } }" : 'undef') . ";\n"
           . "our (%PROFILES_CFG_CALENDARS, %PROFILE_CALENDAR, %PROFILE_CALENDAR_NAMED); our \@STANDARD_CALENDAR_KEYS = ('none', 'none+no-weekends', 'online', 'online+no-weekends', 'batch', 'batch+no-weekends'); our \@CALENDAR_DAY_NAMES = qw(sun mon tue wed thu fri sat);\n";
 $src =~ /^(my \$DEFAULT_MANDATORY_PEAK_PROFILE_FLAGS = .*?;)$/m or die "no default flags\n"; my $d = $1; $d =~ s/^my /our /; $code .= "$d\n";
-for my $name (qw(load_profile_definitions _profile_definitions_fingerprint _calendars_resolve _calendars_standard _calendar_build _calendar_parse _calendar_flags _calendar_days_text)) { $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "no $name\n"; $code .= "$1\n"; }
+for my $name (qw(load_profile_definitions _profile_definitions_fingerprint _fingerprint_site_terms _calendars_resolve _calendars_standard _calendar_build _calendar_parse _calendar_flags _calendar_days_text)) { $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "no $name\n"; $code .= "$1\n"; }
 $src =~ /^(# Ensure the mandatory peak helper profile exists.*?^\@profiles = \(\@ordered, \@rest\);)$/ms or die "no normalisation block\n";
 my $block = $1; $block =~ s/^\s*print STDERR .*$//mg; $block =~ s/\bmy \$MANDATORY_PEAK_ABSRUNQ_KEY;\s*\{.*?\n\}\n//s;
 $code .= "sub fingerprint_of { my (\$path) = \@_; our \@profiles = load_profile_definitions(\$path);\n$block\nmy \@e = _calendars_resolve(\\\@profiles, {});\ndie join(';', \@e) if \@e;\nreturn _profile_definitions_fingerprint(\\\@profiles); }\n";
