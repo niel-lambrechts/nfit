@@ -88,15 +88,29 @@ sub step { my ($p, $e, $c) = @_; UUT::_burst_vp_step($p, $e, $c); return $p; }
     $p = step(pair(ReviewVP => 3, TargetVP => 3), ev(), ctx());
     is_deeply([ $p->{VP}, $p->{ReviewVP}, $p->{Status} ], [ 2, 3, 'STAGED' ], 'one VP only; the rest of the review stays');
 
-    $p = step(pair(), ev(days => 0, runs => 0, minutes => 0, longest => 0, nearBusy => 0.31, referenceBusy => 0.46), ctx());
+    $p = step(pair(), ev(days => 0, runs => 0, minutes => 0, longest => 0, nearBusy => 0.31, referenceBusy => 0.46, verdict => 'doesNotCorroborate'), ctx());
     is_deeply([ $p->{VP}, $p->{Burst}{outcome} ], [ 1, 'lightlyBusy' ], 'contrary evidence: VP held, lightly busy');
     like($p->{BurstText}, qr/31% of the CPU it consumed was busy \(46% in its quieter minutes\).*unlikely to add useful work/, 'and says so');
 
-    $p = step(pair(), ev(days => 0, nearBusy => 0.5, referenceBusy => undef), ctx());
+    $p = step(pair(), ev(days => 0, nearBusy => 0.5, referenceBusy => undef, verdict => 'insufficient'), ctx());
     unlike($p->{BurstText}, qr/quieter minutes/, 'no reference: no comparison stated');
 
-    $p = step(pair(), ev(days => 1), ctx());
-    is($p->{Burst}{outcome}, 'lightlyBusy', 'one day of saturation is not enough');
+    $p = step(pair(), ev(days => 1, nearBusy => 0.664, referenceBusy => 0.374), ctx());
+    is_deeply([ $p->{VP}, $p->{Burst}{outcome} ], [ 1, 'review' ], 'corroborated, saturated on one day only: the increase stays for review');
+    like($p->{BurstText}, qr/rose near its VP limit \(66% busy against 37% in its quieter minutes\).*on 1 day \(2 needed\): the VP increase stays for review/,
+         'and says why, without calling the VP lightly busy');
+    unlike($p->{BurstText}, qr/unlikely to add useful work/, 'no contradiction of the corroborated review');
+    $p = step(pair(), ev(days => 0, nearBusy => 0.58, referenceBusy => 0.33), ctx());
+    like($p->{BurstText}, qr/on no day \(2 needed\)/, 'never saturated, corroborated: review, no day');
+
+    $p = step(pair(), ev(poolFullMinutes => 45600, poolObservedMinutes => 117770), ctx(pool_id => 24, pool_size => 2));
+    is_deeply([ $p->{VP}, $p->{Burst}{outcome} ], [ 1, 'poolFull' ], 'pool full near the VP limit (39%): no VP');
+    like($p->{BurstText}, qr/pool 24 was full in 39% of the minutes it ran near its VP limit \(45600 of 117770\).*Raise the pool maximum first\./,
+         'the contention is stated');
+    $p = step(pair(), ev(poolFullMinutes => 5, poolObservedMinutes => 100), ctx());
+    is($p->{Burst}{outcome}, 'added', 'full in 5% of the minutes: within the rule');
+    $p = step(pair(), ev(poolFullMinutes => 6, poolObservedMinutes => 100), ctx());
+    is($p->{Burst}{outcome}, 'poolFull', 'full in 6%: beyond it');
 
     $p = step(pair(), ev(days => 0, nearMinutes => 0), ctx());
     is($p->{Burst}{outcome}, 'notSaturated', 'never near the VP limit');
@@ -128,7 +142,9 @@ sub step { my ($p, $e, $c) = @_; UUT::_burst_vp_step($p, $e, $c); return $p; }
     like($p->{BurstText}, qr/^2 VPs kept for burst capacity/, 'and stated as kept');
 
     $p = step(pair(Ent => 1.95, VP => 2, ReviewVP => 3, TargetVP => 3), ev(), ctx());
-    like($p->{BurstText}, qr/already adds VPs/, 'EC-driven widening: no further VP from installed-width evidence');
+    is($p->{Burst}{outcome}, 'widening', 'EC-driven widening: no further VP from installed-width evidence');
+    like($p->{BurstText}, qr/already raises the VPs from 1 to 2, so whether a further VP would help can be assessed only after re-measuring/,
+         'and says so');
     is($p->{VP}, 2, 'the VPs stay');
 
     $p = step(pair(Status => 'NO_CHANGE', VP => 2, ReviewVP => undef), ev(installedVPs => 2), ctx(current_ent => 1.00, current_vp => 2));
