@@ -171,6 +171,69 @@ class LparPresenceTests(unittest.TestCase):
 
 
 @unittest.skipUnless(H.perl_ready(), 'perl with JSON and List::MoreUtils needed')
+class LparCutoffTests(unittest.TestCase):
+    """B15 cut-off (10 December 2026): presence at the analysis end is read from the period analysed. On SYSHA1, app1's
+    samples stop after 9 September; the analysis ends on 17 September. Samples after the end (a return on 19 September)
+    must not reinstate it; a return within the grace before the end (15 September) keeps it present."""
+
+    END = '2026-09-17'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.roots = {}
+        for name, (first, last) in (('control', (12, 1)), ('later', (12, 4)), ('grace', (12, 8))):
+            root = tempfile.mkdtemp(prefix='cutoff-')
+            H.build(root, True, P.SHARE)
+            drop_days(root, 'SYSHA1', 'app1', first, last)
+            run = P.analyse(root, 'SYSHA1', cls.END)
+            assert run.returncode == 0, run.stderr[-800:]
+            cls.roots[name] = root
+
+    @classmethod
+    def tearDownClass(cls):
+        for root in cls.roots.values():
+            shutil.rmtree(root, ignore_errors=True)
+
+    def plan_member(self, name):
+        done = F.finalise(self.roots[name])
+        self.assertEqual(done.returncode, 0, done.stderr[-800:])
+        return P.load(F.outputs(self.roots[name], 'SYSHA1')['plan'])['members']['app1']
+
+    def footprint(self, name):
+        with open(os.path.join(self.roots[name], 'cycle', 'cycle-footprint.csv')) as fh:
+            row = next(r for r in csv.DictReader(fh) if r['System'] == 'SYSHA1')
+        return row['LPARs'], row['Current EC']
+
+    def test_samples_after_the_end_do_not_reinstate_an_lpar_that_left(self):
+        control, later = rows_of(self.roots['control'], 'SYSHA1'), rows_of(self.roots['later'], 'SYSHA1')
+        for rows in (control, later):
+            self.assertTrue(rows['app1']['Action'].startswith('Historic: not sampled on this frame since 9 Sep 2026 (8 days before '
+                                                              'the analysis end)'), rows['app1']['Action'])
+            self.assertTrue(rows['app1']['Flags'].startswith('[HISTORIC]'))
+        self.assertEqual(later, control)                                              # identical evidence to the end: identical rows
+        for name in ('control', 'later'):
+            text = rationale_of(self.roots[name], 'SYSHA1')
+            self.assertRegex(text, r'All LPARs\s+1\s+1\.50\s')
+            self.assertIn('Not counted: 1 LPAR no longer sampled on this frame at the analysis end', re.sub(r'\s+', ' ', text))
+
+    def test_the_saved_plan_and_footprint_read_the_period(self):
+        for name in ('control', 'later'):
+            member = self.plan_member(name)
+            self.assertEqual(member['lastSampled'], '2026-09-09', name)
+            self.assertLessEqual(member['sampled']['last'], H.FIRST + 17 * 86400, name)  # no reading after the end
+            self.assertNotIn('poolMember', member)
+            self.assertEqual(self.footprint(name), ('1', '1.50'), name)
+
+    def test_a_return_within_the_grace_before_the_end_is_present(self):
+        row = rows_of(self.roots['grace'], 'SYSHA1')['app1']
+        self.assertNotIn('Historic', row['Action'])
+        self.assertNotIn('[HISTORIC]', row['Flags'])
+        member = self.plan_member('grace')
+        self.assertEqual(member['lastSampled'], self.END)                             # the last day in the period, not the capture's
+        self.assertEqual(self.footprint('grace'), ('2', '3.00'))
+
+
+@unittest.skipUnless(H.perl_ready(), 'perl with JSON and List::MoreUtils needed')
 class LparMoveTests(unittest.TestCase):
 
     @classmethod
