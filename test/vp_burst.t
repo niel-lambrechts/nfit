@@ -20,7 +20,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my ($rule) = $src =~ /^(our %VP_BURST_RULE = \(.*?\);)/ms or die "could not extract %VP_BURST_RULE\n";
 my @subs;
-foreach my $name (qw(_burst_add_minute _burst_vp_step))
+foreach my $name (qw(_burst_add_minute _burst_vp_step _thousands))
 {
     $src =~ /^(sub $name\s*\{.*?^\})/ms or die "could not extract $name\n";
     push @subs, $1;
@@ -105,7 +105,7 @@ sub step { my ($p, $e, $c) = @_; UUT::_burst_vp_step($p, $e, $c); return $p; }
 
     $p = step(pair(), ev(poolFullMinutes => 45600, poolObservedMinutes => 117770), ctx(pool_id => 24, pool_size => 2));
     is_deeply([ $p->{VP}, $p->{Burst}{outcome} ], [ 1, 'poolFull' ], 'pool full near the VP limit (39%): no VP');
-    like($p->{BurstText}, qr/pool 24 was full in 39% of the minutes it ran near its VP limit \(45600 of 117770\).*Raise the pool maximum first\./,
+    like($p->{BurstText}, qr/pool 24 was full in 39% of the minutes it ran near its VP limit \(45,600 of 117,770\).*Raise the pool maximum first\./,
          'the contention is stated');
     $p = step(pair(), ev(poolFullMinutes => 5, poolObservedMinutes => 100), ctx());
     is($p->{Burst}{outcome}, 'added', 'full in 5% of the minutes: within the rule');
