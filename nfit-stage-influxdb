@@ -50,7 +50,7 @@ PERF_SOURCES = (
     ('physc', 'cpu_util', 'physical_consumed'),
     ('runq',  'kernel',   'run_queue'),
 )
-# L1 schema 2 (opt-in with --l1-schema 2): optional CPU columns appended after
+# L1 schema 2 (the default since v10; --l1-schema 1 for the four-column layout): optional CPU columns appended after
 # the four required columns. They are selected in the same cpu_util query as
 # PhysC, so each value stays on the line of the CPU sample it belongs to
 # through the temporary file, the sort and the merge. The header is stable:
@@ -3005,6 +3005,90 @@ def l1_schema2_manifest_lines(data_path, states_path, availability, acq_stats, w
     ]
 
 
+def resolve_staging_defaults(args):
+    """
+    The effective --l1-schema and --pool-capture of a staging run (v10 R1, R2):
+    schema 2, so that PhysB is collected by default; pool evidence 'optional'
+    for a fresh stage and 'off' for --append, which cannot extend it yet (the
+    summary says so). An option given explicitly is kept; the existing checks
+    refuse an append that would mix layouts, and an explicit pool capture with
+    --append. Probe and --pool-only runs reject both options before this and do
+    not read them.
+    """
+    if args.l1_schema is None:
+        args.l1_schema = 2
+    if args.pool_capture is None:
+        args.pool_capture = 'off' if args.append else 'optional'
+    return args
+
+
+def manifest_quality(lines):
+    """Rows and per-column non-empty counts from schema-2 manifest lines:
+    {'rows': n, 'nonempty': {column: n}}. Pure."""
+    out = {'rows': 0, 'nonempty': {}}
+    for line in lines:
+        key, _, value = line.partition(': ')
+        if key == 'quality_rows':
+            out['rows'] = int(value)
+        elif key == 'quality_nonempty':
+            for part in value.split('; '):
+                column, _, count = part.partition('=')
+                if count.isdigit():
+                    out['nonempty'][column] = int(count)
+    return out
+
+
+def collection_summary_lines(collection, schema, pool_mode, pool_results, appended):
+    """
+    The collection summary of a staging run: per managed system, whether its CPU
+    files were published, whether PhysB was present in its readings (counted from
+    the file written, not from the source's declared fields) and whether its pool
+    evidence is complete; then what the gaps limit in v10. Pure.
+    collection: serial -> manifest_quality() result ({} for schema 1)
+    pool_results: serial -> (status, published) from run_pool_capture
+    """
+    rule = '-' * 70
+    serials = sorted(collection)
+    lines = ['Collection summary', rule,
+             f"{'Managed systems processed':<44}{len(serials):>6}",
+             f"{'CPU files published':<44}{len(serials):>6}"]
+    notes = []
+    if schema == 2:
+        full, part, none = [], [], []
+        for serial in serials:
+            q = collection[serial] or {}
+            physc = q.get('nonempty', {}).get('PhysC', 0)
+            physb = q.get('nonempty', {}).get('PhysB', 0)
+            (none if physb == 0 else full if physb >= physc else part).append(serial)
+        lines += [f"{'PhysB with every PhysC reading':<44}{len(full):>6}",
+                  f"{'PhysB with some PhysC readings':<44}{len(part):>6}",
+                  f"{'PhysB absent':<44}{len(none):>6}"]
+        if none:
+            notes.append(f"PhysB is absent on {len(none)} managed system(s) ({', '.join(none)}): VP width evidence, burst "
+                         "capacity and the PhysB-based protection are not available there.")
+        if part:
+            notes.append(f"PhysB is incomplete on {len(part)} managed system(s) ({', '.join(part)}): minutes without it "
+                         "are not used as PhysB evidence.")
+    else:
+        lines.append(f"{'PhysB':<44}{'not collected (L1 schema 1)':>28}")
+        notes.append("L1 schema 1 collects no PhysB: VP width evidence, burst capacity and the PhysB-based protection "
+                     "are not available. Schema 2 is the default.")
+    if pool_mode == 'off':
+        lines.append(f"{'Processor-pool evidence':<44}{'not captured':>28}")
+        notes.append("Pool evidence is not extended by --append (a v10 limitation): run --pool-only for these systems, "
+                     "within the source's retention period." if appended
+                     else "Pool evidence was not captured (--pool-capture off): pool-based capacity checks are limited.")
+    else:
+        complete = [s for s in serials if (pool_results.get(s) or ('',))[0] == 'complete']
+        incomplete = [s for s in serials if s not in complete]
+        lines += [f"{'Processor-pool evidence complete':<44}{len(complete):>6}",
+                  f"{'Processor-pool evidence incomplete':<44}{len(incomplete):>6}"]
+        if incomplete:
+            notes.append(f"Pool-based capacity checks will be limited on {len(incomplete)} managed system(s) "
+                         f"({', '.join(incomplete)}).")
+    return lines + [rule] + notes
+
+
 def main():
     """Main function for the nfit-stage-influxdb script."""
     # --- Argument Parsing ---
@@ -3032,16 +3116,18 @@ def main():
         help="Print the cached data window for each discovered serial and exit without querying InfluxDB.")
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE, dest="chunk_size",
         help=f"Points per line of the chunked InfluxDB response (default: {DEFAULT_CHUNK_SIZE}).")
-    parser.add_argument("--l1-schema", type=int, choices=(1, 2), default=1, dest="l1_schema",
-        help="L1 cache layout (default: 1). 1: Timestamp,VMName,PhysC,RunQ.\n"
+    parser.add_argument("--l1-schema", type=int, choices=(1, 2), default=None, dest="l1_schema",
+        help="L1 cache layout (default: 2). 1: Timestamp,VMName,PhysC,RunQ.\n"
              "2: adds PhysB and FreqPct, acquired with PhysC in one cpu_util query; blank\n"
-             "cells where unavailable. --append requires the existing cache's layout.")
-    parser.add_argument("--pool-capture", choices=("off", "optional", "required"), default="off",
+             "cells where unavailable. --append requires the existing cache's layout:\n"
+             "give --l1-schema 1 to append to a schema-1 cache.")
+    parser.add_argument("--pool-capture", choices=("off", "optional", "required"), default=None,
         dest="pool_capture",
-        help="Processor-pool evidence file per system (default: off). Captured after the CPU\n"
-             "files, which never depend on it. optional: a failed or partial capture is recorded\n"
-             "and the run succeeds. required: the run then exits with status 3.\n"
-             "Not yet available with --append; use --pool-only afterwards.")
+        help="Processor-pool evidence file per system (default: optional; off with --append).\n"
+             "Captured after the CPU files, which never depend on it. optional: a failed or\n"
+             "partial capture is recorded and the run succeeds. required: the run then exits\n"
+             "with status 3. Not yet available with --append: pool evidence is not extended by\n"
+             "an append; run --pool-only afterwards, within the source's retention period.")
     parser.add_argument("--pool-only", action="store_true", dest="pool_only",
         help="Re-acquire only the processor-pool file of existing --mgsys caches over each\n"
              "cache's recorded window; data, states and their revisions are not changed. An\n"
@@ -3093,8 +3179,8 @@ def main():
             ("--append", args.append), ("--cleanup", args.cleanup),
             ("--preserve-results", args.preserve_results), ("--config", args.config),
             ("--show-cache-info", args.show_cache_info),
-            ("--l1-schema", args.l1_schema != 1),
-            ("--pool-capture", args.pool_capture != "off"), ("--pool-only", args.pool_only)) if used]
+            ("--l1-schema", args.l1_schema is not None),
+            ("--pool-capture", args.pool_capture is not None), ("--pool-only", args.pool_only)) if used]
         if staging_only:
             parser.error(f"{', '.join(staging_only)} cannot be combined with probe modes.")
         if not args.reanalyse and not args.probe_out:
@@ -3108,14 +3194,15 @@ def main():
             ("--startd", args.startd), ("--endd", args.endd), ("--days", args.days),
             ("--append", args.append), ("--cleanup", args.cleanup),
             ("--preserve-results", args.preserve_results), ("--config", args.config),
-            ("--show-cache-info", args.show_cache_info), ("--l1-schema", args.l1_schema != 1),
-            ("--pool-capture", args.pool_capture != "off")) if used]
+            ("--show-cache-info", args.show_cache_info), ("--l1-schema", args.l1_schema is not None),
+            ("--pool-capture", args.pool_capture is not None)) if used]
         if not_with_pool_only:
             parser.error(f"{', '.join(not_with_pool_only)} cannot be combined with --pool-only.")
         if not args.mgsys:
             parser.error("--pool-only needs --mgsys: it works on existing per-system caches.")
-    if args.append and args.pool_capture != "off":
+    if args.append and args.pool_capture not in (None, "off"):
         parser.error("--pool-capture is not yet available with --append; append, then run --pool-only.")
+    resolve_staging_defaults(args)
 
     # --- Initial Setup & Timing ---
     script_start_time = time.time()
@@ -3222,7 +3309,8 @@ def main():
             print("ERROR: --append would mix L1 layouts; nothing was changed:", file=sys.stderr)
             for reason in conflicts:
                 print(f"  - {reason}", file=sys.stderr)
-            print("Append with the cache's own --l1-schema, or restage with --cleanup.", file=sys.stderr)
+            print("Append with the cache's own layout (--l1-schema 1 for a schema-1 cache; schema 2 is the "
+                  "default), or restage with --cleanup.", file=sys.stderr)
             sys.exit(1)
 
         print(f"Append mode: querying InfluxDB from {startd_for_query} to {endd_for_query}.")
@@ -3250,6 +3338,7 @@ def main():
     lock_path = os.path.join(cache_dir, '.nfit.cache.lock')
     master_temp_filename = None
     pool_exit_status = 0
+    collection = {}          # serial -> what was written, for the collection summary
 
     try:
         with FcntlLock(lock_path):
@@ -3547,10 +3636,12 @@ def main():
                     schema2_lines = l1_schema2_manifest_lines(
                         cache_data_path, cache_states_path, cpu_availability, acq_stats,
                         (start_ns, end_exclusive_ns), args)
+                    collection[serial] = manifest_quality(schema2_lines)
                 else:
                     # Content revisions for schema 1 too: nfit keys results by them,
                     # so different data of the same size and mtime is never matched.
                     schema2_lines = revision_manifest_lines(cache_data_path, cache_states_path)
+                    collection[serial] = {}
                 with open(os.path.join(work_dir, '.nfit.cache.manifest'), 'w') as f:
                     f.write(
                         f"cache_build_status: success\n"
@@ -3578,6 +3669,7 @@ def main():
             print(f"[DONE: {format_duration(time.time() - phase4_start_time)}]")
 
             # --- Phase 5: Processor-pool evidence (optional; CPU files are final) ---
+            pool_results = {}
             if args.pool_capture != 'off' and data_by_serial:
                 print("\n## Phase 5: Processor-Pool Evidence")
                 pool_scope = ('managed system' if args.mgsys else
@@ -3593,6 +3685,10 @@ def main():
                           f"the CPU cache files are complete and unaffected.", file=sys.stderr)
                     if args.pool_capture == 'required':
                         pool_exit_status = 3
+            if collection:
+                print()
+                print('\n'.join(collection_summary_lines(collection, args.l1_schema, args.pool_capture,
+                                                         pool_results, args.append)))
 
     except PublicationError as e:
         print(f"\nERROR: publication failed: {e}", file=sys.stderr)

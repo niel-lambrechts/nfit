@@ -37,14 +37,14 @@ class L1CheckTests(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix='l1check-')
         cls.secret = os.path.join(cls.tmp, 'secret')
         write(cls.secret, 'e' * 64 + '\n')
-        runner = cls.harness('test_off_by_default_writes_no_pool_file_or_keys')
+        runner = cls.harness('test_off_writes_no_pool_file_or_keys')
         runner.fake.faults = []
         cls.stage2 = os.path.join(cls.tmp, 'stage2')
         cls.stage1 = os.path.join(cls.tmp, 'stage1')
         rc2 = runner.run_main('--mgsys', 'S1,S2', '--startd', '2026-10-01', '--endd', '2026-10-01',
                               '--l1-schema', '2', '--pool-capture', 'required', stage=cls.stage2)[0]
         rc1 = runner.run_main('--mgsys', 'S1,S2', '--startd', '2026-10-01', '--endd', '2026-10-01',
-                              stage=cls.stage1)[0]
+                              '--l1-schema', '1', '--pool-capture', 'off', stage=cls.stage1)[0]
         assert (rc1, rc2) == (0, 0), (rc1, rc2)
 
     @classmethod

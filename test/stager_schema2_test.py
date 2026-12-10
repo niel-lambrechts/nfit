@@ -284,9 +284,10 @@ class StagingRunTests(unittest.TestCase):
     def test_schema_two_projects_to_schema_one_and_states_match(self):
         d1, d2 = os.path.join(self.tmp, 's1'), os.path.join(self.tmp, 's2')
         rc1, out1, err1 = self.run_main('--vms', 'vmA,vmB', '--startd', '2026-10-01', '--endd', '2026-10-01',
-                                        '--datadir', d1)
+                                        '--datadir', d1, '--l1-schema', '1', '--pool-capture', 'off')
         rc2, out2, err2 = self.run_main('--vms', 'vmA,vmB', '--startd', '2026-10-01', '--endd', '2026-10-01',
-                                        '--datadir', d2, '--l1-schema', '2', '--slice-hours', '1')
+                                        '--datadir', d2, '--l1-schema', '2', '--slice-hours', '1', '--pool-capture', 'off')
+        self.assertIn('L1 schema 1 collects no PhysB', out1)
         self.assertEqual((rc1, rc2), (0, 0), err1 + err2)
         one = self.read(d1, '.nfit.cache.data').splitlines()
         two = self.read(d2, '.nfit.cache.data').splitlines()
@@ -348,7 +349,7 @@ print "schema=$L->{schema} legacy=$L->{legacy} PhysB=$L->{index}{PhysB} FreqPct=
     def test_append_refuses_mixed_layout_before_any_query(self):
         d1 = os.path.join(self.tmp, 's1')
         rc, _, err = self.run_main('--vms', 'vmA,vmB', '--startd', '2026-10-01', '--endd', '2026-10-01',
-                                   '--datadir', d1)
+                                   '--datadir', d1, '--l1-schema', '1', '--pool-capture', 'off')
         self.assertEqual(rc, 0, err)
         before = len(self.fake.queries)
         data_before = self.read(d1, '.nfit.cache.data')
@@ -358,6 +359,15 @@ print "schema=$L->{schema} legacy=$L->{legacy} PhysB=$L->{index}{PhysB} FreqPct=
         self.assertIn('--append would mix L1 layouts', err)
         self.assertEqual(len(self.fake.queries), before)
         self.assertEqual(self.read(d1, '.nfit.cache.data'), data_before)
+        # The default is schema 2 (v10 R1): appending to a schema-1 cache without the option is refused the same
+        # way, and the advice names the option that appends to it.
+        rc, _, err = self.run_main('--vms', 'vmA,vmB', '--append', '--endd', '2026-10-02', '--datadir', d1)
+        self.assertEqual(rc, 1)
+        self.assertIn('--append would mix L1 layouts', err)
+        self.assertIn('--l1-schema 1 for a schema-1 cache', err)
+        self.assertEqual(len(self.fake.queries), before)
+        rc, _, err = self.run_main('--vms', 'vmA,vmB', '--append', '--endd', '2026-10-02', '--datadir', d1, '--l1-schema', '1')
+        self.assertEqual(rc, 0, err)
 
     def test_schema_two_append_keeps_layout_and_updates_revision(self):
         d2 = os.path.join(self.tmp, 's2')

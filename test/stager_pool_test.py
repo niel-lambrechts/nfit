@@ -175,13 +175,55 @@ class PoolCaptureTests(unittest.TestCase):
         return ('SELECT', '"processor_pool"', f'time >= {s} AND')
 
     # -- full staging runs ---------------------------------------------------------
-    def test_off_by_default_writes_no_pool_file_or_keys(self):
+    def test_off_writes_no_pool_file_or_keys(self):
         before = len(self.fake.queries)
-        rc, _, err = self.stage_full()
+        rc, out, err = self.stage_full('--pool-capture', 'off')
         self.assertEqual(rc, 0, err)
         self.assertFalse(os.path.exists(self.path('S1', self.st.POOL_OBSERVATIONS_FILE)))
         self.assertFalse(any(k.startswith('pool_') for k in self.manifest('S1')))
         self.assertFalse([q for q in self.fake.queries[before:] if 'FROM "processor_pool"' in q and 'GROUP BY *' in q])
+        self.assertIn('Pool evidence was not captured (--pool-capture off)', out)
+
+    def test_fresh_stage_defaults_to_schema_two_and_optional_pool_capture(self):
+        # v10 R1, R2: an ordinary collection gathers PhysB and the pool evidence without any option.
+        rc, out, err = self.stage_full()
+        self.assertEqual(rc, 0, err)
+        m = self.manifest('S1')
+        self.assertEqual(m['data_schema_version'], '2')
+        self.assertEqual(self.read_header('S1'), 'Timestamp,VMName,PhysC,RunQ,PhysB,FreqPct')
+        self.assertEqual(m['pool_capture_status'], 'complete')
+        self.assertTrue(os.path.exists(self.path('S1', self.st.POOL_OBSERVATIONS_FILE)))
+        self.assertIn('Collection summary', out)
+        self.assertRegex(out, r'Managed systems processed\s+2\n')
+        self.assertRegex(out, r'Processor-pool evidence complete\s+2\n')
+
+    def test_failed_optional_capture_is_reported_in_the_summary(self):
+        self.fake.faults = [Fault(self.hour_slice(1), 'interrupt', after=0, times=None)]
+        rc, out, err = self.stage_full()
+        self.assertEqual(rc, 0, err)
+        self.assertRegex(out, r'Processor-pool evidence incomplete\s+[12]\n')
+        self.assertIn('Pool-based capacity checks will be limited on', out)
+
+    def test_append_by_default_keeps_schema_two_and_does_not_capture_pools(self):
+        self.assertEqual(self.stage_full()[0], 0)
+        before = len(self.fake.queries)
+        rc, out, err = self.run_main('--mgsys', 'S1,S2', '--append', '--endd', '2026-10-01')
+        self.assertEqual(rc, 0, err)
+        self.assertFalse([q for q in self.fake.queries[before:] if 'FROM "processor_pool"' in q and 'GROUP BY *' in q])
+        self.assertEqual(self.read_header('S1'), 'Timestamp,VMName,PhysC,RunQ,PhysB,FreqPct')
+
+    def test_probe_and_pool_only_refuse_explicit_staging_options(self):
+        for option in (('--l1-schema', '2'), ('--l1-schema', '1'), ('--pool-capture', 'optional')):
+            rc, _, err = self.run_main('--mgsys', 'S1', '--pool-only', *option)
+            self.assertEqual(rc, 2, option)
+            self.assertIn('cannot be combined with --pool-only', err)
+            rc, _, err = self.run_main('--mgsys', 'S1', '--discover', '--probe-out', os.path.join(self.tmp, 'p'), *option)
+            self.assertEqual(rc, 2, option)
+            self.assertIn('cannot be combined with probe modes', err)
+
+    def read_header(self, serial):
+        with open(self.path(serial, '.nfit.cache.data'), encoding='utf-8') as fh:
+            return fh.readline().strip()
 
     def test_complete_capture_rows_header_identity_and_manifest(self):
         rc, out, err = self.stage_full('--pool-capture', 'optional')
@@ -234,7 +276,7 @@ class PoolCaptureTests(unittest.TestCase):
 
     def test_cpu_files_are_identical_with_and_without_pool_capture(self):
         other = os.path.join(self.tmp, 'other')
-        self.assertEqual(self.stage_full()[0], 0)
+        self.assertEqual(self.stage_full('--pool-capture', 'off')[0], 0)
         self.assertEqual(self.stage_full('--pool-capture', 'required', stage=other)[0], 0)
         for serial in ('S1', 'S2'):
             self.assertEqual(self.cpu_bytes(serial), self.cpu_bytes(serial, other))
@@ -292,7 +334,7 @@ class PoolCaptureTests(unittest.TestCase):
 
     # -- pool-only -----------------------------------------------------------------------
     def test_pool_only_adds_pool_file_without_touching_cpu_files(self):
-        self.assertEqual(self.stage_full('--l1-schema', '2')[0], 0)
+        self.assertEqual(self.stage_full('--l1-schema', '2', '--pool-capture', 'off')[0], 0)
         before = self.cpu_bytes('S1')
         mtimes = {n: os.stat(self.path('S1', n)).st_mtime_ns for n in before}
         lines_before = self.manifest_lines('S1')
@@ -360,7 +402,7 @@ class PoolCaptureTests(unittest.TestCase):
 
     def test_cleanup_removes_pool_files_and_lines(self):
         self.assertEqual(self.stage_full('--pool-capture', 'optional')[0], 0)
-        rc, _, err = self.stage_full('--cleanup')
+        rc, _, err = self.stage_full('--cleanup', '--pool-capture', 'off')
         self.assertEqual(rc, 0, err)
         for name in (self.st.POOL_OBSERVATIONS_FILE, self.st.POOL_SERIES_FILE):
             self.assertFalse(os.path.exists(self.path('S1', name)))

@@ -293,7 +293,7 @@ class StagingPublicationTests(unittest.TestCase):
         cls.harness.tearDownClass()
 
     def setUp(self):
-        self.h = self.harness('test_off_by_default_writes_no_pool_file_or_keys')
+        self.h = self.harness('test_off_writes_no_pool_file_or_keys')
         self.h.setUp()
         self.st._PUBLISH_FAULT = None
 
@@ -351,13 +351,13 @@ class StagingPublicationTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.h.stage, 'S1', '.work')))
 
     def test_interrupted_staging_is_recovered_by_the_next_run(self):
-        self.assertEqual(self.h.stage_full()[0], 0)
+        self.assertEqual(self.h.stage_full('--l1-schema', '1', '--pool-capture', 'off')[0], 0)
 
         def hook(step):
             if step == 'publish:placed:.nfit.cache.data':
                 raise self.st.PublicationError('simulated interruption')
         self.st._PUBLISH_FAULT = hook
-        self.assertEqual(self.h.stage_full('--l1-schema', '2')[0], 4)
+        self.assertEqual(self.h.stage_full('--l1-schema', '2', '--pool-capture', 'off')[0], 4)
         self.assertTrue(os.path.exists(os.path.join(self.h.stage, 'S1', '.publish.journal')))
         self.st._PUBLISH_FAULT = None
         rc, _, err = self.h.run_main('--mgsys', 'S1', '--pool-only')     # any run recovers first
@@ -367,7 +367,7 @@ class StagingPublicationTests(unittest.TestCase):
 
     def test_cleanup_moves_pool_files_to_previous(self):
         self.assertEqual(self.h.stage_full('--pool-capture', 'optional')[0], 0)
-        self.assertEqual(self.h.stage_full('--cleanup')[0], 0)
+        self.assertEqual(self.h.stage_full('--cleanup', '--pool-capture', 'off')[0], 0)
         d = os.path.join(self.h.stage, 'S1')
         self.assertFalse(os.path.exists(os.path.join(d, self.st.POOL_OBSERVATIONS_FILE)))
         self.assertTrue(os.path.exists(os.path.join(d, '.previous', self.st.POOL_OBSERVATIONS_FILE)))
