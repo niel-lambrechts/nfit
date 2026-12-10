@@ -248,6 +248,13 @@ our %P_PEAK_RULE = (version => 'p-peak-2', tier => 1, precision => 4);
 our %EPISODE_RULE = (version => 'episode-width-4', minutes => 15, minutesByTier => { 1 => 5, 2 => 10, 4 => 30 }, days => 2, floorCores => 1.0, maxCadenceSeconds => 60);
 our %WIDTH_EVIDENCE_RULE = (version => 'width-evidence-1', bin => 0.05, near => 0.90, reference => 0.70, minCores => 0.25, minMinutes => 30, minDays => 2,
                             shareRise => 0.10, minStateDays => 28, minCoverage => 0.90);
+# One VP of burst capacity (v10, 10 December 2026; design: ChatGPT "Configuration Alignment and One VP of Burst Capacity").
+# An uncapped shared LPAR whose pair for this cycle leaves little or no room above the entitlement (entitlement at
+# least ecShare of the VPs) gains one VP this cycle where its own one-minute evidence shows the VP saturated: PhysB at
+# or above busy x the installed VPs for minRun consecutive sampled minutes, with room in the pool in those minutes,
+# on at least minDays days, and the width comparison corroborates the VP increase already under review. The
+# thresholds are provisional policy settings, not estimates of an optimum. Key Terminology: Burst capacity.
+our %VP_BURST_RULE = (version => 'vp-burst-1', ecShare => 0.95, busy => 0.90, minRun => 5, minDays => 2);
 my $STRUCTURAL_ENT_TOLERANCE = 0.005;                   # Entitlements are compared as shown in the CSV (two decimals)
 my $FLOAT_EPSILON = 1e-9;
 my $VCPU_MIN_FOR_ENT_GE_0_5_LT_1 = 1;                    # For 0.5 <= rENT < 1.0, 1 VP is sufficient
@@ -2420,6 +2427,18 @@ foreach my $system_serial (@target_systems_to_process)
         print {$LOG_FH} "                     tie the all-hours peak is kept. The highest eligible peak is used for\n";
         print {$LOG_FH} "                     the entitlement guarantee and the VP floor; P's Base PhysC and growth\n";
         print {$LOG_FH} "                     stay on all hours. The CSV's Credible Peak is always the all-hours peak.\n";
+        print {$LOG_FH} "\n";
+        # One VP of burst capacity (%VP_BURST_RULE).
+        print {$LOG_FH} "  Burst capacity     The room an uncapped LPAR has to run above its entitlement, up to its\n";
+        print {$LOG_FH} "                     VPs. Where this cycle's pair leaves little or none (an entitlement of\n";
+        printf {$LOG_FH} "                     at least %.0f%% of the VPs), one VP is added this cycle when its busy CPU\n", 100 * $VP_BURST_RULE{ecShare};
+        printf {$LOG_FH} "                     (PhysB) reached %.0f%% of the installed VPs for %d minutes or more on at\n", 100 * $VP_BURST_RULE{busy}, $VP_BURST_RULE{minRun};
+        printf {$LOG_FH} "                     least %d days with room in the pool, the pool's maximum allows another\n", $VP_BURST_RULE{minDays};
+        print {$LOG_FH} "                     VP, and the width comparison corroborates the VP increase under\n";
+        print {$LOG_FH} "                     review. The entitlement is unchanged. Otherwise the action says why the\n";
+        print {$LOG_FH} "                     VPs stay: the pool not reported, its maximum, saturation not\n";
+        print {$LOG_FH} "                     corroborated, or a VP held but lightly busy. VIOS and PowerHA members\n";
+        print {$LOG_FH} "                     follow their own rules. Re-measure after the change.\n";
         print {$LOG_FH} "\n";
         print {$LOG_FH} "  PAE                Proportion of Above-Entitlement days. Fraction of measured days\n";
         print {$LOG_FH} "                     where daily PhysC exceeded entitlement. High PAE indicates frequent\n";
@@ -8604,6 +8623,9 @@ sub _current_cycle_action_text
         # Width evidence (B10), where the LPAR has any: whether it corroborates the review. It changes no figure.
         push @sentences, $pair->{ReviewEvidence} if (defined $pair->{ReviewEvidence} && $pair->{ReviewEvidence} ne '');
     }
+    # One VP of burst capacity (%VP_BURST_RULE): the VP added, or why a pair with little or no room above its
+    # entitlement keeps its VPs.
+    push @sentences, $pair->{BurstText} if (defined $pair->{BurstText} && $pair->{BurstText} ne '');
     if ($vp_changes)
     {
         push @sentences, 'PhysC can change with the VP count: re-measure before the next change.';
@@ -8724,6 +8746,9 @@ sub _current_cycle_pair_from_results
                                               (ref($core->{Profile_rVCPU_Explain}) eq 'HASH' ? $core->{Profile_rVCPU_Explain}{$profile_name} : undef)),
         _coarse_cycle_terms($cfg->{vm_name}, $profile_name, $cfg, (ref($core->{ProfileDebugInfo}) eq 'HASH' ? $core->{ProfileDebugInfo}{$profile_name} : undef)),
     });
+    # One VP of burst capacity (%VP_BURST_RULE), as the CSV applies it.
+    _burst_apply({ $profile_name => $pair }, $cfg->{vm_name}, $cfg)
+        if (ref($pair) eq 'HASH' && defined $cfg->{vm_name} && !$apply_seasonality_event);
     # The same sentence on the review of an increase as the CSV row carries (VP width evidence, B10).
     if (ref($pair) eq 'HASH' && defined $pair->{ReviewVP} && defined $cfg->{vm_name})
     {
@@ -19586,6 +19611,43 @@ sub _width_add_minute
     return;
 }
 
+# One paired minute for the burst evidence (%VP_BURST_RULE): runs of consecutive sampled minutes in which PhysB was at
+# or above the rule's share of the installed VPs while the pool had room ($state 2, as _width_add_minute). A minute
+# that does not qualify, or a gap of more than one minute, ends a run. A run is counted once it reaches minRun
+# minutes, on the day it started. Capped LPARs and fractional VP counts are not tracked.
+sub _burst_add_minute
+{
+    my ($w, $minute, $day, $b, $state, $vp, $capped) = @_;
+    return if ($capped || !defined $vp || $vp < 1 || $vp != int($vp));
+    my $e = $w->{burst} //= { runs => 0, minutes => 0, longest => 0, days => {}, run => 0 };
+    unless ($state == 2 && defined $b && $b >= $VP_BURST_RULE{busy} * $vp - 1e-9)
+    {
+        $e->{run} = 0;
+        return;
+    }
+    if ($e->{run} && defined $e->{last} && $minute - $e->{last} == 60)
+    {
+        $e->{run}++;
+    }
+    else
+    {
+        @{$e}{qw(run startDay)} = (1, $day);
+    }
+    $e->{last} = $minute;
+    if ($e->{run} == $VP_BURST_RULE{minRun})
+    {
+        $e->{runs}++;
+        $e->{days}{ $e->{startDay} } = 1;
+        $e->{minutes} += $e->{run};
+    }
+    elsif ($e->{run} > $VP_BURST_RULE{minRun})
+    {
+        $e->{minutes}++;
+    }
+    $e->{longest} = $e->{run} if ($e->{run} >= $VP_BURST_RULE{minRun} && $e->{run} > $e->{longest});
+    return;
+}
+
 # The figures of a set of minutes: { minutes, busyShare, idleCores, runQueuePerVP, highestBusy }.
 sub _width_figures
 {
@@ -19757,6 +19819,181 @@ sub _width_review_phrase
     return ($verdict eq 'corroborates') ? 'The width evidence corroborates the review.'
          : ($verdict eq 'doesNotCorroborate') ? 'The width evidence does not corroborate the review.'
          : 'The width evidence is insufficient to assess the review.';
+}
+
+# ==============================================================================
+# One VP of burst capacity (v10, %VP_BURST_RULE). An uncapped shared LPAR whose pair for this cycle leaves little or
+# no room above the entitlement either gains one VP this cycle, where its own evidence shows the VP saturated with
+# room in the pool and the width comparison corroborates the VP increase under review, or keeps its pair and the
+# action says why: the evidence is not assessable, the pool is not known, the pool's maximum leaves no room, the
+# saturation is not corroborated, or the VP was held but lightly busy. The entitlement is never changed by it.
+# VIOS and PowerHA members follow their own role rules and are not considered.
+# ==============================================================================
+
+# The burst evidence of an LPAR's profile tracker for the pair of this cycle: { assessable, reason } or
+# { assessable, installedVPs, verdict, days, runs, minutes, longest, nearMinutes, nearBusy, referenceBusy }.
+# The near-width figures are those of the cycle's VP count (observed at the installed count).
+sub _burst_evidence
+{
+    my ($t, $width) = @_;
+    my ($ok, $reason) = _width_assessable($t);
+    return { assessable => 0, reason => ($reason // 'no evidence was gathered for this LPAR') } unless ($ok);
+    my $e = (ref($t->{width}{burst}) eq 'HASH') ? $t->{width}{burst} : {};
+    my %r = (assessable => 1, installedVPs => $t->{vp}, verdict => _width_review_verdict($t),
+             days => scalar(keys %{ $e->{days} // {} }), runs => ($e->{runs} // 0) + 0, minutes => ($e->{minutes} // 0) + 0,
+             longest => ($e->{longest} // 0) + 0);
+    if (defined $width && looks_like_number($width) && $width >= 1 && $width == int($width))
+    {
+        my $row = _width_row($t->{width}, $width, 'cycle');
+        @r{qw(nearMinutes nearBusy referenceBusy)} = ($row->{near}{minutes}, $row->{near}{busyShare},
+            (($row->{reference}{minutes} // 0) >= $WIDTH_EVIDENCE_RULE{minMinutes}) ? $row->{reference}{busyShare} : undef);
+    }
+    return \%r;
+}
+
+# The role that keeps an LPAR out of the burst rule: 'VIOS', 'PowerHA' (a configured cluster member) or ''.
+sub _burst_role
+{
+    my ($vm) = @_;
+    return '' unless (defined $vm && $vm ne '');
+    return 'VIOS' if (_vm_lpar_type($vm) eq 'vios');
+    my $clusters = (ref($vms_config) eq 'HASH' && ref($vms_config->{clusters}) eq 'ARRAY') ? $vms_config->{clusters} : [];
+    return 'PowerHA' if (grep { ref($_) eq 'ARRAY' && grep { $_ eq $vm } @$_ } @$clusters);
+    return '';
+}
+
+# The rule on one resolved pair. Pure. $ev from _burst_evidence (or undef: no evidence tracker); $ctx:
+# { current_ent, current_vp, capped (1, 0 or undef: not known), mode ('shared' or other), role, pool_id, pool_size }.
+# Sets $pair->{Burst} (the record for the saved plan) and $pair->{BurstText} (a sentence of the action) where the pair
+# leaves little or no room above the entitlement; where the rule adds a VP, the pair's VPs, review, status and order.
+sub _burst_vp_step
+{
+    my ($pair, $ev, $ctx) = @_;
+    return unless (ref($pair) eq 'HASH' && ref($ctx) eq 'HASH');
+    my ($ent, $vp) = @{$pair}{qw(Ent VP)};
+    my $status = $pair->{Status} // '';
+    return unless (defined $ent && defined $vp && looks_like_number($ent) && looks_like_number($vp) && $vp >= 1);
+    return if ($status eq 'HOLD');
+    return unless (defined $ctx->{capped} && !$ctx->{capped} && ($ctx->{mode} // '') eq 'shared');
+    return if (($ctx->{role} // '') ne '');
+    return unless ($ent >= $VP_BURST_RULE{ecShare} * $vp - 1e-9);
+
+    my %rule = %VP_BURST_RULE;
+    my $vps = sub { return ($_[0] == 1) ? '1 VP' : "$_[0] VPs"; };
+    my $pct = sub { return sprintf('%.0f%%', 100 * $_[0]); };
+    my %rec = (rule => $rule{version}, entitlement => $ent + 0, VPs => $vp + 0);
+    my $lead = sprintf('At %.2f entitlement on %s there is %s room to run above the entitlement', $ent, $vps->($vp),
+                       ($ent >= $vp - 0.005) ? 'no' : 'little');
+    my $set = sub
+    {
+        my ($outcome, $text) = @_;
+        $rec{outcome} = $outcome;
+        $pair->{Burst} = \%rec;
+        $pair->{BurstText} = $text;
+        return;
+    };
+
+    my $pool_known = (looks_like_number($ctx->{pool_id} // '') && looks_like_number($ctx->{pool_size} // '') && $ctx->{pool_size} > 0) ? 1 : 0;
+    unless (ref($ev) eq 'HASH' && $ev->{assessable})
+    {
+        return $set->('poolUnknown', "$lead; its shared processor pool is not reported, so neither its saturation nor the room for another VP "
+            . 'can be assessed: obtain the pool before adding one.') unless ($pool_known);
+        my $why = (ref($ev) eq 'HASH' && defined $ev->{reason}) ? $ev->{reason} : 'no evidence was gathered for this LPAR';
+        return $set->('notAssessed', "$lead; whether another VP would help cannot be assessed: $why.");
+    }
+    @rec{qw(installedVPs days runs minutes longest verdict)} = @{$ev}{qw(installedVPs days runs minutes longest verdict)};
+    my $at = $vps->($ev->{installedVPs} // $vp);
+    my $saturated = (($ev->{days} // 0) >= $rule{minDays}) ? 1 : 0;
+    my $saturation = sprintf('busy CPU (PhysB) reached %s of %s for %d minutes or more on %d day%s (%d minutes, longest %d), with room in the pool',
+        $pct->($rule{busy}), $at, $rule{minRun}, $ev->{days}, ($ev->{days} == 1 ? '' : 's'), $ev->{minutes}, $ev->{longest});
+    unless ($saturated)
+    {
+        if (!defined $ev->{nearMinutes} || !$ev->{nearMinutes})
+        {
+            return $set->('notSaturated', "$lead; it did not run near its VP limit, so another VP is not indicated.");
+        }
+        $rec{nearBusy} = $ev->{nearBusy};
+        $rec{referenceBusy} = $ev->{referenceBusy};
+        return $set->('lightlyBusy', sprintf('%s; near its VP limit %s of the CPU it consumed was busy%s, and it was not saturated for %d minutes '
+            . 'or more on %d days: another VP is unlikely to add useful work.', $lead, $pct->($ev->{nearBusy} // 0),
+            (defined $ev->{referenceBusy} ? sprintf(' (%s in its quieter minutes)', $pct->($ev->{referenceBusy})) : ''),
+            $rule{minRun}, $rule{minDays}));
+    }
+    unless ($pool_known)
+    {
+        return $set->('poolUnknown', "$lead; its $saturation, but its shared processor pool is not reported, so the room for "
+            . 'another VP cannot be confirmed: obtain the pool before adding one.');
+    }
+    $rec{poolSize} = $ctx->{pool_size} + 0;
+    if ($ctx->{pool_size} < $vp + 1 - 1e-9)
+    {
+        return $set->('poolLimit', sprintf('%s; its %s, but pool %s\'s maximum of %.2f cores leaves no room for another VP: raise the pool '
+            . 'maximum first.', $lead, $saturation, $ctx->{pool_id}, $ctx->{pool_size}));
+    }
+    my %binding = map { $_ => 1 } @{ $pair->{Binding} // [] };
+    my $why_not = ($status eq 'BLOCKED' || $binding{VP_LIMIT} || $binding{POOL_SIZE}) ? 'the pair of this cycle is held by a limit'
+                : (!defined $pair->{ReviewVP} || $pair->{ReviewVP} <= $vp) ? 'the VP target is not above this cycle\'s VPs'
+                : (defined $ev->{installedVPs} && $vp > $ev->{installedVPs}) ? 'this cycle already adds VPs, and the readings at the installed width cannot show saturation at the new width'
+                : (($ev->{verdict} // '') ne 'corroborates') ? 'the width comparison does not corroborate the increase'
+                : undef;
+    if (defined $why_not)
+    {
+        return $set->('review', "$lead; its $saturation, but $why_not: the VP increase stays for review.");
+    }
+
+    # Applied: one VP more this cycle, the entitlement unchanged. Repeated on unchanged evidence it cannot fire
+    # again: at the new width the entitlement is below the rule's share of the VPs.
+    my ($current_ent, $current_vp) = ($ctx->{current_ent}, $ctx->{current_vp});
+    my $new = $vp + 1;
+    $pair->{VP} = $new;
+    if ($pair->{ReviewVP} <= $new)
+    {
+        $pair->{ReviewVP} = undef;
+        delete @{$pair}{qw(ReviewEvidence ReviewWhy)};
+    }
+    $pair->{EntParts}{PlatformMinimum} = int($MIN_ENT_PER_VP * $new * 100 + 0.999) / 100 if (ref($pair->{EntParts}) eq 'HASH');
+    my $ent_changes = (defined $current_ent && abs($ent - $current_ent) >= 0.005) ? 1 : 0;
+    my $vp_changes  = (defined $current_vp && $new != $current_vp) ? 1 : 0;
+    $pair->{Status} = (!$ent_changes && !$vp_changes) ? 'NO_CHANGE'
+                    : ((defined $pair->{TargetEnt} && abs($ent - $pair->{TargetEnt}) >= 0.005)
+                       || (defined $pair->{TargetVP} && $new != $pair->{TargetVP})) ? 'STAGED' : 'APPLY';
+    if ($ent_changes && $vp_changes)
+    {
+        my $valid = sub { return ($_[0] <= $_[1] + $FLOAT_EPSILON && $_[0] >= $MIN_ENT_PER_VP * $_[1] - $FLOAT_EPSILON) ? 1 : 0; };
+        my ($vp_first, $ent_first) = ($valid->($current_ent, $new), $valid->($ent, $current_vp));
+        $pair->{Order} = ($vp_first && $ent_first) ? 'EITHER' : $vp_first ? 'VP_FIRST' : $ent_first ? 'ENT_FIRST' : 'COMBINED';
+    }
+    else
+    {
+        $pair->{Order} = ($ent_changes || $vp_changes) ? 'EITHER' : 'NONE';
+    }
+    $rec{VPs} = $new;
+    $rec{VPsWithout} = $vp + 0;
+    my $retained = (defined $current_vp && $new <= $current_vp) ? 1 : 0;
+    return $set->(($retained ? 'retained' : 'added'), sprintf('%s for burst capacity: at %.2f entitlement %s would leave %s room above it; its %s, and '
+        . 'the width comparison corroborates the increase. The partition profile\'s maximum VPs must allow %d.',
+        ($retained ? sprintf('%s kept', $vps->($new)) : 'One VP added'), $ent, $vps->($vp), ($ent >= $vp - 0.005) ? 'no' : 'little',
+        $saturation, $new));
+}
+
+# The rule on the resolved pairs of one LPAR (standard runs): each profile's pair against that profile's evidence.
+sub _burst_apply
+{
+    my ($pairs, $vm, $cfg) = @_;
+    return unless (ref($pairs) eq 'HASH' && ref($cfg) eq 'HASH');
+    my ($mode) = _processor_mode($cfg);
+    my %ctx = (current_ent => (looks_like_number($cfg->{entitlement} // '') ? $cfg->{entitlement} + 0 : undef),
+               current_vp => (looks_like_number($cfg->{virtual_cpus} // '') ? int($cfg->{virtual_cpus}) : undef),
+               capped => (looks_like_number($cfg->{is_capped} // '') ? (($cfg->{is_capped} + 0) ? 1 : 0) : undef),
+               mode => $mode, role => _burst_role($vm), pool_id => $cfg->{pool_id}, pool_size => $cfg->{pool_cpu});
+    foreach my $name (sort keys %$pairs)
+    {
+        my $pair = $pairs->{$name};
+        next unless (ref($pair) eq 'HASH');
+        my $t = $WIDTH_TRACKERS{$vm} ? $WIDTH_TRACKERS{$vm}{$name} : undef;
+        _burst_vp_step($pair, (ref($t) eq 'HASH' ? _burst_evidence($t, $pair->{VP}) : undef), \%ctx);
+    }
+    return;
 }
 
 # corroborates | doesNotCorroborate | insufficient. Only an uncapped LPAR with sufficient minutes near its
@@ -22284,6 +22521,9 @@ sub _write_standard_csv_report {
             _protected_level_hold($cycle_pairs{$name}, _protected_level_of($vm_name, $name, $numeric_cell->('Current - ENT')),
                 $numeric_cell->('Current - ENT'), $numeric_cell->('Current - VCPU'), $cfg->{pool_id});
         }
+        # One VP of burst capacity (%VP_BURST_RULE): standard runs; the seasonal and predictive reports carry forecasts.
+        _burst_apply(\%cycle_pairs, $vm_name, $cfg)
+            unless ($is_multiplicative_run_flag || $is_recency_decay_run_flag || $is_predictive_peak_run_flag);
         foreach my $name (keys %cycle_pairs)
         {
             next unless (defined $cycle_pairs{$name}{ReviewVP});
@@ -22444,6 +22684,8 @@ sub _write_standard_csv_report {
                                                targetEntitlement => $pair->{TargetEnt} }) : ()),
                         # A reduction held for the LPAR's protected level (B7): the outcome and the pair it replaced.
                         ((ref($pair->{ProtectedLevelHold}) eq 'HASH') ? (protectedLevelHold => $pair->{ProtectedLevelHold}) : ()),
+                        # One VP of burst capacity (%VP_BURST_RULE): the outcome and its evidence.
+                        ((ref($pair->{Burst}) eq 'HASH') ? (burst => { %{ $pair->{Burst} } }) : ()),
                         # Where the PowerVM minimum or the staging guard shaped the entitlement: its parts, kept apart.
                         ((ref($pair->{EntParts}) eq 'HASH' && grep { $_ eq 'PLATFORM_MINIMUM' || $_ eq 'RATIO_GUARD' } @{ $pair->{Binding} })
                             ? (entitlementParts => { workload => $pair->{EntParts}{Workload}, platformMinimum => $pair->{EntParts}{PlatformMinimum},
@@ -36151,6 +36393,7 @@ sub _exposure_process_day
                 {
                     _width_add_minute($w, $day, $c, $b, (($sample->[4] && defined $vp && $vp > 0) ? $sample->[5] / $sample->[4] / $vp : undef),
                         ($competition ? 3 : $scarce ? 4 : $classified ? 2 : 5), ($capped ? $ent : undef));
+                    _burst_add_minute($w, $minute, $day, $b, ($competition ? 3 : $scarce ? 4 : $classified ? 2 : 5), $vp, $capped);
                 }
             }
             if ($tracker->{busyShare} && $classified)

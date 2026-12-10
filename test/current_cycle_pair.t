@@ -40,6 +40,9 @@ our \%WIDTH_TRACKERS;
 # Stand-ins for what the pair of a derivation reads besides the sizing: no coarse evidence, no width phrase.
 sub _coarse_cycle_terms { return (); }
 sub _width_review_phrase { return undef; }
+# One VP of burst capacity (vp_burst.t covers the rule); a standard run with no evidence tracker here.
+our \$apply_seasonality_event;
+sub _burst_apply { return; }
 sub _review_reason_from_governor { return; }
 sub _safe_dig { my (\$h, \@k) = \@_; for my \$k (\@k) { return undef unless (ref(\$h) eq 'HASH'); \$h = \$h->{\$k}; } return \$h; }
 } . $code . "\n1;\n";
