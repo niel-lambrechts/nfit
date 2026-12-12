@@ -25,8 +25,7 @@ use JSON;
 use Fcntl qw(:DEFAULT :flock);
 use constant ONE_SECOND => 1;
 use Data::Dumper;
-use Archive::Tar;
-use IO::Zlib; # Standard in Perl core since 5.9.3
+use IO::Handle ();
 
 # --- Store original ARGV for logging ---
 my @original_argv = @ARGV;
@@ -2052,6 +2051,9 @@ foreach my $system_serial (@target_systems_to_process)
 
     # Ensure the canonical history location exists and migrate legacy partitions if needed.
     _migrate_history_to_canonical($current_cache_path);
+    if (-d (_get_history_dir($current_cache_path) . '/.nfit-rollback/pending')) {
+        my $recovery_lock = _history_writer_lock($current_cache_path);
+    }
 
     # Now, robustly determine the system identifier for logging.
     # Default to the directory name, but prefer the canonical name from the ID file.
@@ -28504,8 +28506,10 @@ sub calculate_linear_regression
 #   - A hash reference of the decoded JSON data.
 #   - Returns an empty hash reference if the file does not exist, is empty,
 #     or is corrupt, ensuring a safe default.
+#   Writers pass a lock so an unreadable month is never treated as absent.
+#   A seasonal save only needs its target month.
 sub read_unified_history {
-    my ($system_cache_dir) = @_;
+    my ($system_cache_dir, $writer, $only) = @_;
 
     my $legacy_file   = File::Spec->catfile($system_cache_dir, $UNIFIED_HISTORY_FILE);
     my $partition_dir = _get_history_dir($system_cache_dir);
@@ -28521,14 +28525,24 @@ sub read_unified_history {
         my $json_decoder = JSON->new->allow_nonref;
 
         foreach my $file (@files) {
+            next if defined $only && $file ne "nfit.hist.$only.json";
             my $path = File::Spec->catfile($partition_dir, $file);
             my $json_text = do {
-                open my $fh, '<:encoding(utf8)', $path or next; # Skip unreadable
+                open my $fh, '<:encoding(utf8)', $path or do {
+                    die "Cannot read history partition $file: $!" if $writer;
+                    next;
+                };
                 local $/; <$fh>;
             };
+            die "Empty history partition $file" if $writer && !length($json_text // '');
             next unless $json_text;
 
             my $chunk = eval { $json_decoder->decode($json_text) };
+            if ($writer) {
+                my $expected = substr($file, 10, 7);
+                die "Invalid history partition $file: $@" if $@ || ref($chunk) ne 'HASH'
+                    || keys(%$chunk) != 1 || ref($chunk->{$expected}) ne 'HASH';
+            }
             if ($@) {
                 warn " [WARN] Corrupt history partition $file: $@";
                 next;
@@ -29252,8 +29266,9 @@ sub _store_model_forecast_to_history {
     my $analysis_end_date = $analysis_end_obj->strftime('%Y-%m-%d');
 
     # Read current history
-    print STDERR "  • Loading unified partitioned history\n";
-    my $history_data = read_unified_history($system_cache_dir);
+    my $history_lock = _history_writer_lock($system_cache_dir);
+    print STDERR "  • Loading history for $target_month_key\n";
+    my $history_data = read_unified_history($system_cache_dir, $history_lock, $target_month_key);
 
     # --- Backstop completeness guard ---
     # _should_reprocess_bucket enforces this upstream for --seasonal-scope runs.
@@ -29563,7 +29578,7 @@ sub _store_model_forecast_to_history {
         $history_data->{$target_month_key}{Metadata}{LastUpdated} = localtime()->datetime();
 
         # Write back to history
-        _write_full_history($system_cache_dir, $history_data);
+        _write_full_history($system_cache_dir, $history_data, { $target_month_key => 'seasonal forecast' }, $history_lock);
 
         print STDERR "  ✓ Stored $model_type forecasts for $vm_count VM(s) in $target_month_key history\n";
     }
@@ -29602,6 +29617,7 @@ sub _mark_scores_invalid_for_snapshot {
 
     return unless (-f $filepath && -s $filepath);
 
+    my $history_lock = _history_writer_lock($system_cache_dir);
     # Read the single partition
     my $partition_data;
     eval {
@@ -29637,28 +29653,13 @@ sub _mark_scores_invalid_for_snapshot {
     # This is deliberately placed OUTSIDE AdaptiveForecast to maintain
     # zone boundary clarity — Zone 2 owns the event snapshot root,
     # Zone 3 owns AdaptiveForecast internals.
+    return if defined $event_snapshot->{scores_valid} && !$event_snapshot->{scores_valid}
+        && ($event_snapshot->{score_invalidation_reason} // '') eq ($reason // 'baseline inputs changed');
     $event_snapshot->{scores_valid}        = 0;
     $event_snapshot->{baseline_changed_at} = localtime()->datetime();
     $event_snapshot->{score_invalidation_reason} = $reason // 'baseline inputs changed';
 
-    # Atomic write-back (single partition). Month history is compact JSON, keys in canonical order.
-    my $json_encoder = JSON->new->canonical;
-    my $tmp_path = "${filepath}.tmp.$$";
-
-    eval {
-        my $json_text = $json_encoder->encode($partition_data);
-        open my $fh, '>:encoding(utf8)', $tmp_path
-            or die "Open temp failed: $!";
-        print {$fh} $json_text or die "Write failed: $!";
-        close $fh or die "Close failed: $!";
-        rename $tmp_path, $filepath
-            or die "Rename failed ($tmp_path → $filepath): $!";
-    };
-    if ($@) {
-        warn "  [WARN] Phase 7: Score invalidation write failed for $month_key: $@\n";
-        unlink $tmp_path if (-f $tmp_path);
-        return;
-    }
+    _write_full_history($system_cache_dir, $partition_data, { $month_key => 'score invalidation' }, $history_lock);
 
     print STDERR "    [!] Scores marked invalid for $event_name / $month_key ($reason)\n";
 }
@@ -29784,21 +29785,12 @@ sub update_monthly_history {
 
     print STDERR "▶ Updating Unified History for system: $system_identifier\n";
 
-    # In-Flight auto-migration to per-month history
-    # We acquire the lock here to perform the check and potential migration atomically.
-    {
-        my ($lock_fh, $lock_path);
-        eval { ($lock_fh, $lock_path) = _acquire_history_lock($system_cache_dir); };
-        if (!$@) {
-            if (-f File::Spec->catfile($system_cache_dir, '.nfit.history.json') &&
-                !-d _get_history_dir($system_cache_dir)) {
-
-                _migrate_history_to_partitioned($system_cache_dir);
-            }
-            close $lock_fh;
-        }
+    # Hold the per-system lock across read, enrichment and publication. Other
+    # managed systems still run independently.
+    my $history_lock = _history_writer_lock($system_cache_dir);
+    if (-f File::Spec->catfile($system_cache_dir, $UNIFIED_HISTORY_FILE)) {
+        _migrate_history_to_partitioned($system_cache_dir, $history_lock);
     }
-    # --------------------------------------------
 
     my $data_cache_file = File::Spec->catfile($system_cache_dir, '.nfit.cache.data');
     my ($cache_start_obj, $cache_end_obj) = _get_cache_date_range($data_cache_file);
@@ -29846,7 +29838,7 @@ sub update_monthly_history {
     }
 
     # --- Step 1: Load existing history ONCE ---
-    my $history_data = read_unified_history($system_cache_dir);
+    my $history_data = read_unified_history($system_cache_dir, $history_lock);
     my @months_to_process;
     # The date basis of the daily series (v10 step 6): new months on operating days; stored recorded-date months the
     # staged data fully covers rewritten once, the others kept as they are.
@@ -29873,11 +29865,17 @@ sub update_monthly_history {
         my $should_process = 0;
         my $migrate = 0;
 
+        # Starting before the warm-up alone says nothing about the right
+        # edge of an older capture. Never shorten a stored month on migration
+        # or when completing provisional days from a rolling stage.
+        my $stored = $history_data->{$month_key};
+        my $covers_stored = _history_covers_stored_span($stored, $effective_start_obj->ymd,
+                                                        $effective_end_obj->ymd, $days_in_period);
         # Logic: Process if new, if data is more complete, OR if forced.
         if (exists $history_data->{$month_key} && ref(_safe_dig($history_data, $month_key, 'MonthlyWorkloadAnalysis')) eq 'HASH'
             && !_history_month_operating($history_data->{$month_key})) {
             # A month on recorded dates (v10 step 6): rewritten once where the staged data fully covers it, else kept.
-            if (_history_month_covered($month_key, $cache_start_obj->epoch)) {
+            if ($covers_stored && _history_month_covered($month_key, $cache_start_obj->epoch)) {
                 print STDERR "  ↳  $month_key is on recorded dates and fully staged: rewritten on operating days\n";
                 ($should_process, $migrate) = (1, 1);
                 push @months_converted, $month_key;
@@ -29895,6 +29893,9 @@ sub update_monthly_history {
             if ($force_flag) {
                 print STDERR "  ↳  Forcing re-processing of $month_key (user request)\n";
                 $should_process = 1;
+            }
+            elsif (!$covers_stored) {
+                print STDERR "  ↳  $month_key staged range does not cover the stored period: kept as stored\n";
             }
             elsif ($days_in_period > $stored_days) {
                  print STDERR "  ↳  Discovered additional data for $month_key ($days_in_period > $stored_days days)\n";
@@ -29974,13 +29975,14 @@ sub update_monthly_history {
         # A month rewritten on operating days keeps its seasonal snapshots (v10 step 6): the check against
         # overwriting forecast enrichment applies to the first month analysed anew.
         my ($first_rebuild) = grep { !$_->{migrate} } @months_to_process;
-        _validate_pre_update_conditions($system_cache_dir, ($first_rebuild ? $first_rebuild->{key} : ''), $force_flag);
+        _validate_pre_update_conditions($system_cache_dir, ($first_rebuild ? $first_rebuild->{key} : ''), $force_flag, $history_data);
     }
-    if (@months_to_process || @physb_months || @missing_physb_months || @pool_months || @$evidence_jobs) {
-        # Create checkpoint backup before any modifications
-        print STDERR "  • Creating pre-tactical checkpoint backup\n";
-        _create_checkpoint_backup($system_cache_dir, 'pre-tactical', 1);
-    }
+    my %dirty;
+    $dirty{$_->{key}} = 'monthly' for @months_to_process;
+    $dirty{$_->{key}} //= 'PhysB' for @physb_months;
+    $dirty{$_} //= 'PhysB unavailable' for @missing_physb_months;
+    $dirty{$_->{key}} //= 'pool or exposure' for @pool_months;
+    $dirty{$_->{month}} //= 'ceiling evidence' for @$evidence_jobs;
 
     # --- Step 3: Execution Stage ---
     if (@months_to_process) {
@@ -30004,51 +30006,23 @@ sub update_monthly_history {
     if (@physb_months) {
         _backfill_physb_history($system_cache_dir, \@physb_months, $history_data, $adaptive_runq_saturation_thresh, $physb);
     }
-    my $pool_months_written = 0;
     if (@pool_months) {
         my @pool_keys     = map { $_->{key} } grep { $_->{pool} } @pool_months;
         my @exposure_keys = map { $_->{key} } grep { $_->{exposure} } @pool_months;
         print STDERR "  ↳  Pool blocks absent or out of date for: " . join(", ", @pool_keys) . "\n" if @pool_keys;
         print STDERR "  ↳  Member exposure blocks absent or out of date for: " . join(", ", @exposure_keys) . "\n" if @exposure_keys;
-        $pool_months_written = _build_pool_history($system_cache_dir, \@pool_months, $history_data, $pool_context, $exposure);
+        _build_pool_history($system_cache_dir, \@pool_months, $history_data, $pool_context, $exposure);
     }
-    my $evidence_written = @$evidence_jobs ? _backfill_ceiling_evidence($system_cache_dir, $evidence_jobs, $history_data, $seasonality_config) : 0;
+    _backfill_ceiling_evidence($system_cache_dir, $evidence_jobs, $history_data, $seasonality_config) if @$evidence_jobs;
     print STDERR "  ↳  --backfill-ceiling-evidence: no stored occurrence near its ceiling can be given ceiling evidence\n"
         if ($backfill_ceiling_evidence_flag && !@$evidence_jobs);
     # The pool's state in the minutes each stored occurrence spent at its ceiling (D-049), where the record holds it.
-    my $pool_state_written = _annotate_occurrence_pool_state($history_data, _exposure_profile_populations());
+    my $pool_state_written = _annotate_occurrence_pool_state($history_data, _exposure_profile_populations(), \%dirty);
     print STDERR "  ↳  Pool state at the ceiling stated for $pool_state_written stored occurrence(s)\n" if $pool_state_written;
 
-    # Track if this was a first run (no pre-existing partitions in the canonical history dir).
-    # _write_full_history dies on failure, so reaching this point confirms a successful write.
-    my $canonical_history_dir = _get_history_dir($system_cache_dir);
-    my $was_first_run = 1;
-    if (-d $canonical_history_dir) {
-        opendir(my $chk_dh, $canonical_history_dir) or die "Cannot open '$canonical_history_dir': $!";
-        $was_first_run = !grep { /^nfit\.hist\.\d{4}-\d{2}\.json$/ } readdir($chk_dh);
-        closedir($chk_dh);
-    }
-
-    # --- Phase 3: Enrich with Growth Rationale from L2 Cache ---
-    my $was_enriched = _enrich_history_with_growth_rationale($system_cache_dir, $history_data);
-
-    # --- Step 4: Final Write ---
-    # The history file is written only ONCE at the end if any changes were made.
-    if (@months_to_process || @physb_months || @missing_physb_months || $pool_months_written || $was_enriched || $evidence_written
-        || $pool_state_written) {
-        print "  ↳  Finalising updates to history cache.\n";
-
-        _write_full_history($system_cache_dir, $history_data);
-        print "  ✓ History cache successfully updated.\n";
-
-        # If this was the first run, create a post-write backup to protect the newly created file
-        if ($was_first_run) {
-            print "\n--- Creating Post-Initial-Write Backup ---\n";
-            _create_checkpoint_backup($system_cache_dir, 'post-initial-write', 1);
-        }
-    } else {
-        print "  ✓ History cache is already up to date.\n";
-    }
+    _enrich_history_with_growth_rationale($system_cache_dir, $history_data, \%dirty);
+    my $changed = _write_full_history($system_cache_dir, $history_data, \%dirty, $history_lock);
+    print $changed ? "  ✓ History cache successfully updated.\n" : "  ✓ History cache is already up to date.\n";
 }
 
 # ==============================================================================
@@ -30192,16 +30166,15 @@ sub _generate_monthly_and_seasonal_history {
         }
 
         # A month rewritten on operating days (v10 step 6) keeps every other product as stored: its seasonal snapshots
-        # (their fingerprints decide whether a reader rebuilds or withholds them) and any other block. It is written
-        # at once, so that an interrupted update resumes with the next month.
+        # (their fingerprints decide whether a reader rebuilds or withholds them) and any other block.
+        # Publish after the remaining products are ready, once per month.
         if ($migrate) {
             foreach my $block (grep { !exists $history_data_href->{$month_key}{$_} } keys %$previous_month) {
                 $history_data_href->{$month_key}{$block} = $previous_month->{$block};
             }
             my $metadata = $history_data_href->{$month_key}{Metadata};
             $metadata->{$_} = $previous_metadata->{$_} for grep { !exists $metadata->{$_} } keys %$previous_metadata;
-            _write_full_history($system_cache_dir, $history_data_href, [ $month_key ]);
-            print STDERR "  ✓ $month_key rewritten on operating days ($HISTORY_DATE_BASIS_MIGRATION)\n";
+            print STDERR "  ✓ $month_key prepared on operating days ($HISTORY_DATE_BASIS_MIGRATION)\n";
             next;
         }
 
@@ -30586,7 +30559,7 @@ sub _backfill_ceiling_evidence
 # ==============================================================================
 sub _annotate_occurrence_pool_state
 {
-    my ($history_href, $population_of) = @_;
+    my ($history_href, $population_of, $dirty) = @_;
     my $written = 0;
     my @months = sort grep { /^\d{4}-\d{2}$/ && ref($history_href->{$_}) eq 'HASH' } keys %{ $history_href // {} };
     foreach my $month (@months)
@@ -30619,6 +30592,7 @@ sub _annotate_occurrence_pool_state
                              && $read->{dayRecords}{evaluated} == $covered && $read->{days}{withHistory} == $covered);
                 my $minutes = _at_ceiling_minutes(\@pairs, $vm, $population, $start, $to);
                 next if ($minutes->{monthsNotKept});
+                $dirty->{$month} //= 'pool state' if $dirty;
                 $evidence->{pool_minutes} = { map { ($_ => 0 + $minutes->{$_}) } @AT_CEILING_STATES };
                 $written++;
             }
@@ -30807,133 +30781,196 @@ sub _validate_history_structure {
 }
 
 # ==============================================================================
-# SUBROUTINE: _write_full_history (Partition Aware)
-# PURPOSE:    Writes the in-memory history hash to the partitioned directory structure.
-#             Creates the directory if missing. Enforces Global Lock.
-#             Includes structural validation before writing to prevent corruption.
-#             Refactored to use the standardised _acquire_history_lock for safety.
-# ARGUMENTS:
-#   1. $system_cache_dir (string): The path to a system's cache directory.
-#   2. $history_data_href (hash ref): The complete history data structure.
-# RETURNS:
-#   - None
-# ==============================================================================
-sub _write_full_history {
-    my ($system_cache_dir, $history_data_href, $only_months_aref) = @_;   # optionally only these months (v10 step 6)
-    my %only = map { $_ => 1 } @{ $only_months_aref // [] };
-
-    # 1. Validation
-    # ======================================================================
-    # CRITICAL SAFETY CHECK: Validate structure before writing
-    # ======================================================================
-    # This validation prevents corrupted or incomplete data from being
-    # persisted to disk. It's better to fail fast with a clear error
-    # than to write broken data that silently breaks downstream consumers.
-    # ======================================================================
-    eval { _validate_history_structure($history_data_href); };
-    if ($@) {
-        die "FATAL: Aborting history write due to validation failure:\n$@";
-    }
-
-    _add_lightweight_metadata($history_data_href, 'nfit-profile');
-
-    # 2. Global Lock Acquisition
-    my ($lock_fh, $lock_path);
-    eval { ($lock_fh, $lock_path) = _acquire_history_lock($system_cache_dir); };
-    if ($@) { die "FATAL: Could not acquire global history lock: $@"; }
-
-    # 3. Directory Setup
-    my $partition_dir = _get_history_dir($system_cache_dir);
-    unless (-d $partition_dir) {
-        make_path($partition_dir) or die "FATAL: Cannot create history directory: $!";
-    }
-
-    # 4. Write Partitions
-    # Month history is compact JSON with keys in canonical order: the same content and numbers as the
-    # indented form at about a quarter of the size (a reading is one short array, not five lines). A
-    # partition takes this form when it is next written; nothing is rewritten for the format alone.
-    my $json_encoder = JSON->new->canonical;
-    my $write_errors = 0;
-
-    # Sort to give deterministic write order (helps logs/debugging)
-    foreach my $month_key (sort keys %$history_data_href) {
-
-        # Skip metadata/non-month keys if any creep in
-        next unless $month_key =~ /^\d{4}-\d{2}$/;
-        next if (%only && !$only{$month_key});
-
-        my $filename = "nfit.hist.${month_key}.json";
-        my $filepath = File::Spec->catfile($partition_dir, $filename);
-
-        # Wrap in month key for consistency
-        my $payload = { $month_key => $history_data_href->{$month_key} };
-
-        my $json_text;
-        my $tmp_path = "${filepath}.tmp.$$";
-        my $bak_path = "${filepath}.bak";
-
-        eval {
-            # Encode FIRST (prevents truncation if encode dies)
-            $json_text = $json_encoder->encode($payload);
-
-            # Write to temp file in same directory
-            open my $fh, '>:encoding(utf8)', $tmp_path
-                or die "Open temp failed ($tmp_path): $!";
-
-            print {$fh} $json_text
-                or die "Write temp failed ($tmp_path): $!";
-
-            close $fh
-                or die "Close temp failed ($tmp_path): $!";
-
-            # Optional: keep last-good backup (best-effort)
-            if (-f $filepath) {
-                # If a prior .bak exists, rotate it away to avoid rename failure
-                unlink $bak_path if -f $bak_path;
-                rename($filepath, $bak_path)
-                    or die "Backup rename failed ($filepath -> $bak_path): $!";
-            }
-
-            # Atomic replace
-            rename($tmp_path, $filepath)
-                or die "Atomic rename failed ($tmp_path -> $filepath): $!";
-
-            1;
-        } or do {
-            my $err = $@ || 'unknown error';
-
-            # Cleanup temp file if it exists
-            unlink $tmp_path if -f $tmp_path;
-
-            # If we created/rotated a backup but failed before final rename,
-            # try to restore the backup best-effort (avoid leaving file missing)
-            if (!-f $filepath && -f $bak_path) {
-                rename($bak_path, $filepath);  # best-effort; do not die here
-            }
-
-            warn "Error writing partition $filename: $err";
-            $write_errors++;
-        };
-    }
-
-    # 5. Legacy Cleanup (only if ALL partitions succeeded)
-    # If we successfully wrote partitions, we ensure no stale monolith exists
-    # to confuse readers, though _migrate should have handled this.
-    my $legacy_file = File::Spec->catfile($system_cache_dir, $UNIFIED_HISTORY_FILE);
-    if (-f $legacy_file && !$write_errors && !%only) {
-        rename($legacy_file, $legacy_file . ".migrated");
-    }
-
-    close $lock_fh;
-
-    if ($write_errors) {
-        die "FATAL: Errors occurred writing history partitions. Existing history was preserved. Check logs.";
-    }
-
-    return 1;
+# History files are immutable once published. Keep the previous inodes by
+# linking them before replacement (copy and verify if links are unavailable).
+# All paths stay on the history filesystem, even when history/ is a symlink.
+# Only a transaction in pending/ may have touched live files. A crash before
+# that rename leaves disposable preparation work. After commit, last/ is the
+# single retained rollback generation. No cache files enter the checkpoint.
+sub _history_sha {
+    my ($path) = @_;
+    require Digest::SHA;
+    open my $fh, '<:raw', $path or die "Cannot read $path: $!";
+    my $hash = Digest::SHA->new(256)->addfile($fh)->hexdigest;
+    close $fh or die "Cannot close $path: $!";
+    return $hash;
 }
 
-# ==============================================================================
+sub _history_bytes {
+    my ($path, $bytes) = @_;
+    sysopen(my $fh, $path, O_WRONLY | O_CREAT | O_EXCL, 0600) or die "Cannot create $path: $!";
+    binmode $fh;
+    print {$fh} $bytes or die "Cannot write $path: $!";
+    $fh->flush && $fh->sync or die "Cannot flush $path: $!";
+    close $fh or die "Cannot close $path: $!";
+}
+
+sub _history_keep {
+    my ($src, $dest, $expected) = @_;
+    require File::Copy;
+    unless (link($src, $dest)) {
+        die "Checkpoint already exists: $dest" if -e $dest || -l $dest;
+        File::Copy::copy($src, $dest) or die "Cannot copy $src: $!";
+    }
+    die "History checkpoint verification failed: $dest" unless _history_sha($dest) eq $expected;
+}
+
+sub _history_remove {
+    my ($dir) = @_;
+    return unless -d $dir;
+    die "Refusing linked checkpoint $dir" if -l $dir;
+    remove_tree($dir, {error => \my $errors});
+    die "Cannot remove checkpoint $dir" if @$errors || -d $dir;
+}
+
+sub _history_rename {
+    my ($from, $to) = @_;
+    rename $from, $to or die "Cannot rename $from to $to: $!";
+}
+
+# Called with the same per-system lock used by nfit-forecast. Recovery itself
+# is restartable. Never overwrite a file edited outside this transaction.
+sub _recover_history {
+    my ($dir) = @_;
+    my $root = "$dir/.nfit-rollback";
+    die "Refusing linked checkpoint root" if -l $root;
+    return unless -d $root;
+    my $pending = "$root/pending";
+    for my $name (qw(pending work last retired)) {
+        die "Refusing linked checkpoint $name" if -l "$root/$name";
+    }
+    if (-d $pending) {
+        open my $fh, '<:raw', "$pending/manifest.json" or die "Missing history journal: $!";
+        my $jobs = JSON->new->decode(do {local $/; <$fh>});
+        close $fh;
+        die "Invalid history journal" unless ref($jobs) eq 'HASH' && keys %$jobs;
+        my @restore;
+        for my $file (sort keys %$jobs) {
+            die "Invalid history journal entry" unless $file =~ /\Anfit\.hist\.\d{4}-\d{2}\.json\z/;
+            my ($old, $new) = @{$jobs->{$file}}{qw(before after)};
+            die "Invalid journal checksum" unless ($new // '') =~ /\A[a-f0-9]{64}\z/
+                && exists $jobs->{$file}{before} && (!defined $old || $old =~ /\A[a-f0-9]{64}\z/);
+            my $path = "$dir/$file";
+            die "Refusing linked partition $path" if -l $path;
+            my $now = -f $path ? _history_sha($path) : '';
+            next if $now eq ($old // '');
+            die "History changed during recovery: $file" if $now ne $new;
+            die "Invalid rollback copy: $file" if defined $old && _history_sha("$pending/$file") ne $old;
+            push @restore, $file;
+        }
+        for my $file (@restore) {
+            my $old = $jobs->{$file}{before};
+            if (defined $old) {
+                my $tmp = "$pending/restore";
+                unlink($tmp) or die "Cannot clear restore file: $!" if -e $tmp;
+                _history_keep("$pending/$file", $tmp, $old);
+                _history_rename($tmp, "$dir/$file");
+            } else {
+                unlink "$dir/$file" or die "Cannot undo new month $file: $!";
+            }
+        }
+        _history_rename($pending, "$root/work");
+        warn "Recovered interrupted history update (" . scalar(@restore) . " partition(s) restored)\n";
+    }
+    _history_remove("$root/work");
+    if (-d "$root/retired") {
+        if (-d "$root/last") { _history_remove("$root/retired"); }
+        else { _history_rename("$root/retired", "$root/last"); }
+    }
+}
+
+sub _history_writer_lock {
+    my ($cache) = @_;
+    my ($lock) = _acquire_history_lock($cache);
+    _recover_history(_get_history_dir($cache));
+    return $lock;
+}
+
+# Only publication stamps are volatile. Keep data end, definitions, coverage,
+# staleness markers, JSON number types and all other provenance significant.
+sub _history_content {
+    my ($json, $month) = @_;
+    my %copy = %$month;
+    delete $copy{_metadata};
+    if (ref($copy{Metadata}) eq 'HASH') {
+        $copy{Metadata} = { %{$copy{Metadata}} };
+        delete $copy{Metadata}{LastUpdated};
+    }
+    return $json->encode(\%copy);
+}
+
+# Callers hold the lock from the read through publication. An explicit set of
+# producers prevents an enrichment of one month from rewriting the estate.
+sub _write_full_history {
+    my ($cache, $history, $dirty, $lock) = @_;
+    die "History write requires the system lock and month list" unless $lock && defined fileno($lock) && ref($dirty) eq 'HASH';
+    my $dir = _get_history_dir($cache);
+    my $root = "$dir/.nfit-rollback";
+    my $work = "$root/work";
+    my $pending = "$root/pending";
+    my $json = JSON->new->canonical->utf8;
+    my %jobs;
+    require Digest::SHA;
+    eval {
+        for my $month (sort keys %$dirty) {
+            die "Invalid history month" unless $month =~ /\A\d{4}-(?:0[1-9]|1[0-2])\z/;
+            my $row = $history->{$month};
+            _validate_history_structure({$month => $row});
+            my $file = "nfit.hist.$month.json";
+            my $path = "$dir/$file";
+            die "Refusing linked partition $file" if -l $path;
+            my $before;
+            if (-e $path) {
+                open my $in, '<:raw', $path or die "Cannot open $file: $!";
+                my $bytes = do { local $/; <$in> };
+                close $in or die "Cannot close $file: $!";
+                my $old = $json->decode($bytes);
+                die "Invalid history envelope $file" unless ref($old) eq 'HASH' && keys(%$old) == 1 && ref($old->{$month}) eq 'HASH';
+                next if _history_content($json, $old->{$month}) eq _history_content($json, $row);
+                $before = Digest::SHA::sha256_hex($bytes);
+            }
+            make_path($work, {mode => 0700}) unless -d $work;
+            _history_keep($path, "$work/$file", $before) if defined $before;
+            _add_lightweight_metadata({$month => $row}, 'nfit-profile');
+            my $data = $json->encode({$month => $row});
+            my $tmp = "$work/$file.new";
+            _history_bytes($tmp, $data);
+            if (defined $before) {
+                my @mode = stat($path);
+                die "Cannot read permissions for $file" unless @mode;
+                chmod($mode[2] & 0777, $tmp) or die "Cannot preserve permissions for $file: $!";
+            }
+            my $after = Digest::SHA::sha256_hex($data);
+            die "Failed to verify $file" unless _history_sha($tmp) eq $after;
+            # A wholly new month has no prior version. Keep a verified link
+            # to its initial contents instead of an empty first checkpoint.
+            _history_keep($tmp, "$work/$file", $after) unless defined $before;
+            $jobs{$file} = {before => $before, after => $after, reason => $dirty->{$month}};
+        }
+        if (keys %jobs) {
+            my $manifest = $json->encode(\%jobs);
+            _history_bytes("$work/manifest.json", $manifest);
+            die "Cannot verify history journal" unless _history_sha("$work/manifest.json") eq Digest::SHA::sha256_hex($manifest);
+            _history_rename($work, $pending);
+            for my $file (sort keys %jobs) {
+                _history_rename("$pending/$file.new", "$dir/$file");
+                die "History read-back failed: $file" unless _history_sha("$dir/$file") eq $jobs{$file}{after};
+            }
+            _history_rename("$root/last", "$root/retired") if -d "$root/last";
+            _history_rename($pending, "$root/last");
+        }
+        1;
+    } or do {
+        my $error = $@ || 'History publication failed';
+        _recover_history($dir);
+        die $error;
+    };
+    _history_remove("$root/retired") if -d "$root/retired";
+    print STDERR "  History partitions replaced or added: " . scalar(keys %jobs)
+        . join('', map { " $_ ($jobs{$_}{reason})" } sort keys %jobs) . "\n";
+    return scalar keys %jobs;
+}
+
 # HISTORY BASED BASELINING — PHASE 1: Date-Set Merge Primitives
 # ==============================================================================
 # These foundational functions implement correct, date-set-based update
@@ -31185,7 +31222,19 @@ sub _history_local_midnight
     return $local;
 }
 
-# Whether the staged data fully covers a month for a rewrite on operating days: it holds the 24-hour warm-up before
+# Only a measurement with a stored analysis has a span to preserve. Older
+# histories may know the day count but lack one or both boundary dates.
+sub _history_covers_stored_span {
+    my ($month, $from, $to, $days) = @_;
+    return 1 unless ref($month) eq 'HASH' && ref($month->{MonthlyWorkloadAnalysis}) eq 'HASH';
+    my $meta = $month->{Metadata} // {};
+    return 0 if ($meta->{ProcessedDays} // 0) > $days;
+    return 0 if ($meta->{ProcessedStartDate} // '') =~ /^(\d{4}-\d{2}-\d{2})/ && $from gt $1;
+    return 0 if ($meta->{ProcessedEndDate} // '') =~ /^(\d{4}-\d{2}-\d{2})/ && $to lt $1;
+    return 1;
+}
+
+# In addition to the stored range, require the 24-hour warm-up before
 # local 00:00 of the month's first day. A month the data ends inside is in progress: rewritten through its latest
 # closed day, its open day provisional.
 sub _history_month_covered
@@ -32933,189 +32982,6 @@ sub _migrate_history_to_canonical {
 }
 
 # ==============================================================================
-# SUBROUTINE: _create_checkpoint_backup (Directory Aware & Compressed)
-# PURPOSE:    Creates an atomic, compressed snapshot of the history.
-#             Handles both Legacy (File) and Modern (Directory) structures.
-#             Uses Archive::Tar for cross-platform (AIX/Linux) compatibility.
-# ARGUMENTS:
-#   1. $system_cache_dir: Path to the staging cache
-#   2. $checkpoint_type:  Label for the backup (e.g., 'pre-tactical')
-#   3. $include_l2_cache: Boolean, whether to include L2 results
-# RETURNS:
-#   Path to the created backup file, or undef on failure.
-# ==============================================================================
-sub _create_checkpoint_backup {
-    my ($system_cache_dir, $checkpoint_type, $include_l2_cache) = @_;
-
-    # Derive serial number and paths
-    my $serial = basename($system_cache_dir);
-    my $root_dir = dirname(dirname($system_cache_dir));
-    my $backup_root = File::Spec->catfile($root_dir, 'backups', $serial);
-
-    make_path($backup_root) unless -d $backup_root;
-
-    my $timestamp = localtime->strftime('%Y%m%d_%H%M%S');
-
-    # Identify the source - canonical history dir takes precedence over legacy monolith
-    my $history_dir_source  = _get_history_dir($system_cache_dir);
-    my $history_file_source = File::Spec->catfile($system_cache_dir, '.nfit.history.json');
-
-    my $source_path;
-    my $is_directory = 0;
-
-    if (-d $history_dir_source) {
-        $source_path = $history_dir_source;
-        $is_directory = 1;
-    } elsif (-f $history_file_source) {
-        $source_path = $history_file_source;
-        $is_directory = 0;
-    } else {
-        print "  - No existing history found to backup (First Run)\n";
-        return undef;
-    }
-
-    # Generate unique backup filename (.tar.gz for dirs, .json.gz for files)
-    my $extension = $is_directory ? "tar.gz" : "json.gz";
-    my $backup_target = _get_next_available_filename(
-        $backup_root,
-        ".nfit.history.${timestamp}",
-        $extension
-    );
-
-    # Perform the Backup
-    print "  • Creating compressed checkpoint (${checkpoint_type})\n";
-
-    eval {
-        if ($is_directory) {
-            # Create a compressed tarball of the directory contents
-            my $tar = Archive::Tar->new;
-
-            # We cd into the directory to keep paths relative inside the tar
-            my $cwd = Cwd::getcwd();
-            chdir(dirname($source_path));
-
-            # Add the folder (e.g., .nfit.history)
-            # This recursively adds contents
-            $tar->add_files(basename($source_path));
-
-            # Write compressed file
-            $tar->write($backup_target, COMPRESS_GZIP);
-
-            chdir($cwd); # Restore PWD
-        } else {
-            # Gzip the single legacy file
-            # We use IO::Zlib or just simple system gzip if we want to be lazy,
-            # but let's stick to Perl for safety.
-            # Actually, for a single file, copying then gzipping is safest
-            # to avoid race conditions reading the source.
-
-            require File::Copy;
-            # Copy to .tmp first
-            my $tmp_target = "$backup_target.tmp";
-            File::Copy::copy($source_path, $tmp_target) or die "Copy failed: $!";
-
-            # Compress in place
-            system("gzip -f \"$tmp_target\""); # Standard on AIX/Linux
-            rename("$tmp_target.gz", $backup_target);
-        }
-        print "  ✓ Created: " . basename($backup_target) . "\n";
-    };
-
-    if ($@) {
-        warn "  [WARN] Could not create backup at '$backup_target': $@";
-        return undef;
-    }
-
-    # Backup L2 Cache (Standard Copy - these are transient/rebuildable)
-    if ($include_l2_cache) {
-        foreach my $cache_file ('.nfit.cache.results', '.nfit.cache.manifest') {
-            my $source = File::Spec->catfile($system_cache_dir, $cache_file);
-            next unless -f $source;
-
-            # We don't compress L2 cache backups to keep this step fast,
-            # as these files are smaller than history.
-            my $ext = ($cache_file =~ /\.(\w+)$/) ? $1 : '';
-            my $cache_backup = _get_next_available_filename($backup_root, "${cache_file}.${timestamp}", $ext);
-
-            require File::Copy;
-            File::Copy::copy($source, $cache_backup) or warn "Could not backup $cache_file: $!";
-        }
-    }
-
-    _prune_old_backups($backup_root, 24);
-    return $backup_target;
-}
-
-# ==============================================================================
-# SUBROUTINE: _get_next_available_filename
-# PURPOSE:    Generates a unique filename using rolling numbering (001, 002, etc.)
-#             to prevent collisions, similar to CSV output collision prevention.
-# ARGUMENTS:
-#   1. $dir (string): Directory where file will be created
-#   2. $base_name (string): Base filename without extension
-#   3. $extension (string): File extension (without leading dot)
-# RETURNS:
-#   - Full path to available filename
-# ==============================================================================
-sub _get_next_available_filename {
-    my ($dir, $base_name, $extension) = @_;
-
-    my $counter = 1;
-    my $candidate;
-
-    do {
-        my $suffix = sprintf(".%03d", $counter);
-        if ($extension) {
-            $candidate = File::Spec->catfile($dir, "${base_name}${suffix}.${extension}");
-        } else {
-            $candidate = File::Spec->catfile($dir, "${base_name}${suffix}");
-        }
-        $counter++;
-    } while (-e $candidate && $counter < 1000); # Safety limit
-
-    die "Could not generate unique filename after 999 attempts" if $counter >= 1000;
-
-    return $candidate;
-}
-
-# ==============================================================================
-# SUBROUTINE: _prune_old_backups
-# PURPOSE:    Removes old backup files to prevent unbounded disk usage.
-#             Keeps the N most recent backup files based on modification time.
-# ARGUMENTS:
-#   1. $backup_dir (string): Directory containing backups
-#   2. $keep_count (integer): Number of recent backups to retain
-# RETURNS:
-#   - None
-# ==============================================================================
-sub _prune_old_backups {
-    my ($backup_dir, $keep_count) = @_;
-
-    opendir(my $dh, $backup_dir) or return;
-    my @backups = grep { /^\.nfit\.history\.\d{8}_\d{6}\.\d{3}\.json$/ }
-                  readdir($dh);
-    closedir($dh);
-
-    return if @backups <= $keep_count;
-
-    # Sort by modification time (oldest first)
-    my @sorted = map { $_->[0] }
-                 sort { $a->[1] <=> $b->[1] }
-                 map {
-                     my $path = File::Spec->catfile($backup_dir, $_);
-                     [$_, (stat($path))[9]]
-                 } @backups;
-
-    # Remove oldest files beyond keep_count
-    my $remove_count = @sorted - $keep_count;
-    for (my $i = 0; $i < $remove_count; $i++) {
-        my $old_file = File::Spec->catfile($backup_dir, $sorted[$i]);
-        unlink $old_file or warn "Could not remove old backup $old_file: $!";
-        print "  - Pruned old backup: " . basename($old_file) . "\n";
-    }
-}
-
-# ==============================================================================
 # SUBROUTINE: _validate_pre_update_conditions
 # PURPOSE:    Enforces strict pre-conditions before allowing --update-history to
 #             proceed. Ensures both decay models have been executed for complete
@@ -33128,7 +32994,7 @@ sub _prune_old_backups {
 #   - Dies with error message if validation fails (unless --force specified)
 # ==============================================================================
 sub _validate_pre_update_conditions {
-    my ($system_cache_dir, $month_key, $force_flag) = @_;
+    my ($system_cache_dir, $month_key, $force_flag, $history_data) = @_;
 
     print "\n--- Pre-Update Validation ---\n";
 
@@ -33199,8 +33065,7 @@ sub _validate_pre_update_conditions {
         }
     }
 
-    # Check 2: Prevent overwriting already-enriched months
-    my $history_data = read_unified_history($system_cache_dir);
+    # Check 2: Reuse the locked snapshot instead of loading the entire history twice.
 
     if (exists $history_data->{$month_key}) {
         if (exists $history_data->{$month_key}{SeasonalEventSnapshots}) {
@@ -33215,7 +33080,7 @@ sub _validate_pre_update_conditions {
                         die "FATAL: Month $month_key already contains forecast enrichment.\n" .
                             "Re-running tactical analysis would corrupt forecast consistency.\n" .
                             "If intentional, use --force to override.\n" .
-                            "Consider restoring from ROOT/backups/<serial>/ if this is an error.\n";
+                            "Check the last history rollback manifest and site backups if this is an error.\n";
                     }
                     last;
                 }
@@ -33245,7 +33110,7 @@ sub _add_lightweight_metadata {
             last_updated => scalar(localtime->strftime('%Y-%m-%dT%H:%M:%S%z')),
             updated_by => $updated_by,
             toolkit_version => $VERSION,
-            backup_recommendation => "Restore from ROOT/backups/<serial>/ if corruption suspected"
+            backup_recommendation => "Check history/<serial>/.nfit-rollback/last/manifest.json before restoring changed months"
         };
     }
 }
@@ -33260,7 +33125,7 @@ sub _add_lightweight_metadata {
 #             on unchanged inputs writes nothing (v10 D-050).
 # ==============================================================================
 sub _enrich_history_with_growth_rationale {
-    my ($system_cache_dir, $history_data) = @_;
+    my ($system_cache_dir, $history_data, $dirty) = @_;
 
     print "\n--- Phase 3: Enriching History with Growth Rationale from L2 Cache ---\n";
 
@@ -33279,7 +33144,7 @@ sub _enrich_history_with_growth_rationale {
         close $fh;
         JSON->new->allow_nonref->decode($json_text);
     };
-    if ($@ || !ref($l2_cache_data) eq 'HASH') {
+    if ($@ || ref($l2_cache_data) ne 'HASH') {
         warn "  [WARN] Unable to decode results cache ($l2_cache_file). Enrichment cannot proceed.\n";
         return 0; # Return false (was not modified)
     }
@@ -33384,20 +33249,13 @@ sub _enrich_history_with_growth_rationale {
             }
         }
         $written{months}++ if $month_written;
+        $dirty->{$month_key} //= 'growth' if $dirty && $month_written;
     }
     printf "  - INFO: Growth rationale: %d block(s) in %d month(s) written from the analysis of that month; "
          . "%d analyses spanning months and %d without daily dates written nowhere.\n",
            $written{blocks}, $written{months}, $skipped{spanning}, $skipped{undated};
 
-    # --- Step 4: Write back to the history file ONLY if it was modified ---
-    if ($was_modified) {
-        print "  - INFO: Found new/updated growth rationale data in L2 cache. Updating history file...\n";
-        _write_full_history($system_cache_dir, $history_data);
-    } else {
-        print "  - INFO: No new growth rationale data found in L2 cache. History is up to date.\n";
-    }
-
-    # Return the modification status to the caller
+    # The caller publishes all changed products together.
     return $was_modified;
 }
 
@@ -43298,7 +43156,7 @@ sub _acquire_history_lock {
 #             and renaming the legacy file only upon success.
 # ==============================================================================
 sub _migrate_history_to_partitioned {
-    my ($system_cache_dir) = @_;
+    my ($system_cache_dir, $lock) = @_;
 
     my $legacy_file = File::Spec->catfile($system_cache_dir, '.nfit.history.json');
     my $partition_dir = _get_history_dir($system_cache_dir);
@@ -43316,28 +43174,14 @@ sub _migrate_history_to_partitioned {
     };
     my $data = JSON->new->decode($json_text);
 
-    # 2. Create Directory
-    unless (-d $partition_dir) {
-        make_path($partition_dir) or die "FATAL: Cannot create history partition directory: $!";
-    }
-
-    # 3. Write Partition Files (compact JSON, as the history writer)
-    my $json_encoder = JSON->new->canonical;
-
-    foreach my $month_key (keys %$data) {
-        # We wrap the data in the month key to maintain the exact structure
-        # { "YYYY-MM": { ... } } inside the file. This simplifies stitching.
-        my $month_payload = { $month_key => $data->{$month_key} };
-
-        # Naming Convention: nfit.hist.YYYY-MM.json
-        my $filename = "nfit.hist.${month_key}.json";
-        my $filepath = File::Spec->catfile($partition_dir, $filename);
-
-        open my $fh, '>:encoding(utf8)', $filepath
-            or die "FATAL: Cannot write partition file $filename: $!";
-        print $fh $json_encoder->encode($month_payload);
-        close $fh;
-    }
+    # Do not silently overwrite an independent set of canonical partitions.
+    opendir my $dh, $partition_dir or die "Cannot inspect $partition_dir: $!";
+    my @existing = grep { /^nfit[.]hist[.]\d{4}-\d{2}[.]json$/ } readdir $dh;
+    closedir $dh;
+    die "Both legacy and partitioned history exist. Reconcile before migration.\n" if @existing;
+    die "Invalid legacy history" unless ref($data) eq 'HASH' && keys %$data;
+    die "Legacy migration backup exists" if -e "$legacy_file.migrated";
+    _write_full_history($system_cache_dir, $data, {map { $_ => 'legacy' } keys %$data}, $lock);
 
     # 4. Rename Legacy File (The "Commit" operation)
     my $migrated_name = $legacy_file . ".migrated";

@@ -46,8 +46,9 @@ class LocalHoursProfileTest(unittest.TestCase):
             os.makedirs(os.path.join(root, d), exist_ok=True)
         shutil.copy(PROFILE, os.path.join(root, 'nfit-profile'))
         shutil.copy(ENGINE, os.path.join(root, 'nfit'))
-        for f in ('nfit.profiles.cfg', 'nfit.seasonality.cfg'):
-            shutil.copy(os.path.join(REPO, 'etc', f), os.path.join(root, 'etc', f))
+        shutil.copy(os.path.join(REPO, 'etc', 'nfit.profiles.cfg'), os.path.join(root, 'etc'))
+        # This clock test has no seasonal events and needs no site calendar.
+        open(os.path.join(root, 'etc', 'nfit.seasonality.cfg'), 'w').close()
         if vms_cfg is not None:
             with open(os.path.join(root, 'etc', 'nfit.vms.cfg'), 'w') as fh:
                 fh.write(vms_cfg)

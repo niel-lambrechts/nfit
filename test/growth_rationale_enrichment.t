@@ -48,7 +48,7 @@ $cache{k4} = [ { vmName => 'vmA', analysisType => 'windowed_decay_aggregated',
 
 sub run_once
 {
-    my ($order, $history) = @_;
+    my ($order, $history, $dirty) = @_;
     my $dir = tempdir(CLEANUP => 1);
     my $text = '{' . join(',', map { JSON->new->canonical->encode($_) . ':' . JSON->new->canonical->encode($cache{$_}) } @$order) . '}';
     open my $out, '>', File::Spec->catfile($dir, '.nfit.cache.results') or die $!;
@@ -56,13 +56,16 @@ sub run_once
     close $out;
     local *STDOUT;
     open STDOUT, '>', File::Spec->devnull;
-    return UUT::_enrich_history_with_growth_rationale($dir, $history);
+    return UUT::_enrich_history_with_growth_rationale($dir, $history, $dirty);
 }
 my $history = sub { return { '2026-08' => { MonthlyWorkloadAnalysis => { vmA => { growthRationale => { P => { windowed_decay => { sen_slope => 'old' } } } } } },
                              '2026-09' => { MonthlyWorkloadAnalysis => { vmA => {} } } } };
 
+my %dirty;
 my $h1 = $history->();
-is(run_once([qw(k1 k2 k3 k4)], $h1), 1, 'September written');
+is(run_once([qw(k1 k2 k3 k4)], $h1, \%dirty), 1, 'September written');
+is_deeply(\%dirty, {'2026-09' => 'growth'}, 'only September needs publication');
+is($UUT::WRITES, 0, 'enrichment does not publish an intermediate result');
 is_deeply($h1->{'2026-09'}{MonthlyWorkloadAnalysis}{vmA}{growthRationale}{P}{windowed_decay}, { sen_slope => 0.01 },
           "September takes the month's own analysis: the latest end, then the earliest start");
 is_deeply($h1->{'2026-09'}{MonthlyWorkloadAnalysis}{vmA}{TacticalValues}{P}{windowed_decay}, { BaseValue => 1.5, FinalValue => 1.6 },

@@ -159,6 +159,49 @@ class HistoryOperatingDaysTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.base, ignore_errors=True)
 
+    def test_a_short_replay_cannot_shorten_a_stored_legacy_month(self):
+        root = make_root(self.base, 'short-replay', keep=lambda ts: ts < '2026-10-15 14:33')
+        key = '2026-10'
+        stored = as_legacy(self.fresh_months[key])
+        write_month(root, key, stored)
+        self.assertIn('2026-10 is on recorded dates and not fully staged', update(root))
+        kept = months(root)[key]
+        self.assertEqual(kept['Metadata']['ProcessedDays'], 31)
+        self.assertEqual(kept['Metadata']['ProcessedEndDate'], '2026-10-31')
+        self.assertNotIn('DateBasisMigration', kept['Metadata'])
+        self.assertEqual(daily(kept), daily(stored))
+
+    def test_growth_only_publication_is_selective_and_repeatable(self):
+        root = make_root(self.base, 'growth-only')
+        for month, data in self.fresh_months.items():
+            write_month(root, month, data)
+        cache = os.path.join(root, 'stage', 'SYN0001', '.nfit.cache.results')
+        change = {'DailySeries': {'2026-10-15': 2.0}, 'BaseValue': 2.0, 'FinalValue': 2.1,
+                  'growthRationale': {'sen_slope': 0.12345}}
+        with open(cache, 'w') as fh:
+            json.dump(dict(L2, growth=[{'vmName': 'SYNTH_A', 'analysisType': 'windowed_decay_aggregated',
+                                        'metrics': {'physc': {'G1-99W5': change}}}]), fh)
+
+        def state():
+            return {os.path.basename(path): (os.stat(path).st_ino, os.stat(path).st_mtime_ns, digest)
+                    for path, digest in digests(root).items()}
+
+        old = state()
+        log = update(root)
+        new = state()
+        target = 'nfit.hist.2026-10.json'
+        self.assertEqual([name for name in new if old[name] != new[name]], [target])
+        self.assertIn('History partitions replaced or added: 1 ' + target + ' (growth)', log)
+        self.assertEqual(log.count('History partitions replaced or added:'), 1)
+        rollback = os.path.join(root, 'history', 'SYN0001', '.nfit-rollback', 'last')
+        self.assertEqual(sorted(os.listdir(rollback)), ['manifest.json', target])
+        with open(os.path.join(rollback, target), 'rb') as fh:
+            self.assertEqual(hashlib.md5(fh.read()).hexdigest(), old[target][2])
+        self.assertIn('History partitions replaced or added: 0', update(root))
+        self.assertEqual(new, state())
+        self.assertFalse(os.path.isdir(os.path.join(root, 'backups')) and
+                         glob.glob(os.path.join(root, 'backups', '*', '.nfit*')))
+
     def test_a_fresh_build_is_on_operating_days(self):
         for key, month in self.fresh_months.items():
             self.assertEqual(month['Metadata']['DateBasis'], 'operating:' + ZONE)

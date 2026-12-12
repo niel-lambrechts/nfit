@@ -103,6 +103,20 @@ class RunnerHistoryTests(unittest.TestCase):
         with open(self.cycle + '.logs/failed.txt') as fh:
             self.assertIn('B: history-windowed failed', fh.read())
 
+    def test_config_reaches_the_history_update(self):
+        # The history update reads the VM configuration as the analyses do (config-all.csv warning, 11 Dec).
+        config = os.path.join(self.tmp, 'config-all.csv')
+        with open(config, 'w') as fh:
+            fh.write('header\n')
+        r, calls = self.run_runner('--config', config, '--update-history')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        history = [c for c in calls if '--update-history' in c]
+        prereq = [c for c in calls if '--enable-windowed-decay' in c]
+        self.assertTrue(history and prereq)
+        for c in history + prereq:
+            self.assertIn('--config', c)
+            self.assertEqual(c[c.index('--config') + 1], config)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=1)

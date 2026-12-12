@@ -46,6 +46,22 @@ def state(*folders):
 class SeasonalRevisionCompareTests(unittest.TestCase):
 
     def test_two_revisions_are_compared_on_identical_inputs_and_the_kept_tree_is_untouched(self):
+        # The comparison needs a real git show. An extracted tarball has no
+        # repository, so give the test an isolated baseline of its own files.
+        if not os.path.exists(os.path.join(REPO, '.git')):
+            baseline = tempfile.TemporaryDirectory()
+            self.addCleanup(baseline.cleanup)
+            for name in ('nfit', 'nfit-profile'):
+                shutil.copy(os.path.join(REPO, name), baseline.name)
+            for args in (['init', '-q'], ['add', 'nfit', 'nfit-profile'],
+                         ['-c', 'user.name=nFit Test', '-c', 'user.email=test@example.invalid',
+                          'commit', '--no-gpg-sign', '-qm', 'Synthetic test baseline']):
+                subprocess.run(['git', '-C', baseline.name] + args, check=True)
+            from unittest.mock import patch
+            git_env = patch.dict(os.environ, GIT_DIR=os.path.join(baseline.name, '.git'),
+                                 GIT_WORK_TREE=baseline.name)
+            git_env.start()
+            self.addCleanup(git_env.stop)
         fixture = M.MemberExposureTests
         fixture.roots = []
         root = fixture.make_root()
