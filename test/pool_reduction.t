@@ -19,7 +19,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_pool_whole_units _pool_reduction_members _pool_reduction_candidate _pool_reduction_text _pool_reduction_parts _exposure_tolerance _pool_units_text
-                  _ha_target_of_member _lpar_present _days_before_end _safe_dig))
+                  _ha_target_of_member _lpar_present _days_before_end _safe_dig _fixed_standby_primary))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -202,5 +202,21 @@ is(UUT::_pool_reduction_candidate($evidence->(), { %$plain, Ceiling => undef }, 
 $r = UUT::_pool_reduction_candidate($evidence->(), $pool->(20, [ a => 2.0, 0.6, 0.8 ], [ b => 2.0, 0.3, 0.3 ]), {});
 is(UUT::_pool_reduction_text($r, 1), 'reduction candidate 20 to 3 (conditional: memberReductions, reserve, futureEvents, licensing)', 'short form: candidate with its conditions');
 is(UUT::_pool_reduction_text(UUT::_pool_reduction_candidate($evidence->(days => 20), $plain, {}), 1), 'reduction not offered (days)', 'short form: not offered');
+
+# A standby whose fixed figure is not applied (D-062b): no role record, and still the standby of its primary. Its
+# takeover requirement is read as an applied one's is; a workload-bearing node has none.
+{
+    my $primary = { planningProfile => 'P', lastSampled => '2026-11-30', profiles => { P => { entitlement => 1.8, recommendedVPs => 5 } } };
+    my $held = sub { my ($p, $kind) = @_; return { estateRole => 'standby', standbyPolicy => { type => 'fixed', applied => JSON::false, primary => $p, notApplied => { kind => $kind } } }; };
+    my $m = UUT::_pool_reduction_members({ prim => $primary, here => $held->('prim', 'safety'), cross => $held->('elsewhere', 'safety'),
+        nowhere => $held->('nowhere', 'pool'), working => $held->('prim', 'workload') },
+        undef, { end => '2026-11-30', fixedTakeovers => { cross => { requirement => 2.4, source => 'the target of elsewhere in its plan' } } });
+    is_deeply([ map { $m->{$_}{Takeover} } qw(here cross nowhere working) ], [ 1.8, 2.4, undef, undef ],
+              'fixed figure not applied: the requirement from the primary on this frame, or from its frame in the cycle; none for a workload-bearing node');
+    my $w = UUT::_pool_reduction_candidate($evidence->(peak => 1.20), $pool->(7, [ prim => 0.6, 1.8, 1.8 ], [ here => 0.4, 0.3, 0.09 ]), $m);
+    is_deeply([ $w->{verdict}, $w->{takeover}{state} ], [ 'candidate', 'known' ], 'its pool is a reduction candidate again, sized for the takeover');
+    my $unknown = UUT::_pool_reduction_candidate($evidence->(peak => 1.20), $pool->(7, [ nowhere => 0.4, 0.3, 0.09 ]), $m);
+    is($unknown->{takeover}{state}, 'unknown', 'a primary that is not found leaves the requirement unknown, as before');
+}
 
 done_testing();

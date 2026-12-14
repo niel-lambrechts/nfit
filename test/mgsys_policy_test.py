@@ -25,6 +25,7 @@
 # USAGE    : python3 test/mgsys_policy_test.py
 # ==============================================================================
 import csv
+import io
 import re
 import os
 import shutil
@@ -42,7 +43,10 @@ import cycle_finalise_test as F
 
 ON_STANDBY_FRAME = '[GLOBAL]\nha_sizing = independent\n[MGSYS:SYSHA1]\nha_sizing = standby_share\n'
 ON_ACTIVE_FRAME = '[MGSYS:SYSHA2]\nha_sizing = standby_share\n'
-FIXED = '[GLOBAL]\nha_sizing = standby_share\n[MGSYS:SYSHA1]\nha_sizing = standby_fixed\nstandby_entitlement = %s\n'
+# The fixed standby entitlement on the node's own VP width (B13): standby_vps = own, set for the standby's managed system.
+FIXED = '[GLOBAL]\nha_sizing = standby_share\n[MGSYS:SYSHA1]\nha_sizing = standby_fixed\nstandby_entitlement = %s\nstandby_vps = own\n'
+# The same without standby_vps: the built-in default, match_primary (14 December 2026).
+FIXED_MATCHED = '[GLOBAL]\nha_sizing = standby_share\n[MGSYS:SYSHA1]\nha_sizing = standby_fixed\nstandby_entitlement = %s\n'
 
 
 def cycle(config, order):
@@ -161,6 +165,135 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         self.assertIn('own workload requirement %s on 1 VP, above' % own, text)
         self.assertIn('the workload supports fewer VPs than the step that preserved the installed entitlement', text)
         self.assertIn('does not report whether', text)
+        # standby_vps = own: the VPs are the node's own, and the frame check names the standby as narrower than its primary.
+        self.assertIn("Standby VPs: its own; the standby keeps the VPs its own sizing gives it, which may be fewer than its primary's: VPs must then be "
+                      "added at takeover (standby_vps = own, set in its managed system's configuration stanza).", text)
+        self.assertIn('The VPs are the width its own workload needs.', text)
+        cycle_vps, target_vps = self.primary_vps(roots[0])
+        self.assertIn("Standby VP width: 1 of the 1 standby whose primary's VPs are known keeps fewer VPs than the primary. Until VPs are added at takeover, "
+                      'the workload cannot run at the width it has on the primary: hanodeA for hanodeB: this cycle 1 against %d, at target 1 against %d '
+                      '(standby_vps = own).' % (cycle_vps, target_vps), text)
+        self.assertNotIn('STANDBY_VPS', row['Flags'])
+        self.assertEqual(P.load(F.outputs(roots[0], 'SYSHA1')['plan'])['members']['hanodeA']['role']['standbyVPs']['policy'], 'own')
+
+    def primary_vps(self, root):
+        # The primary's VPs of this cycle and at target, as its own plan holds them (a held primary counts at its held pair).
+        primary = P.load(F.outputs(root, 'SYSHA2')['plan'])['members']['hanodeB']
+        target = int(primary['profiles'][primary['planningProfile']]['recommendedVPs'])
+        if (primary.get('role') or {}).get('type') == 'haHold':
+            target = max(target, int(primary['role']['VPs']))
+        return int(primary['published']['VPs']), target
+
+    def test_a_fixed_standby_keeps_its_primarys_vps_by_default_in_either_order(self):
+        # standby_vps is not set: match_primary. The standby (1.50 on 4 VPs; its own workload needs 1 VP) keeps the VPs its
+        # primary has, this cycle and at target, and the fixed 0.10 is raised to the minimum entitlement for them. The
+        # primary is on the other frame: the width is set at the finalisation, whichever frame was analysed first.
+        roots = [self.run_cycle(FIXED_MATCHED % '0.10', order) for order in (('SYSHA2', 'SYSHA1'), ('SYSHA1', 'SYSHA2'))]
+        rows = [P.standby_row(root) for root in roots]
+        self.assertEqual(rows[0], rows[1])
+        row = rows[0]
+        cycle_vps, target_vps = self.primary_vps(roots[0])
+        self.assertGreater(cycle_vps, 1)                                                # the fixture's primary is wider than the standby's own 1 VP
+        self.assertEqual((int(row['Cycle VP']), int(row['Target VP'])), (cycle_vps, target_vps))
+        self.assertEqual((row['Cycle EC'], row['Target EC']), ('%.2f' % max(0.10, 0.05 * cycle_vps), '%.2f' % max(0.10, 0.05 * target_vps)))
+        self.assertIn('Standby VPs (standby_vps = match_primary): keeps %d VPs this cycle and %d VPs at target to match its primary hanodeB (%d and %d); '
+                      'its own sizing gives 1 VP.' % (cycle_vps, target_vps, cycle_vps, target_vps), row['Action'])
+        self.assertIn('raised to %.2f, the minimum entitlement for a width of %d VPs' % (0.05 * target_vps, target_vps), row['Action'])
+        self.assertIn('entitlement and %d VPs; capacity at takeover is arranged outside nFit and is not verified.' % target_vps, row['Action'])
+        self.assertNotIn('Provisional', row['Action'])
+        for tag in ('[STANDBY_VPS_MATCHED]', '[STANDBY_FIXED_RAISED]', '[STANDBY_FIXED]'):
+            self.assertIn(tag, row['Flags'])
+        self.assertNotIn('[STANDBY_VPS_UNKNOWN]', row['Flags'])
+        for root in roots:
+            member = P.load(F.outputs(root, 'SYSHA1')['plan'])['members']['hanodeA']
+            self.assertNotIn('pendingRole', member)
+            role = member['role']
+            self.assertEqual((role['type'], role['fixedEntitlement'], role['VPs'], role['targetVPs']), ('haStandbyFixed', 0.10, cycle_vps, target_vps))
+            self.assertEqual(role['standbyVPs'], {'policy': 'match_primary', 'source': 'built-in', 'basis': 'plan', 'primaryCycleVPs': cycle_vps,
+                                                  'primaryTargetVPs': target_vps, 'primaryInstalledVPs': 4, 'ownTargetVPs': 1, 'matched': True})
+            self.assertEqual(member['finalisation']['state'], 'resolved')
+            self.assertEqual((member['published']['entitlement'], int(member['published']['VPs'])), (row['Cycle EC'], cycle_vps))
+            # The frame's totals count the figures as finalised.
+            with open(F.outputs(root, 'SYSHA1')['csv']) as fh:
+                total = sum(float(r['Cycle EC']) for r in csv.DictReader(fh) if r['Cycle EC'])
+            self.assertAlmostEqual(float(F.summary_row(root, 'SYSHA1')['Cycle EC']), total, places=2)
+            text = ' '.join(rationale(root, 'SYSHA1').split())
+            self.assertIn("Standby VPs: match its primary; the standby keeps at least the primary's VPs, this cycle and at target, so that a takeover does "
+                          'not depend on adding VPs (standby_vps = match_primary, set by the built-in default).', text)
+            self.assertIn("Standby VP width: the standby whose primary's VPs are known keeps at least its primary's VPs, this cycle and at target.", text)
+            # The entry of the analysis is marked as superseded, and no longer says that the finalisation is to come.
+            self.assertIn('hanodeA: before finalisation - superseded (final figures: Cycle Finalisation): its VPs waited for the plan of hanodeB '
+                          '(standby_vps = match_primary); until then its VPs are not reduced below 4', text)
+            self.assertNotIn('when the planning cycle is finalised (standby_vps', text.split('Key Terminology')[0])
+            self.assertIn('Standby VPs standby_vps: the VP width of a node sized as a PowerHA standby', text)      # Key Terminology
+
+    def test_a_standby_beside_its_primary_on_one_frame_keeps_its_vps_at_the_analysis(self):
+        # Both nodes on one managed system: the primary's plan is this run's, so the width is final at the analysis.
+        # The primary works at 3 cores on 4 VPs; the standby is idle on 0.40 and 4 VPs, and its own workload needs 1 VP.
+        saved = (H.SYSTEMS, H.level, dict(H.INSTALLED))
+        H.SYSTEMS = {'SYSHA1': ('hanodeA', 'hanodeB', 'app1')}
+        H.level = lambda vm, t: 0.8 if vm == 'app1' else (0.05 if vm == 'hanodeA' else 3.0)
+        H.INSTALLED = {'hanodeA': 0.4}
+        try:
+            runs = {name: H.run(True, config) for name, config in (
+                ('matched', '[GLOBAL]\nha_sizing = standby_fixed\nstandby_entitlement = 0.10\n'),
+                ('own', '[GLOBAL]\nha_sizing = standby_fixed\nstandby_entitlement = 0.10\nstandby_vps = own\n'),
+                ('independent', '[GLOBAL]\nha_sizing = independent\nstandby_vps = match_primary\n'))}
+        finally:
+            H.SYSTEMS, H.level, H.INSTALLED = saved
+        rows = {}
+        for name, run in runs.items():
+            self.roots.append(run['root'])
+            self.assertEqual(run['proc'].returncode, 0, run['proc'].stderr[-800:])
+            rows[name] = {r['VM']: r for r in csv.DictReader(io.StringIO(run['csv']))}
+        primary = rows['matched']['hanodeB']
+        cycle_vps, target_vps = int(primary['Cycle VP']), int(primary['Target VP'])
+        self.assertGreater(target_vps, 1)
+        row = rows['matched']['hanodeA']
+        self.assertEqual((int(row['Cycle VP']), int(row['Target VP'])), (cycle_vps, target_vps))
+        self.assertEqual((row['Cycle EC'], row['Target EC']), ('%.2f' % (0.05 * cycle_vps), '%.2f' % (0.05 * target_vps)))
+        self.assertIn('Standby VPs (standby_vps = match_primary): keeps %d VPs this cycle and %d VPs at target to match its primary hanodeB (%d and %d); '
+                      'its own sizing gives 1 VP.' % (cycle_vps, target_vps, cycle_vps, target_vps), row['Action'])
+        self.assertNotIn('Provisional', row['Action'])
+        self.assertIn('[STANDBY_VPS_MATCHED]', row['Flags'])
+        text = ' '.join(runs['matched']['log'].split())
+        self.assertIn("Standby VP width: the standby whose primary's VPs are known keeps at least its primary's VPs, this cycle and at target.", text)
+        self.assertIn('The VPs are no fewer than its primary needs (below).', text)
+        # standby_vps = own: the fixed 0.10 on the node's own 1 VP, as before the rule; the row and the frame check say what a takeover needs.
+        own = rows['own']['hanodeA']
+        self.assertEqual((own['Cycle EC'], own['Cycle VP'], own['Target EC'], own['Target VP']), ('0.10', '1', '0.10', '1'))
+        self.assertIn('Standby VPs (standby_vps = own): it keeps 1 VP this cycle and 1 VP at target; its primary hanodeB has %d and %d. '
+                      'The VPs it lacks must be added at takeover.' % (cycle_vps, target_vps), own['Action'])
+        self.assertNotIn('STANDBY_VPS', own['Flags'])
+        self.assertIn("Standby VP width: 1 of the 1 standby whose primary's VPs are known keeps fewer VPs than the primary.", ' '.join(runs['own']['log'].split()))
+        # The primary is sized the same with either setting.
+        self.assertEqual(rows['own']['hanodeB'], primary)
+        # ha_sizing = independent: standby_vps does not apply; each node is sized on its own workload.
+        plain = rows['independent']['hanodeA']
+        self.assertLess(int(plain['Target VP']), target_vps)
+        self.assertNotIn('Standby VPs', plain['Action'])
+        self.assertNotIn('STANDBY_VPS', plain['Flags'])
+        self.assertNotIn('Standby VPs:', ' '.join(runs['independent']['log'].split()))
+
+    def test_a_share_standby_keeps_its_primarys_vps_by_default(self):
+        root = self.run_cycle(ON_STANDBY_FRAME, ('SYSHA1', 'SYSHA2'))
+        row = P.standby_row(root)
+        cycle_vps, target_vps = self.primary_vps(root)
+        self.assertEqual((int(row['Cycle VP']), int(row['Target VP'])), (cycle_vps, target_vps))
+        self.assertIn('Standby VPs (standby_vps = match_primary): keeps %d VPs this cycle and %d VPs at target to match its primary hanodeB' % (cycle_vps, target_vps),
+                      row['Action'])
+        self.assertIn('[STANDBY_VPS_MATCHED]', row['Flags'])
+        role = P.load(F.outputs(root, 'SYSHA1')['plan'])['members']['hanodeA']['role']
+        self.assertEqual((role['type'], role['standbyVPs']['policy'], role['standbyVPs']['basis'], role['standbyVPs']['matched']),
+                         ('haStandby', 'match_primary', 'plan', True))
+        # standby_vps = own for the standby itself: the VPs of its own sizing, and the row says what a takeover then needs.
+        own = self.run_cycle(ON_STANDBY_FRAME + '[hanodeA]\nstandby_vps = own\n', ('SYSHA1', 'SYSHA2'))
+        own_row = P.standby_row(own)
+        self.assertLess(int(own_row['Target VP']), target_vps)
+        self.assertEqual(own_row['Cycle EC'], row['Cycle EC'])                          # the entitlement is the share's, with either setting
+        self.assertIn('Standby VPs (standby_vps = own): it keeps', own_row['Action'])
+        self.assertIn('The VPs it lacks must be added at takeover.', own_row['Action'])
+        self.assertNotIn('STANDBY_VPS', own_row['Flags'])
 
     def test_the_other_lpar_of_the_frame_is_sized_as_without_the_setting(self):
         # app1 is an ordinary LPAR on the standby's frame: the managed-system stanza does not touch it.
@@ -463,6 +596,14 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         self.assertEqual(run.returncode, 2, run.stderr[-600:])
         self.assertIn("[GLOBAL]: ha_sizing must be one of independent, standby_share, standby_fixed; 'sometimes' is not", run.stderr)
         self.assertIn("[MGSYS:SYSHA1]: 'ha_peer' is an LPAR setting", run.stderr)
+        # standby_vps is a PowerHA policy too: a value that cannot be read is never replaced by the default.
+        root = tempfile.mkdtemp(prefix='mgsys-')
+        self.roots.append(root)
+        _, last = H.build(root, True, '[GLOBAL]\nstandby_vps = primary\n')
+        run = subprocess.run(['perl', os.path.join(root, 'nfit-profile'), '--enddate', last, '--nmondir', os.path.join(root, 'stage', 'SYSHA1')],
+                             capture_output=True, text=True, timeout=120, cwd=root)
+        self.assertEqual(run.returncode, 2, run.stderr[-600:])
+        self.assertIn("[GLOBAL]: standby_vps must be one of match_primary, own; 'primary' is not", run.stderr)
         self.assertIn('no analysis was made', run.stderr)
         self.assertFalse([f for f in os.listdir(os.path.join(root, 'output')) if f.endswith('.csv')] if os.path.isdir(os.path.join(root, 'output')) else [])
 

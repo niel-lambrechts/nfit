@@ -18,7 +18,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_resolve_current_cycle_pair _ceil_ratio _current_cycle_action_text _policy_source_text
-                 _ha_standby_policy _ha_sizing_plan _ha_fixed_standby_resolve _ha_fixed_standby_action _ha_fixed_not_applied_text _ha_fixed_raised_text
+                 _ha_standby_policy _ha_sizing_plan _ha_fixed_standby_resolve _ha_fixed_standby_action _ha_fixed_not_applied_text _ha_fixed_raised_text _ha_width_text _ha_width_review _ha_takeover_width _ha_cycle_step _ha_widen_target _ha_width_record _ha_width_tags _ha_standby_target _ha_standby_action _fixed_standby_primary _safe_dig
     _ha_role_rules _ha_sustained_workload _ha_day_text _ha_workload_text _ha_workload_veto_text))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -30,6 +30,7 @@ eval qq{
 package UUT;
 use Scalar::Util qw(looks_like_number);
 use List::Util qw(max);
+use JSON;
 our \$FLOAT_EPSILON = 1e-9;
 our \$MIN_ENT_PER_VP = $min_ent_per_vp;
 our \$VCPU_RATIO_MAX = $ratio_max;
@@ -278,5 +279,140 @@ my $one = UUT::_ha_workload_veto_text('standby share (25% of the target of dbnod
 unlike($one, qr/both nodes/, 'one node only: no statement about the pair');
 like($one, qr/Not applied: standby share \(25% of the target of dbnode1, the \[GLOBAL\] default\)\./, 'the same sentence names a share that is not laid under the node');
 unlike($one, qr/failover|takeover/i, 'and states no takeover requirement');
+
+# --- Standby VP width (standby_vps; 14 December 2026) -----------------------------------
+# A standby with fewer VPs than its primary cannot run the primary's workload at takeover until VPs are added.
+# match_primary (the default) keeps the primary's VPs at the same stage; own keeps the B13 behaviour above.
+{
+    my $pol = UUT::_ha_standby_policy($pair_of->({ act => 'active', sb => 'standby' }, { sb => 'FRAME_B', act => 'FRAME_A' }), $of);
+    is_deeply([ $pol->{Width}, $pol->{Source}{standby_vps} ], [ 'match_primary', 'built-in' ], 'standby_vps: match_primary by the built-in default');
+    local $mgsys{FRAME_B}{standby_vps} = 'own';
+    $pol = UUT::_ha_standby_policy($pair_of->({ act => 'active', sb => 'standby' }, { sb => 'FRAME_B', act => 'FRAME_A' }), $of);
+    is_deeply([ $pol->{Width}, $pol->{Source}{standby_vps} ], [ 'own', 'mgsys' ], 'standby_vps = own from the standby\'s managed system, with its source');
+    local $lpar{sb}{standby_vps} = 'match_primary';
+    $pol = UUT::_ha_standby_policy($pair_of->({ act => 'active', sb => 'standby' }, { sb => 'FRAME_B', act => 'FRAME_A' }), $of);
+    is_deeply([ $pol->{Width}, $pol->{Source}{standby_vps} ], [ 'match_primary', 'lpar' ], 'the LPAR\'s own setting comes first');
+
+    # The width: the primary's VPs of this cycle and at target, from its plan.
+    my $w = UUT::_ha_takeover_width({ policy => 'match_primary', primary => { Source => 'run', VP => 5, CycleVP => 6, InstalledVP => 6 }, current_vp => 7 });
+    is_deeply([ @$w{qw(Policy Basis Cycle Target PrimaryCycle PrimaryTarget PrimaryInstalled)} ], [ 'match_primary', 'plan', 6, 5, 6, 5, 6 ],
+              'match_primary: this cycle against the primary\'s VPs of this cycle, the target against its target VPs');
+    my $own_w = UUT::_ha_takeover_width({ policy => 'own', primary => { Source => 'run', VP => 5, CycleVP => 6 }, current_vp => 7 });
+    is_deeply([ @$own_w{qw(Policy Basis Cycle Target PrimaryCycle PrimaryTarget)} ], [ 'own', 'own', undef, undef, 6, 5 ],
+              'own: no width is laid under the standby; the primary\'s VPs are kept for the report');
+    is(UUT::_ha_takeover_width({ policy => 'match_primary', primary => { Source => 'cycle', VP => 5, InstalledVP => 8 }, current_vp => 7 })->{Cycle}, 8,
+       'a primary without a pair for this cycle stays on its installed VPs');
+    # No plan of the primary: the width is not guessed.
+    my $inst = UUT::_ha_takeover_width({ policy => 'match_primary', primary => { Source => 'installed', VP => 8, Reason => 'not analysed' }, current_vp => 4 });
+    is_deeply([ @$inst{qw(Basis Cycle Target PrimaryInstalled Reason)} ], [ 'installed', 4, 4, 8, 'not analysed' ],
+              'no plan of the primary: the standby\'s VPs are not reduced, and not increased to the primary\'s installed VPs');
+    is_deeply([ @{ UUT::_ha_takeover_width({ policy => 'match_primary', primary => { Source => 'installed', VP => 2 }, current_vp => 4 }) }{qw(Basis Cycle Target)} ],
+              [ 'installed', 2, 2 ], 'nor reduced below the primary\'s installed VPs where it has fewer');
+    is_deeply([ @{ UUT::_ha_takeover_width({ policy => 'match_primary', primary => undef, current_vp => 4 }) }{qw(Basis Cycle Target)} ], [ 'none', 4, 4 ],
+              'nothing known of the primary: the VPs are not reduced');
+    is(UUT::_ha_takeover_width({ policy => 'sometimes', primary => { Source => 'run', VP => 3 } })->{Policy}, 'match_primary', 'anything but own is the protective default');
+
+    # The case that prompted the rule: an idle standby on 0.40 and 7 VPs, own width 1 VP, its VP reduction limited to one VP
+    # (CAUTION); its primary keeps 6 VPs this cycle and 5 at target.
+    my %idle = (fixed => 0.10, own_vp => 1, step_vp => 6, safety_state => 'CAUTION', safety_reasons => 'pool availability UNKNOWN', current_ent => 0.40, current_vp => 7);
+    my $before = UUT::_ha_fixed_standby_resolve({ %idle });
+    is_deeply([ $before->{Applied}, $before->{Kind} ], [ 0, 'safety' ], 'without a width: 6 VPs are more than 0.10 carries, so the figure is not applied (B13)');
+    is_deeply([ @{ UUT::_ha_fixed_standby_resolve({ %idle, match => $own_w }) }{qw(Applied Kind)} ], [ 0, 'safety' ], 'standby_vps = own: the same');
+    my $m = UUT::_ha_fixed_standby_resolve({ %idle, match => $w });
+    is_deeply([ $m->{Applied}, $m->{Pair}{Ent}, $m->{Pair}{VP}, $m->{TargetEnt}, $m->{Width}, $m->{OwnWidth}, $m->{Matched} ], [ 1, 0.30, 6, 0.25, 5, 1, 1 ],
+              'match_primary: 6 VPs this cycle on 0.30, 5 VPs at target on 0.25: the minimum entitlement for the VPs kept');
+    is_deeply($m->{Raised}, { From => 0.10, To => 0.25, VPs => 5 }, 'the fixed 0.10 is raised to the minimum for the target width');
+    is_deeply($m->{CycleMinimum}, { Ent => 0.30, VPs => 6 }, 'and this cycle\'s extra VP needs 0.30, said apart');
+    is($m->{Pair}{ReviewVP}, undef, 'no VP increase is left for review');
+    # Clear evidence: the VPs stop at the primary's, not at the workload's 1 VP.
+    my $c = UUT::_ha_fixed_standby_resolve({ fixed => 0.10, own_vp => 1, step_vp => 3, safety_state => 'CLEAR', current_ent => 1.50, current_vp => 4,
+        match => UUT::_ha_takeover_width({ policy => 'match_primary', primary => { Source => 'cycle', VP => 4, CycleVP => 4 }, current_vp => 4 }) });
+    is_deeply([ $c->{Applied}, $c->{Pair}{Ent}, $c->{Pair}{VP}, $c->{TargetEnt}, $c->{Width}, $c->{Matched}, $c->{Transition} ], [ 1, 0.20, 4, 0.20, 4, 1, 0 ],
+              'a primary on 4 VPs: the standby keeps 4 on 0.20, no VP is removed');
+    # A primary wider than the standby is installed: the increase is what a takeover needs, and is applied.
+    my $up = UUT::_ha_fixed_standby_resolve({ fixed => 0.10, own_vp => 1, step_vp => 1, safety_state => 'CLEAR', current_ent => 0.10, current_vp => 1,
+        match => UUT::_ha_takeover_width({ policy => 'match_primary', primary => { Source => 'run', VP => 3, CycleVP => 3 }, current_vp => 1 }) });
+    is_deeply([ $up->{Applied}, $up->{Pair}{Ent}, $up->{Pair}{VP}, $up->{TargetEnt}, $up->{Width}, $up->{Matched} ], [ 1, 0.15, 3, 0.15, 3, 1 ],
+              'fewer VPs installed than the primary has: raised to 3 VPs on 0.15 in this cycle');
+    # The primary's own VP increase is under review: the standby follows it stage by stage.
+    my $rev = UUT::_ha_fixed_standby_resolve({ fixed => 0.10, own_vp => 1, step_vp => 2, safety_state => 'CLEAR', current_ent => 0.20, current_vp => 2,
+        match => UUT::_ha_takeover_width({ policy => 'match_primary', primary => { Source => 'run', VP => 4, CycleVP => 2 }, current_vp => 2 }) });
+    is_deeply([ $rev->{Pair}{Ent}, $rev->{Pair}{VP}, $rev->{Pair}{ReviewVP}, $rev->{TargetEnt}, $rev->{Width} ], [ 0.10, 2, 4, 0.20, 4 ],
+              'a primary on 2 VPs this cycle with 4 at target: the standby keeps 2 now, and its 4 are a review as the primary\'s are');
+    like(UUT::_current_cycle_action_text($rev->{Pair}, 0.20, 2, 0), qr/Review a VP increase to 4 \(the VP target of its primary, which is under review\)\./,
+         'and the review names its reason: not this node\'s run-queue or peak evidence');
+    # No plan of the primary: nothing is reduced below what stands in, nothing is increased.
+    my $unk = UUT::_ha_fixed_standby_resolve({ fixed => 0.10, own_vp => 1, step_vp => 3, safety_state => 'CLEAR', current_ent => 1.50, current_vp => 4, match => $inst });
+    is_deeply([ $unk->{Applied}, $unk->{Pair}{Ent}, $unk->{Pair}{VP}, $unk->{Width} ], [ 1, 0.20, 4, 4 ], 'width not known: the installed VPs are kept, on the minimum they need');
+    # A standby as wide as its primary by its own workload: the width changes nothing.
+    my $wide = UUT::_ha_fixed_standby_resolve({ fixed => 0.10, own_vp => 2, step_vp => 2, safety_state => 'CLEAR', current_ent => 1.00, current_vp => 2,
+        match => UUT::_ha_takeover_width({ policy => 'match_primary', primary => { Source => 'run', VP => 2, CycleVP => 2 }, current_vp => 2 }) });
+    is_deeply([ $wide->{Pair}{Ent}, $wide->{Pair}{VP}, $wide->{Matched}, $wide->{Raised} ], [ 0.10, 2, 0, undef ], 'already as wide as its primary: the fixed figure as it is');
+
+    # A standby on a share of its primary: the width under its target and under this cycle's VP step.
+    my $st = UUT::_ha_widen_target(UUT::_ha_standby_target(0.12, 1, 2.40, 0.25), $w);
+    is_deeply([ @$st{qw(TargetEnt TargetVP OwnVP WidthBinds)}, $st->{MinimumBinds} ], [ 0.60, 5, 1, 1, undef ], 'share standby: 5 VPs at target; the floor of 0.60 already carries them');
+    $st = UUT::_ha_widen_target(UUT::_ha_standby_target(0.05, 1, 0.60, 0.25), $w);
+    is_deeply([ @$st{qw(Floor TargetEnt TargetVP MinimumBinds)} ], [ 0.15, 0.25, 5, 1 ], 'a floor below the minimum for the width: the entitlement is the minimum (0.05 a VP)');
+    $st = UUT::_ha_widen_target(UUT::_ha_standby_target(0.12, 6, 2.40, 0.25), $w);
+    is_deeply([ @$st{qw(TargetVP OwnVP WidthBinds)} ], [ 6, 6, 0 ], 'own workload already wider: unchanged');
+    is_deeply(UUT::_ha_widen_target(UUT::_ha_standby_target(0.12, 1, 2.40, 0.25), $own_w)->{TargetVP}, 1, 'standby_vps = own: unchanged');
+    is_deeply([ UUT::_ha_cycle_step(3, 4, $w) ], [ 6, 3 ], 'this cycle\'s VP step: the primary\'s 6, above the installed 4');
+    is_deeply([ UUT::_ha_cycle_step(undef, 4, $inst) ], [ 4, 4 ], 'without a step the installed VPs stand, and a floor below them changes nothing');
+    is_deeply([ UUT::_ha_cycle_step(3, 4, $own_w) ], [ 3, 3 ], 'own: the step as it was');
+    is_deeply([ UUT::_ha_cycle_step(3, 4, undef) ], [ 3, 3 ], 'no width: the step as it was');
+
+    # What the row says.
+    is(UUT::_ha_width_text({ width => $w, primary => 'dbnode1', cycleVP => 6, targetVP => 5, ownVP => 1, currentVP => 7, matched => 1 }),
+       'Standby VPs (standby_vps = match_primary): keeps 6 VPs this cycle and 5 VPs at target to match its primary dbnode1 (6 and 5); its own sizing gives 1 VP.',
+       'the width, its source and what the node itself needs');
+    like(UUT::_ha_width_text({ width => $w, primary => 'dbnode1', cycleVP => 6, targetVP => 5, ownVP => 1, currentVP => 2, matched => 1 }),
+         qr/gives 1 VP\. The VP increase is for takeover: check that the profile's maximum VPs allow it\.$/, 'an increase above the installed VPs names its reason and the profile maximum');
+    is(UUT::_ha_width_text({ width => $w, primary => 'dbnode1', cycleVP => 8, targetVP => 8, ownVP => 8, currentVP => 8, matched => 0 }), '', 'nothing where the width changed nothing');
+    is(UUT::_ha_width_text({ width => $own_w, primary => 'dbnode1', cycleVP => 1, targetVP => 1, ownVP => 1, currentVP => 4 }),
+       'Standby VPs (standby_vps = own): it keeps 1 VP this cycle and 1 VP at target; its primary dbnode1 has 6 and 5. The VPs it lacks must be added at takeover.',
+       'own: a standby narrower than its primary says what a takeover needs');
+    is(UUT::_ha_width_text({ width => $own_w, primary => 'dbnode1', cycleVP => 6, targetVP => 6, ownVP => 6, currentVP => 6 }), '', 'own, and not narrower: nothing');
+    is(UUT::_ha_width_text({ width => $inst, primary => 'dbnode1', cycleVP => 4, targetVP => 4, currentVP => 4 }),
+       'Standby VPs (standby_vps = match_primary): the VPs of dbnode1 are not known from a plan (not analysed); its VPs are not reduced, and not increased to the primary\'s installed 8. Takeover width not verified.',
+       'no plan of the primary: said, with what is kept');
+    like(UUT::_ha_width_text({ width => $inst, primary => 'dbnode1', cycleVP => 4, targetVP => 4, currentVP => 4, pending => 1 }),
+         qr/^Provisional: its VPs are matched to those of dbnode1 when the planning cycle is finalised \(standby_vps = match_primary\); until then its VPs are not reduced/,
+         'in a planning cycle: provisional until the finalisation');
+    is(UUT::_ha_width_text({ width => undef }), '', 'no width, no text');
+
+    # The action of a fixed standby with the width.
+    my $act = join(' ', grep { defined $_ && $_ ne '' } UUT::_ha_fixed_standby_action({ primary => 'dbnode1', roleSource => 'inferred', fixed => 0.10, fixedSource => 'mgsys',
+        ownEnt => 0.09, resolved => $m, currentEnt => 0.40, currentVP => 7, poolId => 0, primaryEnt => 1.80, primaryVP => 5, width => $w }));
+    like($act, qr/fixed standby entitlement 0\.10 \(its managed system's default\), raised to 0\.25, the minimum entitlement for a width of 5 VPs\./, 'the action: the figure and its raise');
+    like($act, qr/Standby VPs \(standby_vps = match_primary\): keeps 6 VPs this cycle and 5 VPs at target to match its primary dbnode1 \(6 and 5\); its own sizing gives 1 VP\./, 'the width');
+    like($act, qr/Reduce VPs 7 to 6, then reduce entitlement 0\.40 to 0\.30\..* The 6 VPs of this cycle need at least 0\.30 entitlement \(0\.05 a VP\)\./, 'this cycle\'s pair and why it is above the target');
+    like($act, qr/At failover it needs up to 1\.80 entitlement and 5 VPs; capacity at takeover is arranged outside nFit and is not verified\.$/, 'the failover figure with the VPs');
+    unlike(join(' ', grep { defined $_ && $_ ne '' } UUT::_ha_fixed_standby_action({ primary => 'dbnode1', roleSource => 'inferred', fixed => 0.10, fixedSource => 'mgsys',
+        ownEnt => 0.09, resolved => $wide, currentEnt => 1.00, currentVP => 2, poolId => 0, primaryEnt => 1.80 })), qr/Standby VPs| and \d+ VPs;/,
+        'without a width the action is as it was');
+
+    # The row's tags, from the role result or from the saved plan.
+    is_deeply([ UUT::_ha_width_tags({ Width => $w, Matched => 1 }) ], ['[STANDBY_VPS_MATCHED]'], 'tag: the width set the VPs');
+    is_deeply([ UUT::_ha_width_tags({ Width => $inst, Matched => 0 }) ], ['[STANDBY_VPS_UNKNOWN]'], 'tag: the primary\'s plan is not known');
+    is_deeply([ UUT::_ha_width_tags({ Width => $own_w }) ], [], 'own: no tag');
+    is_deeply([ UUT::_ha_width_tags({ standbyVPs => { policy => 'match_primary', basis => 'plan', matched => 1 } }) ], ['[STANDBY_VPS_MATCHED]'], 'the same from the plan record');
+    is_deeply([ UUT::_ha_width_tags({ standbyVPs => { policy => 'match_primary', basis => 'plan', matched => 0 } }) ], [], 'matched false in the plan: none');
+    is_deeply([ UUT::_ha_width_tags({ Source => 'HA_HOLD' }) ], [], 'a node without a width: none');
+    my %rec = UUT::_ha_width_record($w, 'mgsys', 1, 1);
+    is_deeply([ @{ $rec{standbyVPs} }{qw(policy source basis primaryCycleVPs primaryTargetVPs ownTargetVPs)}, ($rec{standbyVPs}{matched} ? 1 : 0) ],
+              [ 'match_primary', 'mgsys', 'plan', 6, 5, 1, 1 ], 'the plan record of the width');
+    is_deeply([ UUT::_ha_width_record(undef) ], [], 'none without a width');
+
+    # Whose standby a node is under a fixed entitlement, applied or not (D-062b).
+    is_deeply([ UUT::_fixed_standby_primary({ role => { type => 'haStandbyFixed', primary => 'p' } }) ], [ 'p', 1 ], 'applied: from its role');
+    is_deeply([ UUT::_fixed_standby_primary({ standbyPolicy => { type => 'fixed', applied => 0, primary => 'p', notApplied => { kind => 'safety' } } }) ], [ 'p', 0 ],
+              'not applied for a limited VP reduction: still the standby of its primary');
+    is_deeply([ UUT::_fixed_standby_primary({ standbyPolicy => { type => 'fixed', applied => 0, primary => 'p', notApplied => { kind => 'workload' } } }) ], [],
+              'a workload-bearing node has no stated takeover requirement');
+    is_deeply([ UUT::_fixed_standby_primary({ standbyPolicy => { type => 'share', applied => 0, primary => 'p', notApplied => { kind => 'workload' } } }) ], [], 'nor a share that is not applied');
+    is_deeply([ UUT::_fixed_standby_primary({ role => { type => 'haStandby', primary => 'p' } }) ], [], 'a standby on a share is read from its own role');
+    is_deeply([ UUT::_fixed_standby_primary({}) ], [], 'an ordinary LPAR: none');
+}
 
 done_testing();

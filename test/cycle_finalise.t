@@ -32,7 +32,7 @@ open my $fh, '<', $SRC or die "cannot read $SRC: $!\n";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_plan_mismatch _ha_target_of_member _ha_standby_target
+foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_plan_mismatch _ha_target_of_member _ha_standby_target _ha_takeover_width _ha_width_review _ha_cycle_step _ha_widen_target _ha_width_record _ha_width_text _ha_width_tags _fixed_standby_primary _cycle_finalise_fixed_standby _ha_fixed_standby_resolve _ha_fixed_standby_action _ha_fixed_raised_text _policy_source_text
                      _ha_standby_action _resolve_current_cycle_pair _ceil_ratio _current_cycle_action_text _coarse_note_text
                      _coarse_review_text _coarse_review_advisories _coarse_review_action _assess_pool_entitlement_feasibility
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
@@ -763,7 +763,7 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     my $reg_fixed = { %$reg_a, pending => [] };
     my %frames = (FA => $reg_fixed, FB => $reg_b);
     my $look = UUT::_cycle_fixed_takeovers($plan{planA}, $reg_fixed, \%frames, $plan_of, 'C1');
-    is_deeply($look, { sa => { requirement => 6, source => 'the target of pb in its plan of this planning cycle (frame FB)' } },
+    is_deeply($look, { sa => { requirement => 6, VPs => 7, source => 'the target of pb in its plan of this planning cycle (frame FB)' } },
         'a compatible plan of the primary, registered in the cycle: its planning-profile target is the requirement');
     my $fp = UUT::_cycle_footprint_frame($plan{planA}, $look);
     my ($case) = @{ $fp->{frameCheck}{takeover}{cases} };
@@ -914,6 +914,113 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     like($flat->($open), qr/Finalised, not resolved: 1 PowerHA standby floor could not be set at the finalisation \(see Cycle Finalisation\); it stands as sized on its own workload\./, 'a standby the finalisation could not set is stated as such');
     like($flat->($open), qr/nodeA: before finalisation; not resolved at the finalisation \(see Cycle Finalisation\)\./, 'in its role entry too');
     is(UUT::_cycle_finalised_notices($written, [], $groups->(3.50, 3.50)), $written, 'a frame without a standby of the finalisation is left as written');
+}
+
+
+# --- Standby VP width at the finalisation (standby_vps; 14 December 2026) ---------------------------
+# A standby keeps at least its primary's VPs at the same stage. For a primary on another frame of the cycle the
+# width is set here, from the primary's plan: for a standby on a share with its floor, and for one on a fixed
+# entitlement, whose VPs alone waited. Without standby_vps in the pending record (own) nothing above changes.
+{
+    my $share_doc = sub
+    {
+        my $doc = $standby_doc->();
+        @{ $doc->{members}{sa}{pendingRole} }{qw(standbyVPs standbyVPsSource)} = ('match_primary', 'global');
+        $doc->{members}{sa}{published}{alerts} = ['[STANDBY_VPS_UNKNOWN]'];
+        return $doc;
+    };
+    local $plan{planA} = $share_doc->();
+    # The primary: 8 VPs this cycle (as published), 7 at target.
+    local $plan{planB} = $primary_doc->(member => { published => { entitlement => '4.00', VPs => 8 } });
+    my $f = UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a, FB => $reg_b }, {}, $plan_of, 'C1');
+    my $sa = $f->{doc}{members}{sa};
+    is_deeply([ @{ $sa->{role} }{qw(targetEntitlement targetVPs entitlement VPs)} ], [ 3, 7, 3, 8 ],
+              'share standby, match_primary: the floor as before; 8 VPs this cycle and 7 at target, as its primary has');
+    is_deeply([ @{ $sa->{role}{standbyVPs} }{qw(policy source basis primaryCycleVPs primaryTargetVPs ownTargetVPs)}, ($sa->{role}{standbyVPs}{matched} ? 1 : 0) ],
+              [ 'match_primary', 'global', 'plan', 8, 7, 3, 1 ], 'the width is kept with the role, with what its own sizing gave');
+    like($f->{rows}{sa}{action}, qr/Standby VPs \(standby_vps = match_primary\): keeps 8 VPs this cycle and 7 VPs at target to match its primary pb \(8 and 7\); its own sizing gives 3 VPs\. The VP increase is for takeover: check that the profile's maximum VPs allow it\./,
+         'the action states the width, and that the increase is for takeover');
+    is($f->{rows}{sa}{comments}, '[POOL_SHORTFALL]; [STANDBY_VPS_MATCHED]; note', 'the row is marked as matched, and no longer as unknown');
+    is_deeply($f->{standbys}[0]{after}, [ '3.00', 8 ], 'the finalised row carries the VPs');
+    is(UUT::_cycle_canonical(UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a, FB => $reg_b }, {}, $plan_of, 'C1')->{doc}), UUT::_cycle_canonical($f->{doc}),
+       'finalising again gives the same plan');
+    # The primary's frame is not analysed in the cycle: the width is not guessed.
+    my $u = UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a }, {}, $plan_of, 'C1');
+    my $ua = $u->{doc}{members}{sa};
+    is_deeply([ $u->{standbys}[0]{state}, @{ $ua->{role} }{qw(entitlement VPs targetVPs)}, $ua->{role}{standbyVPs}{basis} ], [ 'unresolved', 2, 4, 4, 'installed' ],
+              'no plan of the primary: the VPs are not reduced (installed 4; the primary has 8 installed) and not increased');
+    like($u->{rows}{sa}{action}, qr/Standby VPs \(standby_vps = match_primary\): the VPs of pb are not known from a plan \(pb's frame is not analysed in this cycle\); its VPs are not reduced, and not increased to the primary's installed 8\. Takeover width not verified\./,
+         'and the action says so');
+    like($u->{rows}{sa}{comments}, qr/\[STANDBY_VPS_UNKNOWN\]/, 'the row stays marked: the width is not established');
+    # standby_vps = own in the pending record: the VP step of the standby's own sizing, as before the rule.
+    $plan{planA}{members}{sa}{pendingRole}{standbyVPs} = 'own';
+    my $o = UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a, FB => $reg_b }, {}, $plan_of, 'C1');
+    is_deeply([ @{ $o->{doc}{members}{sa}{role} }{qw(targetVPs VPs)}, $o->{doc}{members}{sa}{role}{standbyVPs}{policy} ], [ 3, 3, 'own' ], 'own: 3 VPs carry the floor, whatever the primary has');
+    like($o->{rows}{sa}{action}, qr/Standby VPs \(standby_vps = own\): it keeps 3 VPs this cycle and 3 VPs at target; its primary pb has 8 and 7\. The VPs it lacks must be added at takeover\./,
+         'and the row says what a takeover then needs');
+    unlike($o->{rows}{sa}{comments}, qr/STANDBY_VPS/, 'without a tag');
+
+    # A fixed standby entitlement whose VP width waited for the primary's plan.
+    my $pending_fixed = sub
+    {
+        my $doc = $standby_doc->();
+        my $m = $doc->{members}{sa};
+        # As the analysis left it: the fixed 0.10 raised to carry the installed 4 VPs, which stand in until the width is known.
+        $m->{role} = { type => 'haStandbyFixed', profile => 'P-95', primary => 'pb', fixedEntitlement => 0.1, source => 'mgsys', targetEntitlement => 0.2, targetVPs => 4,
+                       entitlement => 0.2, VPs => 4, status => 'APPLY', raised => { entitlement => 0.2, VPs => 4 },
+                       standbyVPs => { policy => 'match_primary', source => 'built-in', basis => 'installed', primaryInstalledVPs => 8, ownTargetVPs => 1, matched => 1 } };
+        $m->{pendingRole} = { type => 'haStandbyFixed', primary => 'pb', cluster => [qw(sa pb)], primaryFrames => ['FB'], roleSource => 'inferred', primaryRole => 'active',
+                              standbyVPs => 'match_primary', standbyVPsSource => 'built-in' };
+        $m->{standbyPolicy} = { type => 'fixed', fixedEntitlement => 0.1, source => 'mgsys', primary => 'pb', applied => 1, roleSource => 'inferred', raisedTo => 0.2,
+                                ownRequirement => { entitlement => 0.8, VPs => 1 }, trace => { strategicVPs => 1, vpStep => 3, safetyState => 'CLEAR', widthVPs => 4, ownWidthVPs => 1 } };
+        $m->{roleEvidence}{sizing} = { policy => 'standby_fixed', share => 0.25 };
+        @{ $m->{poolMember} }{qw(proposed_ent cycle_ent)} = (0.2, 0.2);
+        $m->{published} = { entitlement => '0.20', VPs => 4, action => 'Provisional.', ownAction => 'Provisional.', comments => '', ownComments => '',
+                            alerts => [ '[STANDBY_VPS_UNKNOWN]', '[STANDBY_VPS_MATCHED]', '[STANDBY_FIXED_RAISED]', '[STANDBY_FIXED]' ] };
+        return $doc;
+    };
+    $plan{planA} = $pending_fixed->();
+    $plan{planB} = $primary_doc->(member => { published => { entitlement => '4.00', VPs => 8 } });
+    $plan{planB}{members}{pb}{roleEvidence}{sizing} = { policy => 'standby_fixed', share => 0.25 };
+    my $before_fixed = UUT::_cycle_canonical($plan{planA});
+    my $x = UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a, FB => $reg_b }, {}, $plan_of, 'C1');
+    is($x->{integrity}, undef, 'fixed standby, match_primary: no integrity error');
+    is(UUT::_cycle_canonical($plan{planA}), $before_fixed, 'the provisional plan is not changed');
+    my $xa = $x->{doc}{members}{sa};
+    is_deeply([ $x->{standbys}[0]{state}, @{ $xa->{role} }{qw(type fixedEntitlement targetEntitlement targetVPs entitlement VPs)} ], [ 'resolved', 'haStandbyFixed', 0.1, 0.35, 7, 0.4, 8 ],
+              'its VPs are the primary\'s (8 this cycle, 7 at target), on the minimum entitlement for them; the customer\'s figure is kept beside it');
+    is_deeply($xa->{role}{raised}, { entitlement => 0.35, VPs => 7 }, 'the raise is recorded on the target width');
+    is_deeply([ @{ $xa->{role}{standbyVPs} }{qw(policy basis primaryCycleVPs primaryTargetVPs ownTargetVPs)}, ($xa->{role}{standbyVPs}{matched} ? 1 : 0) ],
+              [ 'match_primary', 'plan', 8, 7, 1, 1 ], 'the width from the primary\'s plan');
+    is_deeply([ $xa->{standbyPolicy}{raisedTo}, @{ $xa->{standbyPolicy}{trace} }{qw(widthVPs ownWidthVPs strategicVPs)} ], [ 0.35, 7, 1, 1 ], 'the policy record follows; the evidence of its own width stays');
+    ok(!exists $xa->{pendingRole}, 'nothing is left pending');
+    is_deeply([ $xa->{finalisation}{state}, $xa->{finalisation}{provisional}{entitlement}, $xa->{finalisation}{provisional}{VPs} ], [ 'resolved', '0.20', 4 ], 'the provisional figures are kept beside the final ones');
+    is_deeply([ @{ $x->{rows}{sa} }{qw(entitlement VPs)} ], [ '0.40', 8 ], 'the row carries the final pair');
+    like($x->{rows}{sa}{action}, qr/^PowerHA standby for pb \(inferred\): fixed standby entitlement 0\.10 \(its managed system's default\), raised to 0\.35, the minimum entitlement for a width of 7 VPs\./,
+         'its action is made again');
+    like($x->{rows}{sa}{action}, qr/keeps 8 VPs this cycle and 7 VPs at target to match its primary pb \(8 and 7\); its own sizing gives 1 VP\. The VP increase is for takeover: check that the profile's maximum VPs allow it\./, 'with the width');
+    like($x->{rows}{sa}{action}, qr/The 8 VPs of this cycle need at least 0\.40 entitlement \(0\.05 a VP\)\. At failover it needs up to 6\.00 entitlement and 7 VPs;/, 'this cycle\'s minimum and the failover figure');
+    is($x->{rows}{sa}{comments}, '[STANDBY_VPS_MATCHED]; [STANDBY_FIXED_RAISED]; [STANDBY_FIXED]', 'the tags on the final figures: matched and raised, no longer unknown');
+    ok(abs($x->{delta}{All}{CurrentCycle} - 0.2) < 1e-9 && abs($x->{delta}{Standby}{Target} - 0.15) < 1e-9, 'the frame totals move by the standby\'s change');
+    is_deeply([ @{ $xa->{poolMember} }{qw(proposed_ent cycle_ent)} ], [ 0.35, 0.4 ], 'and its pool counts the final figures');
+    is(UUT::_cycle_canonical(UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a, FB => $reg_b }, {}, $plan_of, 'C1')->{doc}), UUT::_cycle_canonical($x->{doc}),
+       'finalising again gives the same plan');
+    # No plan of the primary: the provisional figures already keep the installed VPs; they stand.
+    my $n = UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a }, {}, $plan_of, 'C1');
+    my $na = $n->{doc}{members}{sa};
+    is_deeply([ $n->{standbys}[0]{state}, @{ $na->{role} }{qw(entitlement VPs targetVPs)}, $na->{role}{standbyVPs}{basis}, exists $na->{pendingRole} ? 1 : 0 ],
+              [ 'unresolved', 0.2, 4, 4, 'installed', 0 ], 'unresolved: 0.20 on the installed 4 VPs, as provisional');
+    like($n->{rows}{sa}{comments}, qr/\[STANDBY_VPS_UNKNOWN\]/, 'and the row stays marked');
+    like($n->{rows}{sa}{action}, qr/the VPs of pb are not known from a plan \(pb's frame is not analysed in this cycle\)/, 'with the reason');
+    # A primary narrower than the standby's installed VPs: the reduction goes to the primary's width, not below.
+    $plan{planB} = $primary_doc->(member => { installedVPs => 3, profiles => { 'P-99' => { entitlement => 2, recommendedVPs => 2 } }, published => { entitlement => '2.00', VPs => 3 } });
+    $plan{planB}{members}{pb}{roleEvidence}{sizing} = { policy => 'standby_fixed', share => 0.25 };
+    $plan{planB}{members}{pb}{installedEntitlement} = 4;
+    $plan{planA}{members}{sa}{roleEvidence}{configuration}{pb} = { entitlement => 4, VPs => 3 };
+    my $d = UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a, FB => $reg_b }, {}, $plan_of, 'C1');
+    is_deeply([ @{ $d->{doc}{members}{sa}{role} }{qw(targetEntitlement targetVPs entitlement VPs)}, exists $d->{doc}{members}{sa}{role}{raised} ? 1 : 0 ], [ 0.1, 2, 0.15, 3, 0 ],
+              'a primary on 3 VPs this cycle and 2 at target: 0.15 on 3 VPs now, the fixed 0.10 on 2 VPs at target, which it carries unraised');
+    is($d->{rows}{sa}{comments}, '[STANDBY_VPS_MATCHED]; [STANDBY_FIXED]', 'the raise tag is dropped with the raise');
 }
 
 done_testing();

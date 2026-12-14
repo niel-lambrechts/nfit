@@ -25,7 +25,7 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $name (qw(_frame_use_summary _frame_check _frame_allocation _processor_mode _frame_check_lines _frame_check_csv_cells _lpar_present _days_before_end _safe_dig _ha_target_of_member
+for my $name (qw(_frame_use_summary _frame_check _frame_allocation _processor_mode _frame_check_lines _frame_check_csv_cells _lpar_present _days_before_end _safe_dig _ha_target_of_member _fixed_standby_primary
                  _structural_shown_value _pool_units_text _rationale_wrap _pool_reduction_parts _cycle_action_lines _mgsys_name _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -248,5 +248,53 @@ is_deeply([ map { [ UUT::_processor_mode($_) ] } ({ shared_enabled => 1 }, { sha
           [ [ 'shared', 'reported' ], [ 'dedicated', 'reported' ], [ 'shared', 'Shared Processor Pool reported' ], [ 'shared', 'uncapped' ],
             [ 'shared', 'entitlement not a whole number of processors' ], [ undef, 'not reported' ], [ undef, 'not reported' ] ],
           'processor mode: reported, or confirmed by a pool, uncapped mode or a fractional entitlement; otherwise unknown');
+
+# --- Standbys whose fixed figure is not applied (D-062b), and the VP width of the standbys ------------------
+{
+    my %w = (
+        # The primary of n1 and k1: 6 VPs this cycle, 5 at target.
+        pw => { %{ $lpar->(pool => 0, ent => 1.8, vps => 5) }, published => { entitlement => '1.80', VPs => 6 }, installedVPs => 6 },
+        # Fixed figure not applied (a limited VP reduction): no role record; 6 VPs this cycle, 1 at target.
+        n1 => { %{ $lpar->(pool => 0, ent => 0.4, full => 0.09, cycle => 0.3, vps => 1) }, published => { entitlement => '0.30', VPs => 6 },
+                standbyPolicy => { type => 'fixed', applied => 0, primary => 'pw', notApplied => { kind => 'safety' }, standbyVPs => { policy => 'own' } } },
+        # A workload-bearing node the figure was withheld from: not a takeover case.
+        n2 => { %{ $lpar->(pool => 0, ent => 0.8) },
+                standbyPolicy => { type => 'fixed', applied => 0, primary => 'pw', notApplied => { kind => 'workload' } } },
+        # A fixed standby matched to its primary: 6 and 5.
+        k1 => { %{ $lpar->(pool => 0, ent => 0.3, full => 0.25, cycle => 0.3, vps => 6) },
+                role => { type => 'haStandbyFixed', primary => 'pw', VPs => 6, targetVPs => 5, standbyVPs => { policy => 'match_primary', basis => 'plan' } } },
+        # A share standby narrower than its primary this cycle only (2 against 3; 4 against 4 at target).
+        k2 => { %{ $lpar->(pool => 0, ent => 1.0, vps => 2) },
+                role => { type => 'haStandby', primary => 'px', VPs => 2, targetVPs => 4, primaryTarget => { entitlement => 2.0, VPs => 4, source => 'cycle' },
+                          standbyVPs => { policy => 'own', primaryCycleVPs => 3 } } },
+    );
+    my $fc = UUT::_frame_check(\%w, { %$agreed, processors => 40 }, undef, $END);
+    my $t = $fc->{takeover};
+    is_deeply([ @{$t}{qw(eligible known)} ], [ 3, 3 ], 'a standby whose fixed figure is not applied is a takeover case; a workload-bearing node is not');
+    my %case = map { ($_->{standby} => $_) } @{ $t->{cases} };
+    is_deeply([ $case{n1}{requirement}, $case{n1}{type}, $case{n1}{policyApplied}, $case{n1}{increment}{CurrentCycle}, $case{n1}{increment}{Full} ],
+              [ 1.8, 'haStandbyFixed', 0, 1.5, 1.71 ], 'its requirement is its primary\'s target on this frame; the increments above its own planned figures');
+    is($case{k1}{policyApplied}, undef, 'an applied one is not marked');
+    is_deeply($t->{width}, { compared => 3, narrow => [ { standby => 'k2', primary => 'px', policy => 'own', CurrentCycle => [ 2, 3 ] },
+                                                        { standby => 'n1', primary => 'pw', policy => 'own', Full => [ 1, 5 ] } ] },
+              'VP width: each standby against its primary at the same stage; the narrower ones listed with the stage and the setting');
+    my $text = flat(UUT::_frame_check_lines($fc, 'cycle'));
+    like($text, qr/Standby VP width: 2 of the 3 standbys whose primary's VPs are known keep fewer VPs than the primary\. Until VPs are added at takeover, the workload cannot run at the width it has on the primary: k2 for px: this cycle 2 against 3 \(standby_vps = own\); n1 for pw: at target 1 against 5 \(standby_vps = own\)\./,
+         'the rationale names them');
+    # The lookup of a planning cycle carries the primary's VPs for a primary on another frame.
+    delete $w{pw};
+    my $cross = UUT::_frame_check(\%w, { %$agreed, processors => 40 }, undef, $END,
+        { n1 => { requirement => 1.8, VPs => 5, cycleVPs => 6, source => 'the target of pw in its plan of this planning cycle (frame FB)' },
+          k1 => { requirement => 1.8, VPs => 5, cycleVPs => 6, source => 'the target of pw in its plan of this planning cycle (frame FB)' } });
+    is_deeply([ map { $_->{standby} } @{ $cross->{takeover}{width}{narrow} } ], [qw(k2 n1)], 'the same from the plan of the primary\'s frame in the cycle');
+    is_deeply([ (grep { $_->{standby} eq 'n1' } @{ UUT::_frame_check(\%w, { %$agreed, processors => 40 }, undef, $END)->{takeover}{unknown} })[0]{type} ], ['haStandbyFixed'],
+              'without the lookup its requirement is unknown, with the reason an applied one has');
+    delete $w{n1};
+    delete $w{k2};
+    like(flat(UUT::_frame_check_lines(UUT::_frame_check(\%w, { %$agreed, processors => 40 }, undef, $END,
+        { k1 => { requirement => 1.8, VPs => 5, cycleVPs => 6, source => 'x' } }), 'cycle')),
+        qr/Standby VP width: the standby whose primary's VPs are known keeps at least its primary's VPs, this cycle and at target\./, 'none narrower: said so');
+    unlike(flat(UUT::_frame_check_lines($hc, 'analysis')), qr/keep fewer VPs/, 'the frame above has no narrower standby');
+}
 
 done_testing();
