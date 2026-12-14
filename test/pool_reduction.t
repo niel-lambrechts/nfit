@@ -18,7 +18,8 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $name (qw(_pool_whole_units _pool_reduction_members _pool_reduction_candidate _pool_reduction_text _pool_reduction_parts _exposure_tolerance _pool_units_text))
+for my $name (qw(_pool_whole_units _pool_reduction_members _pool_reduction_candidate _pool_reduction_text _pool_reduction_parts _exposure_tolerance _pool_units_text
+                  _ha_target_of_member _lpar_present _days_before_end _safe_dig))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -28,7 +29,9 @@ package UUT;
 use Scalar::Util qw(looks_like_number);
 use List::Util qw(max min);
 use JSON;
+use Time::Piece;
 our $FLOAT_EPSILON = 1e-9;
+our $PRESENCE_GRACE_DAYS = 2;
 our $STRUCTURAL_ENT_TOLERANCE = 0.005;
 our %MEMBER_EXPOSURE_RULES = (localScarceAbsCores => 0.10, localScarceRel => 0.02);
 our %POOL_REDUCTION_RULE = (minDays => 28, minCoverage => 0.99, minDayCoverage => 0.90);
@@ -123,6 +126,25 @@ foreach my $kind (qw(share_pending share_installed fixed fixed_not_applied))
 {
     my $w = UUT::_pool_reduction_candidate($evidence->(peak => 1.20), $pool->(12, [ act => 4.0, 1.0, 1.0 ], [ $kind => 3.0, 0.6, 0.6 ]), $known);
     is_deeply([ $w->{verdict}, @{ $codes->($w->{reasons}) } ], ['withheld', 'takeover'], "unknown takeover need withholds the reduction alike: $kind");
+}
+# A fixed standby (D-062): its requirement as the frame check reads it, from its primary's plan on this frame at the
+# analysis end, or from the plan of its primary's frame in the planning cycle (finalisation).
+{
+    my $primary = sub { my ($ent, $last) = @_; return { planningProfile => 'P', lastSampled => $last, profiles => { P => { entitlement => $ent, recommendedVPs => 4 } } }; };
+    my $fixed = sub { my ($p) = @_; return { estateRole => 'standby', role => { type => 'haStandbyFixed', fixedEntitlement => 0.10, primary => $p } }; };
+    my $m = UUT::_pool_reduction_members({
+        prim => $primary->(3.2, '2026-11-30'), gone => $primary->(4.0, '2026-10-01'),
+        fixed_here => $fixed->('prim'), fixed_left => $fixed->('gone'), fixed_cross => $fixed->('elsewhere'), fixed_unknown => $fixed->('nowhere'),
+        fixed_none => $fixed->(undef),
+    }, undef, { end => '2026-11-30', fixedTakeovers => { fixed_cross => { requirement => 5.1, source => 'the target of elsewhere in its plan' },
+                                                         fixed_unknown => { reason => 'no frame analysed in this planning cycle holds its primary nowhere' } } });
+    is_deeply([ map { $m->{$_}{Takeover} } qw(fixed_here fixed_left fixed_cross fixed_unknown fixed_none) ], [ 3.2, undef, 5.1, undef, undef ],
+              'fixed standby: the primary\'s target on this frame, or from its frame in the cycle; unknown where its primary left or is not found');
+    my $w = UUT::_pool_reduction_candidate($evidence->(peak => 1.20), $pool->(12, [ prim => 4.0, 3.2, 3.2 ], [ fixed_here => 0.1, 0.1, 0.1 ]), $m);
+    is_deeply([ $w->{verdict}, $w->{takeover}{state} ], [ 'candidate', 'known' ], 'a pool with a fixed standby whose requirement is known: a candidate again');
+    is($w->{candidate}, 7, 'sized for the takeover: 3.30 of entitlements plus the 3.10 the standby takes on, 7 units');
+    is(UUT::_pool_reduction_members({ fixed_here => $fixed->('prim'), prim => $primary->(3.2, '2026-11-30') })->{fixed_here}{Takeover}, 3.2,
+       'without an analysis end every LPAR counts as present (as the frame check)');
 }
 my $v = UUT::_pool_reduction_candidate($evidence->(peak => 1.20), $pool->(12, [ vios => 2.0, 1.5, 1.5 ], [ workload_bearing => 3.0, 0.6, 0.6 ]), $known);
 is_deeply([ $v->{verdict}, $v->{takeover}{state}, $v->{candidate} ], ['candidate', 'none', 3], 'a VIOS and a workload-bearing node need no takeover provision: 2.10 of entitlements, 3 units');
