@@ -310,8 +310,12 @@ class CycleFinaliseTests(unittest.TestCase):
         self.assertNotIn('Cycle Finalisation (planning cycle', P.text(outputs(root, 'SYSHA2')['rationale']))   # no figure of that frame changed
         # The footprint leads with the frames and what needs attention.
         footprint = P.text(os.path.join(root, 'cycle', 'cycle-footprint.txt'))
-        self.assertIn('Recommended Managed System Actions (Balance = shared capacity less the Cycle EC):', footprint)
-        self.assertRegex(footprint, r'\n  SYSHA1\s+\d+\s+\d+\.\d\d\s+\d+\.\d\d\s+\d+\.\d\d\s+[+-]\d+\.\d\d  none\n')
+        self.assertIn('Recommended Managed System Actions:', footprint)
+        self.assertIn('This cycle: EC net = Cycle EC less Current EC; Unallocated = shared capacity less the Cycle EC.', footprint)
+        # EC net signed (a reduction with a minus), Unallocated without a sign (review of 14 December 2026).
+        self.assertRegex(footprint, r'\n  SYSHA1\s+\d+\s+\d+\.\d\d\s+\d+\.\d\d\s+\d+\.\d\d\s+-\d+\.\d\d\s+\d+\.\d\d  none\n')
+        self.assertIn('At full target, 1.73 of the 2.53 units carry workload; 0.80 are PowerHA standbys.', ' '.join(footprint.split()))
+        self.assertRegex(footprint, r'\n    of which workload\s+1\s+1\.50\s+0\.82\s+0\.82\n    of which PowerHA standbys\s+1\s+1\.50\s+0\.80\s+0\.80\n')
 
     def test_a_second_finalisation_changes_nothing(self):
         root = self.roots['primary_first']

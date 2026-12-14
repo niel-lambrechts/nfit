@@ -21,7 +21,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 for my $name (qw(_rationale_assemble _plan_lpar_records _plan_lpar_status_text _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines
-                 _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _cycle_frame_attention _cycle_attention_lines
+                 _lpar_present _days_before_end _safe_dig _structural_shown_value _rationale_wrap _pool_reduction_parts _cycle_action_lines _unallocated_text _table_with_label _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _cycle_frame_attention _cycle_attention_lines
                  _rationale_lpar_split _rationale_lpar_context _rationale_lpar_derived _rationale_lpar_layout _rationale_profiles_path _rationale_align_labels _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_fit_prose
                  _mgsys_name _mgsys_configured_name _plan_lpar_summary_blocks _cut_population_note _cycle_guarantee_check _assert_budget_invariant _pool_units_text _plan_frame_action_lines _plan_place_frame_action))
 {
@@ -458,8 +458,11 @@ is_deeply([ UUT::_cycle_frame_attention({ pools => [] }, 'standbys unresolved') 
 is_deeply([ UUT::_cycle_frame_attention(undef, 'not analysed') ], ['not analysed'], 'attention: a frame that was not analysed');
 is_deeply([ UUT::_cycle_frame_attention({ %$footprint, uncommitted => { CurrentCycle => 2, Full => 2 }, pools => [], trials => 2 }, 'final') ], ['2 pool trial increases'], 'attention: a trial increase of a pool is named (v10 B9c)');
 my @attention = UUT::_cycle_attention_lines([ { frame => 'F1', state => 'final', footprint => $footprint }, { frame => 'F2', state => 'not analysed' } ]);
-like($attention[2], qr/^  F1\s+12\s+14\.00\s+12\.50\s+10\.70\s+-0\.50  shared-capacity shortfall; 1 pool maximum to raise$/, 'the attention table: a frame, its figures and its balance this cycle');
-like($attention[3], qr/^  F2\s+-\s+-\s+-\s+-\s+-  not analysed$/, 'and a frame without a footprint');
+like($attention[1], qr/^\s+This cycle$/, 'the columns of this cycle are labelled (review of 14 December 2026)');
+my $attention_text = join("\n", @attention);
+like($attention_text, qr/^  F1\s+12\s+14\.00\s+12\.50\s+10\.70\s+-1\.50\s+short 0\.50  shared-capacity shortfall; 1 pool\s+maximum to raise$/m,
+     'the attention table: a frame, its figures, its net change and its shortfall this cycle (no sign carries the meaning)');
+like($attention_text, qr/^  F2\s+-\s+-\s+-\s+-\s+-\s+-  not analysed$/m, 'and a frame without a footprint');
 
 # --- The guarantee check of a published pair (v10 B9c) ---------------------------------------
 {

@@ -37,7 +37,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _coarse_review_text _coarse_review_advisories _coarse_review_action _assess_pool_entitlement_feasibility
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
-                     _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_group_totals _cycle_group_lines _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
+                     _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_group_totals _cycle_group_lines _cycle_role_lines _footprint_workload _unallocated_text _table_with_label _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
                      _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _pool_verdict _thousands _pool_use_cells _pool_use_record _cycle_estate_headline
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
@@ -361,7 +361,11 @@ is(scalar(Text::ParseWords::parse_line(',', 0, $frames->[1])), scalar(@frame_hea
                 { model => 'state-based', frame => 'FC', state => 'final', footprint => $fc });
     my $t = UUT::_cycle_group_totals(\@rows);
     is_deeply($t->{groups}[0], { name => 'DC1', frames => 3, counted => 2, final => 1, lpars => 3, Installed => 6, CurrentCycle => 5.15, Full => 4.4,
-                                 reduced => -1.25, raised => 0.4, net => -0.85, vpNet => -2, vpTargetNet => -2 }, 'group subtotal: allocations and their changes added; its coverage counted');
+                                 reduced => -1.25, raised => 0.4, net => -0.85, vpNet => -2, vpTargetNet => -2, p99 => 0, p99Frames => 0,
+                                 roles => { Workload => { Count => 3, Installed => 6, CurrentCycle => 5.15, Full => 4.4 },
+                                            Vios => { Count => 0, Installed => 0, CurrentCycle => 0, Full => 0 },
+                                            Standby => { Count => 0, Installed => 0, CurrentCycle => 0, Full => 0 } } },
+              'group subtotal: allocations and their changes added; its coverage counted; by role (all workload here)');
     is_deeply([ $t->{groups}[1]{name}, $t->{groups}[1]{Installed}, $t->{groups}[1]{net}, $t->{groups}[1]{vpNet} ], [ undef, 0.5, 0.3, 1 ], 'a managed system without a group stands apart');
     foreach my $field (qw(frames counted final lpars Installed CurrentCycle Full reduced raised net vpNet))
     {
@@ -372,6 +376,13 @@ is(scalar(Text::ParseWords::parse_line(',', 0, $frames->[1])), scalar(@frame_hea
     my $g = join("\n", @$gt);
     like($g, qr/1\.1 Estate Summary\n.*Recommended Managed System Group Actions:.*\n\s+Group\s+Systems\s+LPARs\s+Current EC\s+Cycle EC\s+Target EC\s+EC reduced\s+EC raised\s+EC net\s+VP net\n  DC1\s+2 of 3\s+3\s+6\.00\s+5\.15\s+4\.40\s+-1\.25\s+\+0\.40\s+-0\.85\s+-2\n  \(no group\)\s+1 of 1\s+1\s+0\.50\s+0\.80\s+0\.80\s+0\.00\s+\+0\.30\s+\+0\.30\s+\+1\n  Estate\s+3 of 4\s+4\s+6\.50\s+5\.95\s+5\.20\s+-1\.25\s+\+0\.70\s+-0\.55\s+-1\n/s,
          'the subtotals in 1.1: each group, the managed systems without one, and the estate');
+    # The change columns are this cycle's: one label over them (review of 14 December 2026).
+    my ($label, $head) = $g =~ /Recommended Managed System Group Actions:\n(.*)\n(.*)\n/;
+    is($label =~ s/^\s+//r, 'Change this cycle', 'the change columns are labelled as this cycle\'s');
+    is(length($label) - length($label =~ s/^\s+//r), index($head, 'EC reduced'), 'the label stands over the first change column');
+    my ($summary) = $g =~ /(1\.1 Estate Summary\n.*?)\n1\.2 Estate Actions/s;
+    ok($summary && !(grep { length($_) > 110 } split /\n/, $summary), 'the estate summary keeps within the line width');
+    unlike($g, qr/Entitlement by Role/, 'no role table where no VIO server or PowerHA standby is counted');
     ok(index($g, 'Recommended Managed System Group Actions') < index($g, 'Recommended Managed System Actions'), 'the groups above the managed systems');
     unlike($g, qr/A subtotal adds|of those expected in the group|EC in processing units; changes are/, 'no static note under the group table');
     like($gf->[1], qr/^"C1","[^"]+","DC1","",/, 'frame file: the group of the managed system, before its name (none set here)');
@@ -408,6 +419,34 @@ is(scalar(Text::ParseWords::parse_line(',', 0, $frames->[1])), scalar(@frame_hea
     is_deeply([ @{ $later->{groups}[0] }{qw(counted frames final Installed)} ], [ 3, 3, 2, 6.5 ], 'a later finalisation with one more frame: subtotal and coverage follow');
 }
 like($all, qr/of which VIOS\s+1\s+1\.00\s+1\.50\s+2\.00/, 'VIOS shown as part of the frame, not added to it');
+# Workload apart from the VIO servers and the PowerHA standbys (review of 14 December 2026).
+like($all, qr/of which workload\s+3\s+4\.00\s+4\.50\s+5\.00\n\s+of which VIOS\s+1\s+1\.00\s+1\.50\s+2\.00/, '2.1: the workload line before the VIOS line; the parts add up to the frame');
+like($all =~ s/\s+/ /gr, qr/At full target, 10\.00 of the 14\.00 units carry workload; 4\.00 are VIO servers\. /, 'the headline: workload at full target, a part absent is not named');
+like($all, qr/Entitlement by Role \(Workload = every LPAR except VIO servers and PowerHA standbys\):\n\s+This cycle\n\s+Role\s+LPARs\s+Current EC\s+Cycle EC\s+Target EC\s+EC net\n  Estate\s+Workload\s+6\s+8\.00\s+9\.00\s+10\.00\s+\+1\.00\n\s+VIO servers\s+2\s+2\.00\s+3\.00\s+4\.00\s+\+1\.00\n\s+Total\s+8\s+10\.00\s+12\.00\s+14\.00\s+\+2\.00\n/,
+     'the role table: workload, VIO servers and the total of the estate, this cycle\'s net change beside them');
+like($all, qr/Recommended Managed System Actions:\n\s+This cycle\n  Managed System\s+Shared\s+Current EC\s+Cycle EC\s+Target EC\s+EC net\s+Unallocated\s+Attention\n/, 'managed systems: this cycle\'s net change and what is left unallocated, labelled as this cycle\'s');
+like($all, qr/^  FA\s+8\s+5\.00\s+6\.00\s+7\.00\s+\+1\.00\s+2\.00\s+1 pool maximum to raise;/m, 'net change signed, unallocated without a sign');
+like($all, qr/^  This cycle: EC net = Cycle EC less Current EC; Unallocated = shared capacity less the Cycle EC\.$/m, 'the two columns explained in one line');
+{
+    my ($label, $head) = $all =~ /Recommended Managed System Actions:\n(.*)\n(.*)\n/;
+    is(length($label) - length($label =~ s/^\s+//r), index($head, 'EC net'), 'the label stands over the first column of this cycle');
+}
+unlike($all, qr/Balance = shared capacity|balance counts|\| balance:/, 'no balance in the text: unallocated, or short');
+like($all, qr/\| unallocated: 3\.00 \/ 2\.00 \/ 1\.00/, '2.1: unallocated, current, cycle and target');
+is_deeply([ map { $frame_cell->($frames->[1], $_) } ('Workload Current EC', 'Workload Cycle EC', 'Workload Target EC') ], [ '4.00', '4.50', '5.00' ],
+          'frame file: the workload columns, added at the end');
+is_deeply([ map { UUT::_unallocated_text($_) } (-5.67, 2, -0.001, 0, undef) ], [ 'short 5.67', '2.00', '0.00', '0.00', '-' ], 'unallocated: a shortfall named, never a sign');
+{
+    my $role = sub { my ($n, $i, $c, $f) = @_; return { Count => $n, Installed => $i, CurrentCycle => $c, Full => $f }; };
+    my $np = { name => 'NP', counted => 5, p99Frames => 4, p99 => 231.07, Installed => 10, CurrentCycle => 8.5, Full => 8,
+               roles => { Workload => $role->(3, 6, 5, 5), Vios => $role->(2, 2, 2, 2), Standby => $role->(1, 2, 1.5, 1) } };
+    my @lines = UUT::_cycle_role_lines({ groups => [ $np ], estate => { %$np, name => 'estate', counted => 5 } }, 1);
+    my $r = join("\n", @lines);
+    like($r, qr/^  NP\s+Workload\s+3\s+6\.00\s+5\.00\s+5\.00\s+-1\.00\n\s+PowerHA standbys\s+1\s+2\.00\s+1\.50\s+1\.00\s+-0\.50\n\s+VIO servers\s+2\s+2\.00\s+2\.00\s+2\.00\s+0\.00\n\s+Total\s+6\s+10\.00\s+8\.50\s+8\.00\s+-1\.50$/m,
+         'a group: workload, standbys, VIO servers and their total');
+    like($r =~ s/\s+/ /gr, qr/Measured use of the shared processors, P99 in cores, frames added \(not minute by minute\): NP 231\.07 \(4 of 5 managed systems measured\); Estate 231\.07 \(4 of 5 managed systems measured\)\./,
+         'the measured P99 beside it, added frame by frame, with the frames it covers');
+}
 like($all, qr/Standbys across managed systems: 1 set, 2 UNRESOLVED/, 'unresolved standbys are stated on their frame');
 like(join(' ', map { s/^\s+//r } @$text), qr/Not counted: 1 LPAR last sampled before the analysis end \(48 days earlier\), installed entitlement 19\.00\. It is marked \[HISTORIC\] in the CSV: its figures are a record, not an action for this frame\. Of these, 0 moved to another frame analysed and 1 is seen on no other frame analysed \(not confirmed as moved or removed\)\./, 'the LPAR that left is named as not counted');
 is_deeply([ map { $frame_cell->($frames->[1], $_) } ('Current VP', 'Cycle VP', 'Target VP', 'LPARs Left', 'LPARs Moved', 'LPARs Left Current EC', 'LPARs On Two Systems') ],
