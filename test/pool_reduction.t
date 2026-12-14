@@ -219,4 +219,18 @@ is(UUT::_pool_reduction_text(UUT::_pool_reduction_candidate($evidence->(days => 
     is($unknown->{takeover}{state}, 'unknown', 'a primary that is not found leaves the requirement unknown, as before');
 }
 
+# VPs a standby keeps only for its primary's width (standby_vps) release none of its own demand: not a member change.
+{
+    my $sb = sub { my ($own, $basis) = @_; return { estateRole => 'standby', installedVPs => 4, published => { VPs => 6 },
+        role => { type => 'haStandby', standbyVPs => { policy => 'match_primary', basis => $basis, matched => 1, ownTargetVPs => $own } } }; };
+    my $m = UUT::_pool_reduction_members({ width => $sb->(2, 'plan'), own => $sb->(6, 'plan'), held => $sb->(2, 'installed') });
+    is_deeply([ map { $m->{$_}{TakeoverWidth} } qw(width own held) ], [ 1, 0, 0 ],
+              'a takeover-width increase only where the primary\'s plan set it and its own sizing asks for no more than it has installed');
+    my $busy = $pool->(20, [ a => 2.0, 0.6, 0.8 ], [ s => 0.4, 0.4, 0.4 ]);
+    is(UUT::_pool_reduction_candidate($evidence->(), $busy, { s => { InstalledVP => 4, CycleVP => 6, TakeoverWidth => 1 } })->{verdict}, 'candidate',
+       'a standby raised to its primary\'s VPs does not withhold the reduction');
+    is_deeply($codes->(UUT::_pool_reduction_candidate($evidence->(), $busy, { s => { InstalledVP => 4, CycleVP => 6 } })->{reasons}), ['memberChange'],
+              'more VPs that its own sizing asks for still do');
+}
+
 done_testing();

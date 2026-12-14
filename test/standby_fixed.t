@@ -415,4 +415,19 @@ unlike($one, qr/failover|takeover/i, 'and states no takeover requirement');
     is_deeply([ UUT::_fixed_standby_primary({}) ], [], 'an ordinary LPAR: none');
 }
 
+# --- v10-p3 review (14 December 2026) -------------------------------------------------------
+{
+    # A standby on 2 VPs whose primary is on 1 VP this cycle and 2 at target: not reduced to 1 and raised again later.
+    my $w = UUT::_ha_takeover_width({ policy => 'match_primary', primary => { Source => 'cycle', VP => 2, CycleVP => 1 }, current_vp => 2 });
+    is_deeply([ UUT::_ha_cycle_step(1, 2, $w, 2) ], [ 2, 1 ], 'no VP is removed below the standby\'s target width: 2 kept, not 2 to 1 to 2');
+    is_deeply([ UUT::_ha_cycle_step(1, 4, $w, 2) ], [ 2, 1 ], 'a reduction stops at the target width');
+    is_deeply([ UUT::_ha_cycle_step(1, 1, $w, 2) ], [ 1, 1 ], 'nor does the target width raise this cycle above the primary\'s VPs and the installed ones');
+    is_deeply([ UUT::_ha_cycle_step(1, 2, UUT::_ha_takeover_width({ policy => 'own', primary => { Source => 'cycle', VP => 2, CycleVP => 1 } }), 2) ], [ 1, 1 ],
+              'own: the step of its own sizing, as before');
+    # Without the primary's plan the VPs are held, not matched: one tag, unknown.
+    my $inst = UUT::_ha_takeover_width({ policy => 'match_primary', primary => { Source => 'installed', VP => 8 }, current_vp => 20 });
+    is_deeply([ UUT::_ha_width_tags({ Width => $inst, Matched => 1 }) ], ['[STANDBY_VPS_UNKNOWN]'], 'held at the installed VPs: unknown only, never also matched');
+    is_deeply([ UUT::_ha_width_tags({ standbyVPs => { policy => 'match_primary', basis => 'installed', matched => 1 } }) ], ['[STANDBY_VPS_UNKNOWN]'], 'the same from the plan record');
+}
+
 done_testing();
