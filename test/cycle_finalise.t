@@ -41,7 +41,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _pool_verdict _thousands _pool_use_cells _pool_use_record _cycle_estate_headline
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
-                     _protected_level_outcome _protected_level_held_pair _protected_level_hold
+                     _protected_level_outcome _protected_level_held_pair _protected_level_hold _ha_standby_level_hold _ha_width_after_hold
                      _plan_refresh_text _plan_derived_blocks _plan_pool_lines _plan_pool_measured _plan_pool_notes _plan_lpar_records _plan_lpar_status_text
                      _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines _structural_pool_lines _pool_shortfall_action
                      _plan_lpar_summary_blocks _cycle_finalised_notices _entitlement_totals_table _cycle_guarantee_check _assert_budget_invariant _plan_frame_action_lines _plan_place_frame_action))
