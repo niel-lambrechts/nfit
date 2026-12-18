@@ -4,7 +4,7 @@ This document details the major milestones and feature introductions throughout 
 
 ---
 
-### **Version 10 (10.26.352.0) - Pool Evidence, Planning Cycles and Takeover-Aware PowerHA Sizing**
+### **Version 10 (10.26.353.0) - Pool Evidence, Planning Cycles and Takeover-Aware PowerHA Sizing**
 
 nFit v10 sizes the CPU entitlement and VPs of every LPAR on the evidence of what its pool actually supplied, and
 plans the estate as one planning cycle. Sizing policy version 0.3.0 (Right-Sizing Policy Contract).
@@ -27,7 +27,7 @@ plans the estate as one planning cycle. Sizing policy version 0.3.0 (Right-Sizin
   one recoverable generation.
 - **Forecasting:** `nfit-forecast` carries the suite version and states the date basis of the history it reads.
 - **Fixes** include the profile-hours clock, the growth cap, weekday filtering, interval-scaled smoothing, moved
-  LPARs, and start-up on a new installation.
+  LPARs, start-up on a new installation, and figures that depended on the host's time zone.
 
 The release notes describe each change, the behaviour changes on upgrade and the known limitations.
 
