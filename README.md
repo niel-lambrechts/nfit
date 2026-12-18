@@ -19,7 +19,7 @@
 
 **nFit** is a sophisticated analysis suite designed to assist with AIX and Linux on Power LPAR CPU right-sizing. It leverages historical performance data from NMON (`PhysC` - Physical CPU consumed) and Run-Queue (`RunQ`) to provide data-driven, statistically sound entitlement recommendations. The suite moves beyond subjective "eye-balling" of performance graphs by offering a consistent, automatable, and deeply configurable approach to capacity planning.
 
-At its core, nFit helps you optimise resource utilisation by ensuring critical workloads have the guaranteed CPU they need while identifying potential savings by accurately sizing less critical systems. With its v4 architecture, it can process vast NMON archives with incredible speed, making it suitable for both ad-hoc analysis and large-scale, continuous capacity management.
+At its core, nFit helps you optimise resource utilisation by ensuring critical workloads have the guaranteed CPU they need while identifying potential savings by accurately sizing less critical systems. With its single-pass engine, it can process vast NMON archives quickly, making it suitable for both ad-hoc analysis and large-scale, continuous capacity management.
 
 To provide maximum flexibility, nFit can process this performance data from two distinct sources:
 
@@ -39,237 +39,121 @@ The following example provides a basic animated visualisation of how nFit applie
 
 ![nFit Smoothing Thumbnail](./examples/nfit-smoothing.gif)]
 
-## 🚀 QuickStart
+## 🚀 QuickStart (v10)
 
-This guide will help you get the `nFit Suite` up and running quickly.
+nFit v10 sizes the CPU entitlement and virtual processors (VPs) of every LPAR on a managed system from staged
+performance data, and plans the estate as one **planning cycle**. The full description of what changed is in
+`doc/nFit v10 Release Notes.md`.
 
-**1. Installation / Setup**
+**1. Get the release**
 
-* **Clone the repository:**
-    ```bash
-    git clone https://github.com/niel-lambrechts/nfit nmon-fit
-    cd nmon-fit
-    ```
-* **Make Scripts Executable:**
-    ```bash
-    chmod +x nfit nfit-profile nfit-plot
-    ```
-* **Install Python Dependencies (for `nfit-plot`):**
-    ```bash
-    pip install -r requirements.txt
-    ```
-    *(Ensure you have Python 3 and pip installed.)*
-* **(Optional) Add to PATH or Create Symlinks:** For easier execution from any directory:
-    * Add the `nmon-fit` directory to your system's `PATH` environment variable.
-    * Or, create symbolic links to the scripts in a directory already in your `PATH` (e.g., `~/bin/` or `/usr/local/bin/`):
-        ```bash
-        # Example for adding to ~/bin
-        mkdir -p ~/bin
-        ln -s "$(pwd)/nfit" ~/bin/nfit
-        ln -s "$(pwd)/nfit-profile" ~/bin/nfit-profile
-        ln -s "$(pwd)/nfit-plot" ~/bin/nfit-plot
-        # Ensure ~/bin is in your PATH (add to .bashrc, .zshrc, etc.)
-        # export PATH="$HOME/bin:$PATH"
-        ```
+Download `nfit-<version>-<commit>.tar.gz` from the GitHub release and unpack it. The release archive holds every
+program, including `nfit-forecast`, which is kept in its own repository; `PACKAGE.txt` names the commits it was built
+from. The GitHub "Source code" archive of this repository does **not** include `nfit-forecast`. From a source
+checkout, place the `nfit-forecast` repository beside this one; `nmon-fit/nfit-forecast` is a link to it.
 
-**2. Initial Configuration**
+```bash
+tar -xzf nfit-<version>-<commit>.tar.gz
+cd nfit-<version>
+./nfit-profile --version
+```
 
-The scripts use configuration files to define profiles, frame setups, and VM entitlement scenarios. Default templates are provided in the `etc/` directory and more specific examples in the `examples/` directory.
+**2. Install the prerequisites**
 
-* **Create `etc/` Directory (if it doesn't exist in your working copy for user configs):**
-    ```bash
-    mkdir -p etc
-    ```
-* **Copy Default Configuration Files:** Choose a starting set of `.default` files from the `etc/` directory (if you provide them there) or the themed examples from the `examples/` directory. Copy them into your working `etc/` directory (or the script's root directory if the scripts are coded to fall back there) and remove the `.default` or `.example` suffix.
-    * **For `nfit-profile` (defines calculation profiles):**
-        ```bash
-        cp examples/nfit.profiles.cfg.general_enterprise.example etc/nfit.profiles.cfg
-        ```
-    * **For `nfit-plot` (defines physical frames and plotting scenarios):**
-        ```bash
-        cp examples/nfit.mgsys.cfg.general_enterprise.example etc/nfit.mgsys.cfg
-        cp examples/nfit.scenarios.cfg.general_enterprise.example etc/nfit.scenarios.cfg
-        ```
-* **Customise Configuration Files:**
-    * Edit `etc/nfit.profiles.cfg` to adjust the nFit calculation profiles if needed.
-    * Edit `etc/nfit.mgsys.cfg` to accurately reflect your IBM Power frame setup (number of frames, cores per frame, VIO allocations, DC Name).
-    * Edit `etc/nfit.scenarios.cfg` to define the LPAR entitlement scenarios you want to visualise with `nfit-plot`.
+- **Perl 5** with `JSON` (or `JSON::PP`), `List::MoreUtils`, `Time::Piece`, `Digest::SHA` and `Storable`; the other
+  modules are core.
+- **Python 3.9 or later** for `nfit-stage-influxdb` (`requirements-stager.txt`), `nfit-forecast`
+  (`requirements-forecast.txt` in the release archive; `requirements.txt` of its repository: numpy, pandas, scipy,
+  statsmodels, scikit-learn, ruptures) and `nfit-plot` (`requirements.txt`). A virtual environment is recommended;
+  `scripts/run-nfit-cycle-parallel` puts `~/.venvs/nfit-forecast` first on the path when it exists:
 
-**3. Prepare VM Configuration Data**
+```bash
+python3 -m venv ~/.venvs/nfit-forecast && . ~/.venvs/nfit-forecast/bin/activate
+pip install -r requirements.txt -r requirements-forecast.txt -r requirements-stager.txt
+```
 
-`nfit-profile` can merge data from a VM configuration inventory CSV file.
+**3. Configure**
 
-* **Create your VM Configuration CSV:** This file should list your VMs and their attributes.
-* **Required Columns:** `hostname`, `serial`, `systemtype`, `procpool_name`, `procpool_id`, `entitledcpu`, `maxcpu`.
-* **Format:** See `examples/config-all.csv.example` for the expected structure.
-* **Save as:** For example, `config-all.csv` (either in the script's root or `etc/` directory, or specify the path with the `-config` option when running `nfit-profile`).
+| File | Purpose |
+|---|---|
+| `etc/nfit.profiles.cfg` | The sizing profiles (shipped) |
+| `etc/nfit.vms.cfg` | Tiers, roles (VIOS, PowerHA), calendars and `[GLOBAL]` settings. Start from `etc/nfit.vms.cfg.sample`; set `timezone` in `[GLOBAL]` |
+| `etc/nfit.seasonality.cfg` | Seasonal events. Start from `etc/nfit.seasonality.cfg.sample` |
+| `etc/influxdb.conf` | InfluxDB access for the stager: a `[database]` section with `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE` (and `VERSION = 1`). Holds credentials: keep it private |
+| `--config <csv>` | The VM configuration inventory (see `examples/VM-configs.csv`) |
 
-**4. Obtain Managed System Data**
+**4. Stage the data** (one directory per managed system under `stage/`)
 
-** NJMON/NIMON:**
-- Open Grafana NJMON
-- Open Whole Server by Serial Number
-- Navigate to the graph Physical Consumed CPU - SERIAL
-- Select Last 90 days under the time period. Wait for the load to complete (spinning circles must disappear)
-- Click on the triangle shape on the title, and select Inspect data
-- Click on Data options, and under Show data frame select Series joined by time
-- Download the CSV file
+```bash
+# From InfluxDB (njmon): PhysC, PhysB and pool evidence, 90 days
+./nfit-stage-influxdb --mgsys <serial> --days 90
+# From NMON files
+./nfit-stage-nmon --srcdir /archive/nmon --days 90
+```
 
-**NMON Data-files:**
-- Make sure the directory containing your 90-day (recommended: 1-3 months) is accessible to nFit.
+Pool evidence and PhysB come from InfluxDB/njmon data only; NMON-staged data is sized without them.
 
-**5. Run `nfit-profile` to Generate Sizing Data**
+**5. Run a planning cycle**
 
-This script will run `nfit` multiple times based on your `etc/nfit.profiles.cfg` and produce a comprehensive CSV output.
+```bash
+scripts/run-nfit-cycle-parallel --stage stage --cycle cycles/2026-12 --config config-all.csv --verify-repeat
+```
 
-* **Command - NMON data-files:**
-    ```bash
-    ./nfit-profile --match-runq-perc-to-profile --nfit-enable-windowed-decay --nmondir /path/to/your/vm.nmon.gz -config /path/to/your/config-all.csv > nfit_sizing_report.csv
-    ```
-    *(Replace paths with your actual file locations. Add other options like `-s <startdate>`, `-r` or `-u` for rounding as needed.)*
+Each managed system is analysed into the cycle, then the cycle is finalised once, so that standbys, moved LPARs and
+pools that span frames are resolved together. Read `cycles/2026-12/cycle-footprint.txt` first, then the CPU and Pool
+Plan at the head of each system's rationale, then the CSV (under `cycles/2026-12/final/`).
 
-* **Command - NIMON:**
-    ```bash
-    ./nfit-profile --match-runq-perc-to-profile --nfit-enable-windowed-decay -f /path/to/your/nmon_data.csv -config /path/to/your/config-all.csv > nfit_sizing_report.csv
-    ```
-    *(Replace paths with your actual file locations. Add other options like `-s <startdate>`, `-r` or `-u` for rounding as needed.)*
+Every LPAR has three figures:
 
-* **Output:** `nfit_sizing_report.csv` (or your chosen output file) will contain the aggregated metrics for each VM.
+| Figure | Meaning |
+|---|---|
+| **Current** | What is installed today |
+| **Cycle** (Cycle EC / Cycle VP) | What to configure in this planning cycle, within the safe steps of one cycle, in the order the Action column states |
+| **Target** (Target EC / Target VP) | The end state the evidence supports; reached over one or more cycles |
 
-**6. Utilise Data in Your Sizing Spreadsheet**
+**6. History, seasonal analysis and forecasting**
 
-* **Spreadsheet Template:** Use a spreadsheet application (like Microsoft Excel, LibreOffice Calc, Google Sheets). You can base your layout on the concepts provided in `examples/nFit.xlsx`.
-* **Import/Copy Data:**
-    * Open `nfit_sizing_report.csv`.
-    * Copy the data from this CSV.
-    * Paste it into a dedicated sheet in your main sizing spreadsheet.
-* **Apply Logic:** Your main sizing spreadsheet should have:
-    * A column for your VMs (matching the "VM" column from `nfit-profile` output).
-    * A "Type" column (e.g., "O1", "B2", "G3") which you manually populate/maintain based on business requirements for each VM.
-    * The "Hint", "Pattern", "Pressure", "Serial", "SystemType", etc., columns from `nfit-profile`.
-    * Columns for each metric generated by `nfit-profile` (Peak, P-99W1, G1-99W5, etc.).
-    * Your "Current - ENT" column.
-    * **"NFIT - ENT" (Recommended Entitlement):** This column will use a formula (e.g., `VLOOKUP` or `INDEX/MATCH` in Excel) to look up the value from the appropriate metric column (P-99W1, G1-99W5, etc.) based on the "Type" code you've assigned to the VM. It should also incorporate your PowerHA standby logic (e.g., halving the looked-up value if it's a standby node).
-    * "NETT" and "NETT%" columns with formulas to calculate the difference and percentage change.
+```bash
+scripts/run-nfit-cycle-parallel --stage stage --cycle cycles/2026-12 --config config-all.csv \
+    --update-history --seasonal --forecast <EVENT>
+./nfit-forecast --nmondir stage/<serial> --tournament
+```
 
-By following these steps, you can integrate the `nFit Suite` into your capacity planning workflow to generate data-driven right-sizing recommendations. Remember to consult the detailed documentation for each script (`nfit -h`, `nfit-profile -h`, `nfit-plot --help`, and the `.md` files in `doc/`) for more information on all available options and configurations.
+`--update-history` keeps the monthly history beside the staged data (`history/<serial>`), `--seasonal` analyses the
+events of `etc/nfit.seasonality.cfg`, and `--forecast` runs `nfit-forecast` for an event. The model tournament runs
+only with `--tournament`.
 
-### 📸 Example Output
+A single managed system can be analysed on its own: `./nfit-profile --nmondir stage/<serial> --config config-all.csv
+--decay-over-states`. Each program describes its options with `--help`.
 
-![nFit Excel output example](doc/screenshot-xlsx.png)
+**7. Upgrading from v9**
+
+Read "Behaviour changes on upgrade" and "Upgrade guidance" in the release notes. In short: set `timezone`, review the
+calendars and the VIOS and PowerHA settings (`vios_sizing`, `ha_sizing`, `standby_vps`), expect the first run and the
+first history update to be uncached, and run the estate as one planning cycle.
 
 ## Components
 
-The nFit Suite currently consists of three main components:
-
-1.  **`nfit` (Perl):**
-    * The core analysis engine that processes data from a staged NMON data-file directory or legacy CSV exports.
-    * Parses NMON `PhysC` data (exported to CSV).
-    * Features a multi-level caching system for near-instant re-analysis.
-    * Calculates rolling average CPU utilisation and specified percentiles of these averages.
-    * Automatically detects historical changes in VM configuration (CPU, SMT) using **Configuration State Windowing**.
-    * Can identify absolute peak CPU consumption.
-    * Offers extensive filtering options for time-of-day (including "online" and "batch" presets), weekends and statistical thresholds.
-    * Includes an advanced filter (`--filter-above-perc`) to focus percentile calculations on periods of higher sustained load.
-    * Provides options for rounding results to align with hardware entitlement increments.
-    * Outputs results per VM to STDOUT, status/errors to STDERR.
-
-2.  **`nfit-profile` (Perl):**
-    * An orchestration tool that automates multiple runs of `nfit`.
-    * Reads a set of predefined "profiles" from an INI configuration file (`nfit.profiles.cfg`). Each profile defines a specific combination of `nfit` flags (percentile, window, time filters, etc.).
-    * Runs `nfit` for each defined profile.
-    * Always runs `nfit` with the `-k` flag to capture absolute peak usage.
-    * Performs Run-Queue analysis to assess for CPU pressure and identifies constrained "Hot Thread" workloads.
-    * Optionally merges static VM configuration data (e.g., serial number, system type, current entitlement, max CPU) from another CSV file (`config-all.csv` by default).
-    * Generates heuristic "Hint", "Pattern", and "Pressure" columns based on the collected metrics and VM configuration to provide quick insights.
-    * Aggregates all results into a single, comprehensive CSV output with heuristic "Hint" and "Pattern" columns to guide planners.
-
-3.  **`nfit-plot` (Python):**
-    * A visualisation tool to generate capacity charts.
-    * Reads frame infrastructure details from `nfit.mgsys.cfg` (number of frames, cores/VIOs per frame, DC name).
-    * Reads LPAR entitlement scenarios (per-frame LPAR entitlements for different what-if scenarios) from `nfit.scenarios.cfg`.
-    * For each defined scenario, it generates:
-        * A DC-Wide Summary Chart: Visualising total capacity, allocations (VIO, LPARs), available headroom, and comparison against the Frame Evacuation Target for the entire Data Centre.
-        * Per-Frame Detail Charts: Visualising capacity, allocation, headroom for each individual frame, and its contribution target for frame evacuation.
-    * Outputs charts as PNG files to `/tmp/`.
-
-4. **`nfit-stage` (Perl):**
-    * The preparatory utility that scans a source directory of NMON files.
-    * Selects a subset based on a date range (--days or --startd/--endd) and an optional VM whitelist.
-    * Creates an optimised "staging directory" containing symbolic links to the target files, which enables nfit's high-performance caching engine.
+| Program | Language | Role |
+|---|---|---|
+| `nfit-stage-influxdb` | Python | Stages InfluxDB (njmon) data, PhysB and pool evidence into `stage/<serial>` |
+| `nfit-stage-nmon` | Perl | Stages NMON files into the same layout |
+| `nfit` | Perl | Single-pass engine: percentiles, peaks, clipping and growth over the staged data |
+| `nfit-profile` | Perl | Sizing: profiles, tiers, entitlement and VP recommendations, roles, pools, planning cycles, history, rationale and CSV |
+| `nfit-forecast` | Python | Forecasting from the history, seasonal events and the model tournament (own repository) |
+| `nfit-plot` | Python | Capacity charts of frame scenarios |
+| `scripts/run-nfit-cycle-parallel` | Bash | Runs a planning cycle over several managed systems |
+| `scripts/nfit-package` | Bash | Builds the release archive |
 
 ## Core Methodology
 
-The underlying sizing methodology (primarily implemented in `nfit` and orchestrated by `nfit-profile`) is based on:
+nFit sizes each LPAR on the credible peaks and percentiles of its measured CPU use in its business hours, with
+growth, run-queue and VP-width evidence, and a guarantee by service tier. Where the data holds PhysB and pool
+observations, a reduction is checked against the pool contention actually observed. The sizing policy and its
+version are defined in the *Tier-Aware CPU and VCPU Right-Sizing Policy Contract*; the rationale of every run states
+the policy version and explains each figure.
 
-- **Data Source:** Typically 90 days of 1-minute interval AIX `PhysC` and `RunQ` data from NMON.
-- **Primary Metrics:**
-    - **Absolute Peak:** For highest-tier systems.
-    - **Percentiles of Rolling Averages:** For various tiers of sustained load, using different window sizes (W) and percentile targets (P). Common profiles include P99W5, P98W10, P95W15, P90W15.
-    - **Run-Queue Saturation**: To identify CPU queuing and constraint.
-- **Filtering:** Includes date, time-of-day (with `-online`/`-batch` presets and `-no-weekends` option), and a statistical filter (`--filter-above-perc`) to focus on relevant busy periods.
-- **Contextual Analysis**: The engine understands a VM's configuration history and weights recent data more heavily to produce relevant recommendations.
-- **Tiering Concept:** The generated profiles are designed to map to different service tiers, allowing for differentiated sizing based on business criticality.
-- **Heuristics (in `nfit-profile`):** Suggests workload pattern (Online/Batch/General), CPU usage shape (Peaky/Steady), and potential CPU pressure (based on P-99W1 vs. maxCPU) to aid planners.
-
-For a more detailed explanation of the methodology, see `doc/nFit Suite - Features and Sizing Methodology Overview.md`.
-
-There is also a Python-based animation of the basic program principles available at `examples/animate-nfit.py`.
-
-## Prerequisites
-
-- **For `nfit`, `nfit-profile` and `nfit-stage` (Perl):**
-    - Perl 5.x
-    - Core Perl Modules: `Getopt::Long`, `File::Temp`, `List::Util`, `POSIX` (for `ceil`), `Time::Piece`. These are generally standard.
-    - Non-Core Modules: Storable (`cpan install Storable`)
-- **For `nfit-plot` (Python):**
-    - Python 3.x
-    - `matplotlib` library (`pip install matplotlib`)
-    - `numpy` library (`pip install numpy`)
-    (These can be installed from the `requirements.txt` file: `pip install -r requirements.txt`)
-
-## Basic Usage
-
-**(Ensure scripts are executable and configuration files are in place or paths specified)**
-
-
-* **`nfit-stage` (Staging Tool):**
-    ```bash
-    # Create a staging directory with the last 90 days of data
-    ./nfit-stage --srcdir /archive/nmon --stagedir /nfit/run_q2 --days 90 --cleanup
-    ```
-
-* **`nfit` (Core Analyser):**
-    ```bash
-    ./nfit -f <nmon_data.csv> -p 95 -w 15 -online -no-weekends
-    ./nfit -f <nmon_data.csv> -k -vm myvm01 -s 2025-04-01
-    ./nfit -h # For all options
-    ```
-
-* **`nfit-profile` (Profile Runner & CSV Generator):**
-    ```bash
-    # Recommended usage:
-    ./nfit-profile --match-runq-perc-to-profile --nfit-enable-windowed-decay -config vm_config.csv -pc physc.csv -rq runq.csv > /tmp/nfit-mgsysname.csv 
-    # Using default config file locations (./etc/ or ./):
-    ./nfit-profile -f <nmon_data.csv> > full_report.csv
-    ./nfit-profile -f <nmon_data.csv> -config my_vm_inventory.csv -u > rounded_report.csv
-    ./nfit-profile -h # For all options
-    ```
-
-* **`nfit-plot` (Visualisation Tool):**
-    ```bash
-    # Using default config file locations (./etc/ or ./):
-    ./nfit-plot
-    ./nfit-plot --mgsys-config custom_frames.cfg --scenarios-config custom_scenarios.cfg
-    ./nfit-plot -h # For all options
-    ```
-    *(Charts are saved to ./output/)*
-
-## Output
-
-* **`nfit`:** Prints results to STDOUT in the format `VMName: PXX=Value Peak=Value`. Status messages to STDERR.
-* **`nfit-profile`:** Prints a comprehensive CSV table to STDOUT. Status messages to STDERR. Key columns include VM, Hint, Type (user-defined), Pattern, Pressure, config data, Peak, all profile results, Current Entitlement, and blank columns for spreadsheet formulas.
-* **`nfit-plot`:** Saves PNG chart images to `./output/`, showing DC-wide and per-frame capacity scenarios. Prints status messages to STDOUT.
+There is also a Python-based animation of the basic smoothing principles at `examples/animate-nfit.py`.
 
 ## Contributing
 

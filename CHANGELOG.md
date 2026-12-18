@@ -4,6 +4,35 @@ This document details the major milestones and feature introductions throughout 
 
 ---
 
+### **Version 10 (10.26.352.0) - Pool Evidence, Planning Cycles and Takeover-Aware PowerHA Sizing**
+
+nFit v10 sizes the CPU entitlement and VPs of every LPAR on the evidence of what its pool actually supplied, and
+plans the estate as one planning cycle. Sizing policy version 0.3.0 (Right-Sizing Policy Contract).
+
+- **Pool evidence and PhysB.** `nfit-stage-influxdb` collects PhysB (busy threads) and pool observations. A reduction
+  is checked against the pool contention actually observed: a cut below an LPAR's protected level is held.
+- **This cycle and the target.** Every LPAR has a Current, a Cycle (what to configure now, within the safe steps of
+  one cycle) and a Target figure, for entitlement and VPs, with the order of the change.
+- **Planning cycles.** `scripts/run-nfit-cycle-parallel` analyses the managed systems into one cycle and finalises
+  it once: PowerHA standbys across frames, moved LPARs and frame checks are resolved together; `cycle-footprint`
+  reports the estate.
+- **Business hours on the site's clock**, calendars by LPAR, each profile protected against its own hours' credible
+  peak, growth measured over operating days, smoothing that restarts after gaps.
+- **VPs:** width evidence (PhysB, run queue), one VP of burst capacity, reduction safety (CLEAR, CAUTION, BLOCK).
+- **VIOS and PowerHA:** VIOS pairs sized together (`vios_sizing`); PowerHA standbys by share or fixed entitlement
+  (`ha_sizing`), keeping their primary's VPs for takeover (`standby_vps`).
+- **Pools and frames:** pool reduction candidates, the default pool and frame check, and a known single-takeover
+  check.
+- **History** on local operating days with stated measurement definitions; only changed months are rewritten, with
+  one recoverable generation.
+- **Forecasting:** `nfit-forecast` carries the suite version and states the date basis of the history it reads.
+- **Fixes** include the profile-hours clock, the growth cap, weekday filtering, interval-scaled smoothing, moved
+  LPARs, and start-up on a new installation.
+
+The release notes describe each change, the behaviour changes on upgrade and the known limitations.
+
+---
+
 ### **Version 6 - Single Pass Engine and Business Cycle Awareness (Seasonality Engine)**
 
 nFit v6 represents the culmination of four months of intensive development focused on performance, forecasting sophistication, and production-readiness. Building upon the enterprise integration capabilities introduced in v5, this release addresses two critical challenges in large-scale capacity planning:
