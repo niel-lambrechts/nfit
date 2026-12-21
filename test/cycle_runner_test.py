@@ -118,5 +118,128 @@ class RunnerHistoryTests(unittest.TestCase):
             self.assertEqual(c[c.index('--config') + 1], config)
 
 
+
+class RunnerExpectedSystemsTests(unittest.TestCase):
+    """--cycle-systems (22 December 2026): the expected estate reaches every analysis, selects the systems when --systems
+    is absent, bounds --systems, and a cycle never silently keeps a different list. Errors name no managed system."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='runner-expected-')
+        self.stage = os.path.join(self.tmp, 'stage')
+        for name in ('A', 'B', 'C'):
+            os.makedirs(os.path.join(self.stage, name))
+        self.stub = os.path.join(self.tmp, 'nfit-profile')
+        with open(self.stub, 'w') as fh:
+            fh.write(STUB)
+        os.chmod(self.stub, os.stat(self.stub).st_mode | stat.S_IXUSR)
+        self.log = os.path.join(self.tmp, 'calls.log')
+        self.cycle = os.path.join(self.tmp, 'cycle')
+        self.listed = self.write_list('expected.txt', 'A\nB\n')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_list(self, name, text):
+        path = os.path.join(self.tmp, name)
+        with open(path, 'w') as fh:
+            fh.write(text)
+        return path
+
+    def run_runner(self, *args):
+        env = dict(os.environ, NFIT_PROFILE_CMD=self.stub, STUB_LOG=self.log, FAIL_ON='')
+        r = subprocess.run(['bash', RUNNER, '--stage', self.stage, '--cycle', self.cycle, '--jobs', '1'] + list(args),
+                           capture_output=True, text=True, env=env, timeout=120)
+        calls = []
+        if os.path.exists(self.log):
+            with open(self.log) as fh:
+                calls = [line.split() for line in fh.read().splitlines()]
+        return r, calls
+
+    def analysed(self, calls):
+        return sorted(os.path.basename(c[c.index('--nmondir') + 1]) for c in calls if '--cycle' in c and '--nmondir' in c)
+
+    def test_the_list_selects_the_systems_and_reaches_every_analysis(self):
+        r, calls = self.run_runner('--cycle-systems', self.listed)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.analysed(calls), ['A', 'B'])                     # C is staged but not expected
+        for c in calls:
+            if '--nmondir' in c:
+                self.assertEqual(c[c.index('--cycle-systems') + 1], self.listed)
+        self.assertIn('expected systems (--cycle-systems): 2', r.stdout)
+
+    def test_systems_may_choose_part_of_the_list(self):
+        r, calls = self.run_runner('--cycle-systems', self.listed, '--systems', 'B')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.analysed(calls), ['B'])
+
+    def test_a_system_outside_the_list_is_refused_without_its_name(self):
+        r, calls = self.run_runner('--cycle-systems', self.listed, '--systems', 'A C')
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(calls, [])
+        self.assertIn('--systems: name 2 is not on the --cycle-systems list', r.stderr)
+        self.assertNotRegex(r.stdout + r.stderr, r'\bC\b')
+
+    def test_a_line_that_is_not_one_name_is_refused(self):
+        for text, line in (('A\nB C\n', 2), ('# estate\nA\n', 1), ('A\nB/x\n', 2)):
+            r, calls = self.run_runner('--cycle-systems', self.write_list('bad.txt', text))
+            self.assertEqual(r.returncode, 2, text)
+            self.assertIn('--cycle-systems: line %d is not one managed system name' % line, r.stderr)
+            self.assertEqual(calls, [])
+
+    def test_blank_lines_spaces_carriage_returns_and_a_missing_final_newline_are_accepted(self):
+        r, calls = self.run_runner('--cycle-systems', self.write_list('loose.txt', '\n  A  \r\n\nB'))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.analysed(calls), ['A', 'B'])
+
+    def test_an_empty_or_missing_list_is_refused(self):
+        r, _ = self.run_runner('--cycle-systems', self.write_list('empty.txt', '\n \n'))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('the file names no managed system', r.stderr)
+        r, _ = self.run_runner('--cycle-systems', os.path.join(self.tmp, 'absent.txt'))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('--cycle-systems: file not found or not readable', r.stderr)
+
+    def test_a_cycle_holding_another_list_is_refused_and_the_same_list_accepted(self):
+        os.makedirs(self.cycle)
+        with open(os.path.join(self.cycle, 'expected-systems'), 'w') as fh:
+            fh.write('A\nC\n')
+        r, calls = self.run_runner('--cycle-systems', self.listed)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('the cycle already holds a different list of expected systems', r.stderr)
+        self.assertEqual(calls, [])
+        with open(os.path.join(self.cycle, 'expected-systems'), 'w') as fh:
+            fh.write('B\n A\n')                                                # the same names, another order
+        r, calls = self.run_runner('--cycle-systems', self.listed)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_listed_system_that_is_not_staged_fails_and_is_named_in_the_log_only(self):
+        r, calls = self.run_runner('--cycle-systems', self.write_list('more.txt', 'A\nB\nD\n'))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.analysed(calls), ['A', 'B'])
+        self.assertNotIn('--finalise-cycle', ' '.join(' '.join(c) for c in calls))   # not finalised, as for --systems
+        with open(self.cycle + '.logs/failed.txt') as fh:
+            self.assertIn('D: expected (--cycle-systems) and not staged under --stage', fh.read())
+        self.assertNotRegex(r.stdout + r.stderr, r'\bD\b')
+
+    def test_a_resume_with_every_system_registered_records_the_list(self):
+        os.makedirs(os.path.join(self.cycle, 'runs'))
+        with open(os.path.join(self.cycle, 'cycle.json'), 'w') as fh:
+            fh.write('{}')
+        for name in ('A', 'B'):
+            with open(os.path.join(self.cycle, 'runs', name + '.hybrid-state-decay.json'), 'w') as fh:
+                fh.write('{}')
+        r, calls = self.run_runner('--cycle-systems', self.listed)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.analysed(calls), [])
+        with open(os.path.join(self.cycle, 'expected-systems')) as fh:
+            self.assertEqual(fh.read(), 'A\nB\n')
+
+    def test_without_the_option_nothing_changes(self):
+        r, calls = self.run_runner()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.analysed(calls), ['A', 'B', 'C'])
+        self.assertFalse(any('--cycle-systems' in c for c in calls))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)

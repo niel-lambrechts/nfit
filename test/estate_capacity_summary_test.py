@@ -68,6 +68,11 @@ class EstateCapacitySummaryTests(unittest.TestCase):
         cls.run_tool(['./nfit-stage-nmon', '--srcdir', 'input'])
         cls.partial = cls.run_cycle('partial', '--systems', 'SYNA001')
         cls.complete = cls.run_cycle('complete', '--verify-repeat')
+        # The runner's expected-system list (22 December 2026): two of three expected systems run in another cycle.
+        with open(os.path.join(cls.tmp, 'expected.txt'), 'w') as fh:
+            fh.write('SYNA001\nSYNB002\nSYNC003\n')
+        cls.partial_estate = cls.run_cycle('expected', '--cycle-systems', 'expected.txt', '--systems', 'SYNA001 SYNB002',
+                                           cycle='cycles/expected')
 
     @classmethod
     def tearDownClass(cls):
@@ -81,10 +86,10 @@ class EstateCapacitySummaryTests(unittest.TestCase):
         return r
 
     @classmethod
-    def run_cycle(cls, label, *options):
+    def run_cycle(cls, label, *options, cycle='cycles/january'):
         """Runs the cycle, then keeps a copy of its files as they stand after this step."""
-        r = cls.run_tool(['scripts/run-nfit-cycle-parallel', '--stage', 'stage', '--cycle', 'cycles/january', *options])
-        cycle = os.path.join(cls.tmp, 'cycles', 'january')
+        r = cls.run_tool(['scripts/run-nfit-cycle-parallel', '--stage', 'stage', '--cycle', cycle, *options])
+        cycle = os.path.join(cls.tmp, cycle)
         files = {}
         for name in ('cycle-status.txt', 'cycle-footprint.txt', 'cycle-footprint.csv'):
             with open(os.path.join(cycle, name), encoding='utf-8') as fh:
@@ -117,6 +122,17 @@ class EstateCapacitySummaryTests(unittest.TestCase):
         self.assertEqual(sorted(r['System'] for r in rows), ['SYNA001', 'SYNB002'])
         self.assertTrue(all(r['Shared Capacity Check'] == 'not reported' for r in rows))
         self.assertTrue(all(r['Assessment'].startswith('not assessed') for r in rows))
+
+    def test_an_expected_system_not_run_is_reported_and_blocks_the_assurance(self):
+        status = self.partial_estate['cycle-status.txt']
+        self.assertRegex(status, r'^Planning cycle \S+: INCOMPLETE\n')
+        self.assertIn('Frames expected: 3.', status)
+        self.assertIn('expected and not analysed: SYNC003', status)
+        text = self.partial_estate['cycle-footprint.txt']
+        self.assertNotIn(ASSURANCE, text)
+        self.assertIn('One managed system is not final in this cycle.', attention_block(text)[0])
+        self.assertNotIn('SYNC003', self.partial_estate['log'])                 # the terminal names no system
+        self.assertIn('expected and not analysed: 1 (named in cycle-status.txt)', self.partial_estate['log'])
 
     def test_a_repeated_finalisation_changes_nothing(self):
         self.assertIn('Second finalisation: cycle files unchanged', self.complete['log'])
