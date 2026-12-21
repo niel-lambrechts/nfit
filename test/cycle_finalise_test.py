@@ -188,6 +188,10 @@ class CycleFinaliseTests(unittest.TestCase):
         self.assertRegex(text, r'Shared capacity +: 32 \(agreed by 2 LPARs\) \| Current EC: ')
         self.assertRegex(' '.join(text.split()), r'Assessment : the entitlements of the LPARs analysed are within the shared capacity reported')
         self.assertNotRegex(text, r'(?i)\bfits\b|procure|consolidat|spare')
+        # Every frame final with its shared capacity agreed and within it: the estate assurance is justified (defect of 21 December 2026).
+        block = re.search(r'Model: state-based.*?\nCapacity requiring attention\n(.*?)\n\n', text, re.S)
+        self.assertIsNotNone(block)
+        self.assertEqual(' '.join(block.group(1).split()), 'None: every managed system holds its plan within its shared processor capacity.')
         with open(os.path.join(cycle, 'cycle-footprint.csv')) as fh:
             frames = {r['System']: r for r in csv.DictReader(fh)}
         self.assertEqual(set(frames), {'SYSHA1', 'SYSHA2'})

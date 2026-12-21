@@ -414,6 +414,49 @@ is(scalar(Text::ParseWords::parse_line(',', 0, $frames->[1])), scalar(@frame_hea
     like($ph, qr/Pool adjustments this cycle raise limits by 3 units across 2 pools and reduce limits by 52 units across 1 pool, as conditional candidates\. Review the licensing impact pool by pool/,
          'the pool adjustments, the reductions stated as conditional');
     like($ph, qr/Capacity requiring attention One managed system has insufficient shared processor capacity for its plan\./, 'a frame short of shared capacity');
+    # Capacity requiring attention (defect of 21 December 2026): a frame whose shared capacity is unknown is never counted as
+    # holding its plan. Assessed and sufficient, assessed and short, not assessed and not final are stated independently.
+    my $unknown = sub { my ($status, %m) = @_; return UUT::_cycle_footprint_frame({ window => { end => '2026-10-31' },
+        frame => { sharedProcessors => ($status eq 'conflict' ? { status => 'conflict', values => { 10 => 1, 12 => 1 } } : { status => $status }) }, members => \%m }); };
+    my $fu = $unknown->('none', u1 => $member->(0, 2.00, 1.50, 1.50, 4, 3));
+    my $fv = $unknown->('none', v1 => $member->(0, 1.00, 0.80, 0.80, 2, 2));
+    my $fw = $unknown->('conflict', w1 => $member->(0, 1.00, 0.80, 0.80, 2, 2));
+    ok(!ref($fu->{uncommitted}) && !ref($fw->{uncommitted}) && ref($fa->{uncommitted}) eq 'HASH', 'fixtures: FU and FW not assessed, FA assessed');
+    my $attention = sub
+    {
+        my (@frames) = @_;
+        my ($block) = join("\n", UUT::_cycle_estate_headline([ map { { model => 'state-based', frame => $_->[0], state => $_->[1], ($_->[2] ? (footprint => $_->[2]) : ()) } } @frames ]))
+                      =~ /\nCapacity requiring attention\n(.*?)\n\n/s;
+        return ($block // '') =~ s/\s+/ /gr =~ s/^ //r;
+    };
+    my $none = qr/None: every managed system holds its plan/;
+    my $not_assessed = sub { my ($n) = @_; return ($n == 1) ? 'One managed system could not be assessed against its shared processor capacity (2.1 gives the reason): confirm its available shared capacity before accepting the plan.'
+                                                         : "$n managed systems could not be assessed against their shared processor capacity (2.1 gives the reason): confirm their available shared capacity before accepting the plan."; };
+    my $sufficient = $attention->([ 'FA', 'final', $fa ], [ 'FC', 'final', $fc ]);
+    like($sufficient, qr/^None: every managed system holds its plan within its shared processor capacity\.$/, 'all assessed, final and within capacity: the assurance stands');
+    my $all_unknown = $attention->([ 'FU', 'final', $fu ], [ 'FV', 'final', $fv ], [ 'FW', 'final', $fw ]);
+    is($all_unknown, $not_assessed->(3), 'all final, capacity unknown or conflicting: stated as not assessed');
+    unlike($all_unknown, $none, 'and no assurance');
+    my $single = $attention->([ 'FU', 'final', $fu ]);
+    is($single, $not_assessed->(1), 'a single frame not assessed: singular wording');
+    unlike($single, $none, 'and no assurance');
+    my $mixed = $attention->([ 'FA', 'final', $fa ], [ 'FU', 'final', $fu ], [ 'FV', 'final', $fv ]);
+    is($mixed, $not_assessed->(2), 'sufficient and unknown: the unknown frames only, no estate-wide assurance');
+    unlike($mixed, $none, 'and no assurance');
+    my $short_unknown = $attention->([ 'FP', 'final', $fp ], [ 'FU', 'final', $fu ]);
+    is($short_unknown, 'One managed system has insufficient shared processor capacity for its plan. ' . $not_assessed->(1), 'short and unknown: both stated, the shortfall first');
+    unlike($short_unknown, $none, 'and no assurance');
+    my $incomplete = $attention->([ 'FU', 'standbys unresolved', $fu ], [ 'FA', 'final', $fa ]);
+    is($incomplete, $not_assessed->(1) . ' One managed system is not final in this cycle.', 'not final and not assessed: both stated');
+    my $missing = $attention->([ 'FA', 'final', $fa ], [ 'FD', 'not analysed' ]);
+    is($missing, 'One managed system is not final in this cycle.', 'an expected frame not analysed: no assurance, and no capacity claim for it');
+    unlike($missing, $none, 'and no assurance');
+    is($attention->([ 'FA', 'standbys unresolved', $fa ], [ 'FC', 'final', $fc ]), 'One managed system is not final in this cycle.', 'before the cycle is finalised again: not final');
+    like($attention->([ 'FA', 'final', $fa ], [ 'FC', 'final', $fc ]), $none, 'finalised again on the same capacity: the assurance returns');
+    is($attention->([ 'FU', 'final', $fu ], [ 'FC', 'final', $fc ]), $not_assessed->(1), 'finalised again on unknown capacity: still not assessed');
+    my @repeat = map { [ UUT::_cycle_estate_headline([ { model => 'state-based', frame => 'FU', state => 'final', footprint => $fu }, { model => 'state-based', frame => 'FA', state => 'final', footprint => $fa } ]) ] } (1, 2);
+    is_deeply($repeat[0], $repeat[1], 'the same rows give the same summary (a repeated finalisation)');
+    ok(!(grep { length($_) > 110 } @{ $repeat[0] }), 'the not-assessed line keeps within the line width');
     # A frame that clocks in later: the same calculation gives the refreshed subtotal and coverage.
     my $later = UUT::_cycle_group_totals([ @rows[0, 1], { model => 'state-based', frame => 'FD', state => 'final', group => 'DC1', footprint => $fc }, $rows[3] ]);
     is_deeply([ @{ $later->{groups}[0] }{qw(counted frames final Installed)} ], [ 3, 3, 2, 6.5 ], 'a later finalisation with one more frame: subtotal and coverage follow');
