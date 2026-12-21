@@ -42,15 +42,20 @@ The following example provides a basic animated visualisation of how nFit applie
 ## 🚀 QuickStart (v10)
 
 nFit v10 sizes the CPU entitlement and virtual processors (VPs) of every LPAR on a managed system from staged
-performance data, and plans the estate as one **planning cycle**. The full description of what changed is in
-`doc/nFit v10 Release Notes.md`.
+performance data, and plans the estate as one **planning cycle**. What changed from v9, the behaviour changes on
+upgrade and the known limitations are in the release notes of the
+[GitHub release](https://github.com/niel-lambrechts/nfit/releases).
 
 **1. Get the release**
 
 Download `nfit-<version>-<commit>.tar.gz` from the GitHub release and unpack it. The release archive holds every
 program, including `nfit-forecast`, which is kept in its own repository; `PACKAGE.txt` names the commits it was built
 from. The GitHub "Source code" archive of this repository does **not** include `nfit-forecast`. From a source
-checkout, place the `nfit-forecast` repository beside this one; `nmon-fit/nfit-forecast` is a link to it.
+checkout, place the `nfit-forecast` repository beside this one and link the program into this one:
+
+```bash
+cd nmon-fit && ln -s ../nfit-forecast/nfit-forecast nfit-forecast
+```
 
 ```bash
 tar -xzf nfit-<version>-<commit>.tar.gz
@@ -60,16 +65,19 @@ cd nfit-<version>
 
 **2. Install the prerequisites**
 
-- **Perl 5** with `JSON` (or `JSON::PP`), `List::MoreUtils`, `Time::Piece`, `Digest::SHA` and `Storable`; the other
-  modules are core.
-- **Python 3.9 or later** for `nfit-stage-influxdb` (`requirements-stager.txt`), `nfit-forecast`
-  (`requirements-forecast.txt` in the release archive; `requirements.txt` of its repository: numpy, pandas, scipy,
-  statsmodels, scikit-learn, ruptures) and `nfit-plot` (`requirements.txt`). A virtual environment is recommended;
-  `scripts/run-nfit-cycle-parallel` puts `~/.venvs/nfit-forecast` first on the path when it exists:
+| Component | Needs | Install |
+|---|---|---|
+| `nfit`, `nfit-profile`, `nfit-stage-nmon` | Perl 5 with the `JSON` and `List::MoreUtils` modules (`JSON::XS` recommended for speed); the other modules ship with Perl | `cpanm --installdeps .` (see `cpanfile`) |
+| `nfit-stage-influxdb` | Python 3.9 or later; InfluxDB client packages | `pip install -r requirements-stager.txt` |
+| `nfit-forecast` | **Python 3.12 or later** (its pinned numpy and scipy need it) | `pip install -r requirements-forecast.txt` (release archive; `requirements.txt` of the `nfit-forecast` repository in a source checkout) |
+| `nfit-plot` | Python 3.9 or later; matplotlib, numpy | `pip install -r requirements.txt` |
+
+A virtual environment is recommended for the forecasting component; `scripts/run-nfit-cycle-parallel` puts
+`~/.venvs/nfit-forecast` first on the path when it exists:
 
 ```bash
-python3 -m venv ~/.venvs/nfit-forecast && . ~/.venvs/nfit-forecast/bin/activate
-pip install -r requirements.txt -r requirements-forecast.txt -r requirements-stager.txt
+python3.12 -m venv ~/.venvs/nfit-forecast && . ~/.venvs/nfit-forecast/bin/activate
+pip install -r requirements-forecast.txt
 ```
 
 **3. Configure**
@@ -116,7 +124,7 @@ Every LPAR has three figures:
 ```bash
 scripts/run-nfit-cycle-parallel --stage stage --cycle cycles/2026-12 --config config-all.csv \
     --update-history --seasonal --forecast <EVENT>
-./nfit-forecast --nmondir stage/<serial> --tournament
+./nfit-forecast --nmondir stage/<serial> --seasonal-event <EVENT> --tournament
 ```
 
 `--update-history` keeps the monthly history beside the staged data (`history/<serial>`), `--seasonal` analyses the
