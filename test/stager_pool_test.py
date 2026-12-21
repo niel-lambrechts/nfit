@@ -51,7 +51,7 @@ def load(path, name):
 def build_dataset():
     """Two hours from 00:00 UTC. S1: vmA and vmB report pool 0 with the legacy
     integer capacity fields only, vmC reports pool 1 with the _cores/_raw
-    fields only (as observed on the live estate). S2: vmD reports pool 0, a
+    fields only (as a live collector can report them). S2: vmD reports pool 0, a
     different pool with the same ID. Reporters sample at different seconds."""
     pts = []
     offsets = {'vmA': 7, 'vmB': 31, 'vmC': 45, 'vmD': 12}

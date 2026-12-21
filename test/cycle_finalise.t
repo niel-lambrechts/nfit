@@ -481,13 +481,13 @@ is_deeply([ map { $frame_cell->($frames->[1], $_) } ('Workload Current EC', 'Wor
 is_deeply([ map { UUT::_unallocated_text($_) } (-5.67, 2, -0.001, 0, undef) ], [ 'short 5.67', '2.00', '0.00', '0.00', '-' ], 'unallocated: a shortfall named, never a sign');
 {
     my $role = sub { my ($n, $i, $c, $f) = @_; return { Count => $n, Installed => $i, CurrentCycle => $c, Full => $f }; };
-    my $np = { name => 'NP', counted => 5, p99Frames => 4, p99 => 231.07, Installed => 10, CurrentCycle => 8.5, Full => 8,
+    my $np = { name => 'NP', counted => 5, p99Frames => 4, p99 => 7.25, Installed => 10, CurrentCycle => 8.5, Full => 8,
                roles => { Workload => $role->(3, 6, 5, 5), Vios => $role->(2, 2, 2, 2), Standby => $role->(1, 2, 1.5, 1) } };
     my @lines = UUT::_cycle_role_lines({ groups => [ $np ], estate => { %$np, name => 'estate', counted => 5 } }, 1);
     my $r = join("\n", @lines);
     like($r, qr/^  NP\s+Workload\s+3\s+6\.00\s+5\.00\s+5\.00\s+-1\.00\n\s+PowerHA standbys\s+1\s+2\.00\s+1\.50\s+1\.00\s+-0\.50\n\s+VIO servers\s+2\s+2\.00\s+2\.00\s+2\.00\s+0\.00\n\s+Total\s+6\s+10\.00\s+8\.50\s+8\.00\s+-1\.50$/m,
          'a group: workload, standbys, VIO servers and their total');
-    like($r =~ s/\s+/ /gr, qr/Measured use of the shared processors, P99 in cores, frames added \(not minute by minute\): NP 231\.07 \(4 of 5 managed systems measured\); Estate 231\.07 \(4 of 5 managed systems measured\)\./,
+    like($r =~ s/\s+/ /gr, qr/Measured use of the shared processors, P99 in cores, frames added \(not minute by minute\): NP 7\.25 \(4 of 5 managed systems measured\); Estate 7\.25 \(4 of 5 managed systems measured\)\./,
          'the measured P99 beside it, added frame by frame, with the frames it covers');
 }
 like($all, qr/Standbys across managed systems: 1 set, 2 UNRESOLVED/, 'unresolved standbys are stated on their frame');

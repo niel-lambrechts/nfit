@@ -5,7 +5,7 @@ A monthly pass (window from 1 October) and a longer run (from 25 September) over
 publish the same daily values (DailySeries) for every day of October, exactly and at the four decimals history
 stores; the warm-up day itself publishes nothing in the monthly pass. Checked for an all-hours profile (G1-99W5) and
 a batch profile whose session crosses midnight into the window's first day (B2-98W10), in both engine passes, at
-the fixture's one-minute cadence (as the estate samples) and in a copy thinned to 15 minutes. A run whose window
+the fixture's one-minute cadence (the usual collection interval) and in a copy thinned to 15 minutes. A run whose window
 starts on the first day of data starts cold and still runs.
 """
 import json

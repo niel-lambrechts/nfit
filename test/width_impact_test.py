@@ -107,10 +107,10 @@ class Policy(unittest.TestCase):
         impact, tool = _load('width-impact'), _load('width-replay')
         self.assertEqual((impact.profile_family('O3-95W15'), impact.profile_family('P-99W1'), impact.profile_family('B1-99W5')),
                          (('O', '3'), ('P', ''), ('B', '1')))
-        member = {'planningProfile': 'O3-95W15', 'installedEntitlement': 6.0, 'installedVPs': 20,
-                  'profiles': {'O3-95W15': {'entitlement': 4.40, 'recommendedVPs': 5, 'guarantee': {'demand': 4.74, 'budget': 0.60, 'withheld': False},
-                                            'tierFloor': {'own': 0.92, 'floor': 4.35, 'withheld': False},
-                                            'currentCycle': {'entitlement': 4.40, 'VPs': 10, 'binding': []}}}}
+        member = {'planningProfile': 'O3-95W15', 'installedEntitlement': 5.0, 'installedVPs': 16,
+                  'profiles': {'O3-95W15': {'entitlement': 3.60, 'recommendedVPs': 4, 'guarantee': {'demand': 3.90, 'budget': 0.60, 'withheld': False},
+                                            'tierFloor': {'own': 0.80, 'floor': 3.55, 'withheld': False},
+                                            'currentCycle': {'entitlement': 3.60, 'VPs': 10, 'binding': []}}}}
         # Eight minutes at 12.0 and twenty at 9.6 on two days each; forty at 6.5 on two days.
         minutes, values = [], []
         for d in range(40):
@@ -122,14 +122,14 @@ class Policy(unittest.TestCase):
         by_duration = {n: {'vm_aaaaaa': impact.assess(member, (minutes, values), state, lambda m: True, tool, n, 2)} for n in impact.SENSITIVITY}
         self.assertEqual([by_duration[n]['vm_aaaaaa']['witness'] for n in (5, 15, 30)], [12, 10, 7])
         r15 = by_duration[15]['vm_aaaaaa']
-        self.assertEqual((r15['proposedTarget'], r15['held'], r15['proposedCycle']), ((0.92, 10), True, (4.40, 10)),
+        self.assertEqual((r15['proposedTarget'], r15['held'], r15['proposedCycle']), ((0.80, 10), True, (3.60, 10)),
                          'the cut the witness brings is kept back at the pair of this cycle')
         self.assertAlmostEqual(r15['coreMinutesLeft'], 16 * 2.0, places=3)
         text = impact.policy_report('sys_aaaaaa', 'decay-states', by_duration, {'vm_aaaaaa': ('O', '3', 'online 08:00-17:00, weekdays')},
                                     {'vm_aaaaaa': 'default tier 3'}, set(), 2, 3.0)
         self.assertIn('O     3    online 08:00-17:00, weekdays', text)
         self.assertIn('(too few rows to judge)', text)
-        self.assertIn('15 min: level 9.60 -> 10 VPs; target 0.92/10, cycle 4.40/10 (cut kept back); left 16 (2 d; 8; 32)', text)
+        self.assertIn('15 min: level 9.60 -> 10 VPs; target 0.80/10, cycle 3.60/10 (cut kept back); left 16 (2 d; 8; 32)', text)
         self.assertIn(' 5 min: level 12.00 -> 12 VPs', text)
         self.assertIn('30 min: level 6.50 -> 7 VPs', text)
         self.assertNotIn('WARNING', text)
@@ -138,19 +138,19 @@ class Policy(unittest.TestCase):
 class Resolved(unittest.TestCase):
     def test_the_rows_the_sizer_resolved(self):
         impact = _load('width-impact')
-        members = {'a': {'planningProfile': 'P', 'installedEntitlement': 6.0, 'installedVPs': 20, 'profiles': {'P': {
-            'entitlement': 0.93, 'recommendedVPs': 10,
-            'episodeWitness': {'status': 'assessed', 'level': 9.53, 'vps': 10, 'raisedTarget': True, 'aboveTarget': {'minutes': 39, 'days': 4},
-                               'withoutWitness': {'entitlement': 4.40, 'VPs': 5}},
-            'currentCycle': {'entitlement': 4.40, 'VPs': 10, 'binding': ['EPISODE_BORROWING'],
-                             'episodeBorrowing': {'borrowed': 5.13, 'share': 0.916, 'budget': 0.6, 'without': 0.93, 'targetBorrowed': 8.6, 'targetShare': 0.948}}}}},
+        members = {'a': {'planningProfile': 'P', 'installedEntitlement': 5.0, 'installedVPs': 16, 'profiles': {'P': {
+            'entitlement': 0.80, 'recommendedVPs': 9,
+            'episodeWitness': {'status': 'assessed', 'level': 8.40, 'vps': 9, 'raisedTarget': True, 'aboveTarget': {'minutes': 30, 'days': 3},
+                               'withoutWitness': {'entitlement': 3.60, 'VPs': 4}},
+            'currentCycle': {'entitlement': 3.60, 'VPs': 9, 'binding': ['EPISODE_BORROWING'],
+                             'episodeBorrowing': {'borrowed': 4.80, 'share': 0.89, 'budget': 0.6, 'without': 0.80, 'targetBorrowed': 7.6, 'targetShare': 0.93}}}}},
                    'q': {'planningProfile': 'P', 'installedEntitlement': 4.0, 'installedVPs': 8, 'profiles': {'P': {
                        'entitlement': 0.2, 'recommendedVPs': 1, 'episodeWitness': {'status': 'assessed', 'raisedTarget': False}, 'currentCycle': {}}}}}
         text = impact.resolved(members, lambda vm: 'vm_' + vm * 6)
         self.assertIn('Rows with a witness assessed: 2; insufficient coverage: 0; VP targets raised: 1; entitlement targets lower than without the witness: 1; '
                       'cuts kept back this cycle: 1; targets conditional on borrowing: 1', text)
-        self.assertIn('vm_aaaaaa     6.00/20 |     4.40/5 ->    0.93/10 |    4.40/10 | level 9.53', text)
-        self.assertIn('CUT KEPT BACK from 0.93; target conditional; left above target 39 min on 4 d', text)
+        self.assertIn('vm_aaaaaa     5.00/16 |     3.60/4 ->     0.80/9 |     3.60/9 | level 8.40', text)
+        self.assertIn('CUT KEPT BACK from 0.80; target conditional; left above target 30 min on 3 d', text)
         self.assertNotIn('vm_qqqqqq', text)
 
 
