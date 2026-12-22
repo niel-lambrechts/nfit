@@ -38,7 +38,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
                      _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_group_totals _cycle_group_lines _cycle_role_lines _footprint_workload _unallocated_text _table_with_label _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
-                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _pool_verdict _thousands _pool_use_cells _pool_use_record _cycle_estate_headline
+                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _percentile_method_text _engine_bin_text _pool_verdict _thousands _pool_use_cells _pool_use_record _cycle_estate_headline
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold _ha_standby_level_hold _ha_width_after_hold
@@ -53,8 +53,9 @@ my %constant = map { my ($v) = $src =~ /^my \$$_\s*=\s*([0-9.e-]+);/m or die "$_
                qw(MIN_ENT_PER_VP STRUCTURAL_ENT_TOLERANCE FLOAT_EPSILON VCPU_RATIO_MAX);
 my ($grace) = $src =~ /^my \$PRESENCE_GRACE_DAYS\s*=\s*(\d+);/m or die "PRESENCE_GRACE_DAYS not found\n";
 my ($interval) = $src =~ /^my %EVIDENCE_INTERVAL\s*=\s*(\(.*?\));/m or die "EVIDENCE_INTERVAL not found\n";
+my ($alphas) = $src =~ /^my %PRESSURE_EMA_ALPHAS\s*=\s*(\(.*?\));/m or die "PRESSURE_EMA_ALPHAS not found\n";
 eval "package UUT; use JSON; use POSIX qw(ceil floor); use List::Util qw(sum sum0 min max uniq); use Scalar::Util qw(looks_like_number);\n"
-   . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$PEAK_PROFILE_NAME = 'Peak'; our \$vms_config; our \$RATIONALE_LINE_WIDTH = 118; our \$RATIONALE_UNBREAKABLE = 60; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$apply_seasonality_event; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval;\n"
+   . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$PEAK_PROFILE_NAME = 'Peak'; our \$vms_config; our \$RATIONALE_LINE_WIDTH = 118; our \$RATIONALE_UNBREAKABLE = 60; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$apply_seasonality_event; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval; our %PRESSURE_EMA_ALPHAS = $alphas; our \$DEFAULT_AVG_METHOD = 'ema'; our \$DEFAULT_DECAY_LEVEL = 'medium';\n"
    . "our %MEMBER_EXPOSURE_RULES = (localScarceAbsCores => 0.10, localScarceRel => 0.02); our %POOL_REDUCTION_RULE = (minDays => 28, minCoverage => 0.99, minDayCoverage => 0.90); our %JOINT_CHECK_RULE = (version => 'joint-check-1', maxReadings => 5000); our %FRAME_USE_RULE = (wholeTolerance => 0.02);\n$code 1;"
    or die "harness eval failed: $@\n";
 
@@ -205,15 +206,21 @@ is(UUT::_cycle_rewrite_csv($out, { sa => { entitlement => '3.00', VPs => 4, acti
     # The Credible Measured Peak (review of 4 December 2026): Credible Peak in the CSV, defined once in the reference with the
     # percentile and window of the run and the weighting of its model; Peak_P-99W1 stays the profile's identifier.
     is(UUT::_csv_title('Peak_P-99W1', \%profiles), 'Credible Peak', 'title: Credible Peak, beside Peak PhysC');
-    my @term = UUT::_credible_peak_term_lines('-p 99.75 -w 1 --filter-above-perc 30 --decay high', 'states');
+    # The method as the engine applies it (22 December 2026): EMA by default, its weight from the decay level, the low-load
+    # filter per bin, the interpolated percentile and the binning of the run; never "SMA" or "unfiltered" for an EMA.
+    my @term = UUT::_credible_peak_term_lines('-p 99.75 -w 1 --filter-above-perc 30 --decay high', { mode => 'states', halfLife => 30 });
     like($term[0], qr/^  Credible Measured  A high-percentile measure of physical CPU consumption \(PhysC\), in cores, that/, 'the term, on two label lines');
     like($term[1], qr/^  Peak               \S/, 'and its second label line');
     my $term = join(' ', map { substr($_, 21) } @term);
-    like($term, qr/reduces the influence of isolated spikes\. In this run: the 99\.75th percentile of 1-minute moving averages \(SMA\) of PhysC, taken over the readings at or above their 30th percentile \(profile Peak_P-99W1\)\. Each configuration state is measured, and recent states carry greater weight \(hybrid state-time decay\)\./,
-         'the percentile and window of the run, and the weighting of hybrid state-time decay');
-    like(join(' ', map { substr($_, 21) } UUT::_credible_peak_term_lines('-w 5 -p 98', 'windows')), qr/the 98th percentile of 5-minute moving averages .* recent windows carry greater weight \(windowed decay\)/,
-         'windowed decay; the flags in any order');
-    like(join(' ', map { substr($_, 21) } UUT::_credible_peak_term_lines(undef, 'none')), qr/the 99th percentile of 1-minute .* for each configuration state, without recency weighting/, 'no profile flags: the defaults');
+    like($term, qr/In this run \(profile Peak_P-99W1\): PhysC is smoothed by an exponential moving average \(decay high: each new one-minute reading weighs 15%, adjusted for other sampling intervals\); readings below the 30th percentile of their configuration state are left out; the 99\.75th percentile of the rest is taken, interpolating between neighbouring readings, in each configuration state, and the states are combined by recency weight \(half-life 30 days\)\./,
+         'hybrid: smoothing, filter, percentile and the states combined by recency');
+    unlike($term, qr/SMA|unfiltered/, 'no simple moving average and no unfiltered data claimed for an EMA');
+    like(join(' ', map { substr($_, 21) } UUT::_credible_peak_term_lines('-w 5 -p 98 --avg-method sma', { mode => 'windows', unit => 'weeks', size => 1, halfLife => 30 })),
+         qr/PhysC is averaged over 5-minute moving windows \(simple moving average\); the 98th percentile of the readings is taken, interpolating between neighbouring readings, in each 1-week window from the start of the period, and the windows are combined by recency weight \(half-life 30 days\)\./,
+         'a simple moving average where the profile asks for one; windowed decay; no filter');
+    like(join(' ', map { substr($_, 21) } UUT::_credible_peak_term_lines(undef, { mode => 'none' })),
+         qr/decay medium: each new one-minute reading weighs 8%.*the 99th percentile of the readings is taken, interpolating between neighbouring readings, in each configuration state, and several states are averaged with equal weight\./,
+         'no profile flags: the engine defaults; the state-based model without recency weighting');
     ok(!(grep { length($_) > 98 } @term), 'within the line width');
     # The role as read, never forced; the capped mode as reported, never guessed.
     is_deeply([ map { UUT::_csv_role_label(@$_) } ([ 0, undef ], [ 1, 'standby' ], [ 0, 'active' ], [ 0, 'standby', 0 ], [ 0, 'standby', 1 ], [ 0, 'multiple' ], [ 0, 'unknown' ]) ],
