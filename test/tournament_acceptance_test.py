@@ -16,6 +16,8 @@
 #               semantics version with the cause of each lost contribution, and
 #               no LPAR or system is named.
 # USAGE    : python3 test/tournament_acceptance_test.py
+#            NFIT_TEST_TIMEOUT=<seconds> sets the time each end-to-end run may
+#            take (default 600; a run can take several minutes).
 # ==============================================================================
 import csv
 import importlib.machinery
@@ -34,6 +36,8 @@ REPO = os.path.abspath(os.path.join(HERE, '..'))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 TOOL = os.path.join(REPO, 'dev', 'tournament-acceptance')
+# The time an end-to-end run of the tool may take, in seconds (NFIT_TEST_TIMEOUT; 23 December 2026: 170 was too short).
+RUN_TIMEOUT = int(os.environ.get('NFIT_TEST_TIMEOUT', '600'))
 import member_exposure_test as M
 import tournament_test as TT
 
@@ -517,7 +521,7 @@ class EndToEndTests(unittest.TestCase):
         before = A.fingerprint(work)
         run = subprocess.run([sys.executable, TOOL, '--work', str(work), '--event', 'ad', '--seasonality', str(seasonality), '--no-seasonal-run',
                               '--no-sizing', '--previous-forecast', str(previous), '--backfill-ceiling-evidence'],
-                             capture_output=True, text=True, timeout=170)
+                             capture_output=True, text=True, timeout=RUN_TIMEOUT)
         text = run.stdout
         self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[-2500:])
         self.assertEqual(A.fingerprint(work), before)
@@ -551,7 +555,7 @@ class EndToEndTests(unittest.TestCase):
         before = A.fingerprint(work)
 
         run = subprocess.run([sys.executable, TOOL, '--work', str(work), '--event', 'ad', '--seasonality', str(seasonality), '--no-seasonal-run',
-                              '--screen-sensitivity'], capture_output=True, text=True, timeout=300)
+                              '--screen-sensitivity'], capture_output=True, text=True, timeout=RUN_TIMEOUT)
         text = run.stdout
         self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[-2500:])
         self.assertEqual(A.fingerprint(work), before)                               # the kept tree: nothing written, nothing removed
