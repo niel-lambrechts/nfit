@@ -29,8 +29,9 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..'))
-PROGRAMS = ('nfit', 'nfit-profile', 'nfit-stage-nmon', 'scripts/run-nfit-cycle-parallel', 'etc/nfit.profiles.cfg',
-            'etc/nfit.seasonality.cfg')
+PROGRAMS = ('nfit', 'nfit-profile', 'nfit-stage-nmon', 'scripts/run-nfit-cycle-parallel', 'etc/nfit.profiles.cfg')
+# Tracked samples, installed under the name the program reads (a site's own file is never used).
+SAMPLES = {'etc/nfit.seasonality.cfg.sample': 'etc/nfit.seasonality.cfg'}
 
 # One-minute January capture; STATES is a Perl list of [first day, PhysC, EC] (day 0 is 1 January).
 GENERATOR = r'''
@@ -98,6 +99,8 @@ class StateBasedModelTests(unittest.TestCase):
             dest = os.path.join(root, item)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             shutil.copy2(os.path.join(ROOT, item), dest)
+        for sample, name in SAMPLES.items():
+            shutil.copy2(os.path.join(ROOT, sample), os.path.join(root, name))
         with open(os.path.join(root, 'etc', 'nfit.vms.cfg'), 'w') as fh:
             fh.write('[GLOBAL]\ntimezone = UTC\n' + ''.join(f'[{host}]\ntier = O3\n' for host, _ in CAPTURES.values()))
         os.makedirs(os.path.join(root, 'input'))
