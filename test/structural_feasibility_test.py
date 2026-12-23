@@ -370,6 +370,14 @@ class StructuralFeasibilityTests(unittest.TestCase):
                             '--excel-formulas', 'true'], capture_output=True, text=True, cwd=self.root)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('--excel-formulas was retired', p.stderr)
+        # The help states the columns the CSV has, and offers no retired option (23 December 2026).
+        usage = subprocess.run(['perl', os.path.join(self.root, 'nfit-profile'), '--help'], capture_output=True, text=True, cwd=self.root)
+        usage = ' '.join((usage.stdout + usage.stderr).split())
+        self.assertNotIn('--excel-formulas[', usage)
+        self.assertNotIn('Current - ENT', usage)
+        for column in ('Current EC', 'Cycle EC', 'Target EC', 'Action', 'Peak PhysC', 'Credible Peak', 'System Name'):
+            self.assertIn(column, self.header)
+            self.assertIn(column, usage)
 
     def test_terms_used_are_defined_in_the_terminology_reference(self):
         import rationale_parts
