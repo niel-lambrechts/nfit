@@ -14,11 +14,16 @@
 #              named as such and change the figures;
 #            - a window given to the hybrid or state-based model is refused;
 #            - a planning cycle refuses a windowed analysis of another window;
-#            - the history update leaves out an analysis of another window.
+#            - the history update leaves out an analysis of another window, and
+#              refuses to run (unless forced) where the standard weekly analysis
+#              is missing; with it, the saved history holds both decay models.
+#            The fixture is self-contained: the tracked seasonality sample is
+#            installed under the name the program reads.
 # USAGE    : python3 test/process_window_test.py
 # ==============================================================================
 import csv
 import glob
+import json
 import os
 import re
 import shutil
@@ -28,7 +33,9 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..'))
-PROGRAMS = ('nfit', 'nfit-profile', 'nfit-stage-nmon', 'etc/nfit.profiles.cfg', 'etc/nfit.seasonality.cfg')
+PROGRAMS = ('nfit', 'nfit-profile', 'nfit-stage-nmon', 'etc/nfit.profiles.cfg')
+# Tracked samples, installed under the name the program reads (a site's own file is never used).
+SAMPLES = {'etc/nfit.seasonality.cfg.sample': 'etc/nfit.seasonality.cfg'}
 
 # The sizing guide's generator (test/sizing_guide_example_test.py).
 GENERATOR = r'''
@@ -59,20 +66,27 @@ def flat(text):
 class ProcessWindowTests(unittest.TestCase):
 
     @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp(prefix='process-window-')
+    def make_tree(cls, directory):
+        """A fresh tree with the January capture staged, before any analysis."""
         for item in PROGRAMS:
-            dest = os.path.join(cls.tmp, item)
+            dest = os.path.join(directory, item)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             shutil.copy2(os.path.join(ROOT, item), dest)
-        with open(os.path.join(cls.tmp, 'etc', 'nfit.vms.cfg'), 'w') as fh:
+        for sample, name in SAMPLES.items():
+            shutil.copy2(os.path.join(ROOT, sample), os.path.join(directory, name))
+        with open(os.path.join(directory, 'etc', 'nfit.vms.cfg'), 'w') as fh:
             fh.write('[GLOBAL]\ntimezone = UTC\n[ledger01]\ntier = O3\n')
-        os.makedirs(os.path.join(cls.tmp, 'input'))
+        os.makedirs(os.path.join(directory, 'input'))
+        with open(os.path.join(directory, 'input', 'ledger01.nmon'), 'w') as fh:
+            subprocess.run(['perl', '-MPOSIX=strftime', '-e', GENERATOR], stdout=fh, check=True, env=cls.env)
+        cls.run_tool(['./nfit-stage-nmon', '--srcdir', 'input'], cwd=directory)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='process-window-')
         cls.env = dict(os.environ, TZ='UTC', LC_ALL='C')
         cls.env.pop('NFIT_RATIONALE_TITLES', None)          # the published titles, as a planner reads them
-        with open(os.path.join(cls.tmp, 'input', 'ledger01.nmon'), 'w') as fh:
-            subprocess.run(['perl', '-MPOSIX=strftime', '-e', GENERATOR], stdout=fh, check=True, env=cls.env)
-        cls.run_tool(['./nfit-stage-nmon', '--srcdir', 'input'])
+        cls.make_tree(cls.tmp)
         cls.results = {}
         for name, window in (('default', []), ('one-week', ['--process-window-unit', 'weeks', '--process-window-size', '1']),
                              ('two-day', ['--process-window-unit', 'days', '--process-window-size', '2']),
@@ -84,8 +98,8 @@ class ProcessWindowTests(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     @classmethod
-    def run_tool(cls, args, check=True):
-        r = subprocess.run(args, cwd=cls.tmp, env=cls.env, capture_output=True, text=True, timeout=600)
+    def run_tool(cls, args, check=True, cwd=None):
+        r = subprocess.run(args, cwd=cwd or cls.tmp, env=cls.env, capture_output=True, text=True, timeout=600)
         if check and r.returncode != 0:
             raise AssertionError(' '.join(args) + '\n' + r.stdout + r.stderr)
         return r
@@ -149,8 +163,41 @@ class ProcessWindowTests(unittest.TestCase):
         # needs the hybrid one beside them.
         self.run_tool(BASE + ['--decay-over-states', '--nmondir', 'stage/LAB001'])
         r = self.run_tool(['./nfit-profile', '--nmondir', 'stage/LAB001', '--enddate-clamp', 'last-complete-month-end', '--update-history'])
-        self.assertIn('2 windowed analysis(es) of a processing window other than 1 weeks written nowhere', r.stdout + r.stderr)
-        self.assertTrue(glob.glob(os.path.join(self.tmp, 'history', 'LAB001', 'nfit.hist.2026-01.json')))
+        self.assertIn('2 windowed analysis(es) of a processing window other than the standard 1-week written nowhere', r.stdout + r.stderr)
+        self.assertEqual(self.history_models(self.tmp), ({'decay_over_states', 'windowed_decay'},) * 2)
+
+    @staticmethod
+    def history_models(tree):
+        """The decay models of the planning profile in the saved January history: (growthRationale, TacticalValues)."""
+        with open(os.path.join(tree, 'history', 'LAB001', 'nfit.hist.2026-01.json')) as fh:
+            vm = json.load(fh)['2026-01']['MonthlyWorkloadAnalysis']['ledger01']
+        return tuple(set((vm.get(block) or {}).get('O3-95W15', {})) for block in ('growthRationale', 'TacticalValues'))
+
+    def test_the_history_needs_the_standard_window(self):
+        # A fresh tree: hybrid and two-day windows only. The history update stops before writing, unless forced.
+        tree = os.path.join(self.tmp, 'fresh')
+        os.makedirs(tree)
+        self.make_tree(tree)
+        base = BASE[:1] + ['--nmondir', 'stage/LAB001', '--enddate-clamp', 'last-complete-month-end']
+        self.run_tool(base + ['--decay-over-states'], cwd=tree)
+        self.run_tool(base + ['--enable-windowed-decay', '--process-window-unit', 'days', '--process-window-size', '2'], cwd=tree)
+        r = self.run_tool(base + ['--update-history'], check=False, cwd=tree)
+        self.assertNotEqual(r.returncode, 0)
+        text = ' '.join((r.stdout + r.stderr).split())
+        self.assertIn('Incomplete tactical analysis detected.', text)
+        self.assertIn('the history needs windowed decay of the standard 1-week processing window (1 windowed analysis(es) of another '
+                      'processing window are not used by the history)', text)
+        self.assertNotIn('Results for all decay models are present', text)
+        self.assertFalse(os.path.exists(os.path.join(tree, 'history', 'LAB001', 'nfit.hist.2026-01.json')), 'nothing written')
+        # Forced: it proceeds, and says what is missing.
+        r = self.run_tool(base + ['--update-history', '--force'], cwd=tree)
+        self.assertIn('Results for the Time-Based Windowed Decay model (--enable-windowed-decay) are absent: the history needs windowed '
+                      'decay of the standard 1-week processing window', ' '.join((r.stdout + r.stderr).split()))
+        self.assertEqual(self.history_models(tree), ({'decay_over_states'},) * 2)
+        # With the standard weekly analysis: both models in the saved history.
+        self.run_tool(base + ['--enable-windowed-decay'], cwd=tree)
+        self.run_tool(base + ['--update-history'], cwd=tree)
+        self.assertEqual(self.history_models(tree), ({'decay_over_states', 'windowed_decay'},) * 2)
 
 
 if __name__ == '__main__':

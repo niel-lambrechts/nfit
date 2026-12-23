@@ -7,7 +7,8 @@
 #            order the results cache is read in; an analysis spanning months, or without daily dates, is written
 #            nowhere; a month without its own analysis is left as it is; a second run on the same inputs writes
 #            nothing, and an equal value stored as text is not rewritten. A windowed analysis of a processing window
-#            other than the default (one week) is written nowhere (23 December 2026).
+#            other than the default (one week) is written nowhere (23 December 2026); _history_model_of_result, which
+#            the pre-update validation shares, decides which results are the history's.
 # USAGE    : perl growth_rationale_enrichment.t      (from test/; or via dev/run-tests)
 # ==============================================================================
 use strict;
@@ -28,7 +29,7 @@ foreach my $name (qw(DEFAULT_PROCESS_WINDOW_UNIT_FOR_NFIT DEFAULT_PROCESS_WINDOW
     $src =~ /^my \$\Q$name\E\s*=\s*([^;]+);/m or die "could not extract \$$name from $SRC\n";
     $code .= "our \$$name = $1;\n";
 }
-for my $name (qw(_enrich_history_with_growth_rationale _safe_dig))
+for my $name (qw(_enrich_history_with_growth_rationale _history_model_of_result _safe_dig))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -98,5 +99,18 @@ is($h3->{'2026-09'}{MonthlyWorkloadAnalysis}{vmA}{growthRationale}{P}{windowed_d
    'an analysis of two-day windows is written nowhere; the one-week analysis is');
 my $h4 = $history->();
 is(run_once([qw(k5)], $h4), 0, 'with only the two-day analysis, nothing is written');
+
+# The results the history uses, shared with the pre-update validation.
+is(UUT::_history_model_of_result({ analysisType => 'hybrid_decay_aggregated' }), 'decay_over_states', 'hybrid');
+is(UUT::_history_model_of_result({ analysisType => 'windowed_decay_aggregated', metadata => { binBasis => 'window_weeks_1' } }),
+   'windowed_decay', 'windowed decay of the standard window');
+is(UUT::_history_model_of_result({ analysisType => 'windowed_decay_aggregated' }), 'windowed_decay',
+   'windowed decay without binBasis: from before a window could reach the engine, so the standard one');
+is(UUT::_history_model_of_result({ analysisType => 'windowed_decay_aggregated', metadata => { binBasis => 'window_days_2' } }), undef,
+   'windowed decay of two-day windows: not the history\'s');
+is(UUT::_history_model_of_result({ analysisType => 'windowed_decay_aggregated', metadata => { binBasis => 'window_weeks_2' } }), undef,
+   'nor of two-week windows');
+is(UUT::_history_model_of_result({ analysisType => 'state_based' }), undef, 'a state-based result');
+is(UUT::_history_model_of_result(undef), undef, 'nothing');
 
 done_testing();
