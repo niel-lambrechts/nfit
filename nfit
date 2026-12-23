@@ -71,7 +71,9 @@ my $VERSION = '10.26.355.0';
 #   8: the v10 measurement (profile hours on the site clock, smoothing restarts
 #      and warm-up, operating-day growth, peak views without growth); an earlier
 #      entry with the same inputs can hold values measured the old way.
-my $L2_CACHE_FORMAT_VERSION = 8;
+#   9: an observed zero is a raw peak (metadata.peakPhyscFromLatestState); an
+#      earlier entry of an LPAR whose eligible readings were all zero lacks it.
+my $L2_CACHE_FORMAT_VERSION = 9;
 
 # --- Impossible CPU readings (D-059) ---
 # A PhysC or PhysB reading above what the LPAR's virtual processors can consume
@@ -4328,9 +4330,15 @@ sub _columnar_pass
                 $CPU_EXCLUDED{$vm}++ unless ($is_warm || $is_tail);
             }
 
-            # True raw peak and its timestamp (before the state lookup, as in the text pass).
+            # True raw peak and its timestamp (before the state lookup, as in the text pass). The first eligible
+            # reading sets it, a zero included; only a higher reading replaces it, with its own timestamp.
+            # INVARIANT (Peak PhysC; test/peak_physc_test.py): Peak PhysC is the maximum eligible, unsmoothed PhysC sample for
+            # this LPAR over the analysis interval, across all states and hours. The final state carries the LPAR-wide value in
+            # metadata.peakPhyscFromLatestState. Never substitute a transform's Peak, Credible Peak or Peak used for sizing.
+            # Missing raw evidence must remain distinguishable from a measured zero.
             my $physc = $physc_col->[$i];
-            if (!$is_warm && !$is_tail && !$cpu_bad[$i] && looks_like_number($physc) && $physc > ($c->{raw_peak_tracker}{$vm} // 0))
+            if (!$is_warm && !$is_tail && !$cpu_bad[$i] && looks_like_number($physc)
+                && (!defined $c->{raw_peak_tracker}{$vm} || $physc > $c->{raw_peak_tracker}{$vm}))
             {
                 $c->{raw_peak_tracker}{$vm} = $physc;
                 my $second = $ts_epoch % 86400;
@@ -5349,11 +5357,17 @@ sub process_data_point {
     # %raw_peak_timestamp_tracker is updated in lock-step: only when physc genuinely
     # exceeds the stored maximum do we overwrite both the value and the timestamp.
     # Where two samples are tied, the first-seen timestamp is kept (no update on equal).
+    # The first eligible reading sets the peak, a zero included (23 December 2026).
+    # INVARIANT (Peak PhysC; test/peak_physc_test.py): Peak PhysC is the maximum eligible, unsmoothed PhysC sample for
+    # this LPAR over the analysis interval, across all states and hours. The final state carries the LPAR-wide value in
+    # metadata.peakPhyscFromLatestState. Never substitute a transform's Peak, Credible Peak or Peak used for sizing.
+    # Missing raw evidence must remain distinguishable from a measured zero.
     my $raw_peak_tracker = $filters->{raw_peak_tracker};
     my $raw_peak_timestamp_tracker = $filters->{raw_peak_timestamp_tracker};
     my $warm = $filters->{warm};             # a warm-up reading only smooths (v10 step 2b)
     my $ob   = $filters->{operating_window}; # --operating-day-bounds (v10 step 6)
-    if (!$warm && !$filters->{tail} && !$filters->{cpu_excluded} && looks_like_number($physc) && $physc > ($raw_peak_tracker->{$vm} // 0)) {
+    if (!$warm && !$filters->{tail} && !$filters->{cpu_excluded} && looks_like_number($physc)
+        && (!defined $raw_peak_tracker->{$vm} || $physc > $raw_peak_tracker->{$vm})) {
         $raw_peak_tracker->{$vm}           = $physc;
         $raw_peak_timestamp_tracker->{$vm} = $tp->datetime;
     }
@@ -6295,21 +6309,16 @@ sub assemble_output {
                 debug        => { growthRationale => {} }
             };
 
-            # Extract Peak from transform_states for the last state
-            my ($peak_transform_key) = grep {
-                $manifest_href->{$_}{metric} eq 'PhysC' &&
-                (
-                    exists $manifest_href->{$_}{profiles}{$MANDATORY_PEAK_PROFILE_FOR_HINT} ||
-                    exists $manifest_href->{$_}{profiles}{$LEGACY_MANDATORY_PEAK_PROFILE_FOR_HINT}
-                )
-            } keys %$manifest_href;
-
-            if ($peak_transform_key &&
-                exists $transform_states_href->{$vm_name} &&
-                exists $transform_states_href->{$vm_name}{$last_state_id} &&
-                exists $transform_states_href->{$vm_name}{$last_state_id}{$peak_transform_key}{peak_value}) {
-                $output_obj->{metadata}{peakPhyscFromLatestState} =
-                    $transform_states_href->{$vm_name}{$last_state_id}{$peak_transform_key}{peak_value};
+            # Peak PhysC: the LPAR's raw peak tracker, as the other assembly paths (23 December 2026; this path read
+            # the smoothed peak of the peak profile's transform in the last state).
+            # INVARIANT (Peak PhysC; test/peak_physc_test.py): Peak PhysC is the maximum eligible, unsmoothed PhysC sample for
+            # this LPAR over the analysis interval, across all states and hours. The final state carries the LPAR-wide value in
+            # metadata.peakPhyscFromLatestState. Never substitute a transform's Peak, Credible Peak or Peak used for sizing.
+            # Missing raw evidence must remain distinguishable from a measured zero.
+            if (defined $raw_peak_tracker_ref->{$vm_name}) {
+                $output_obj->{metadata}{peakPhyscFromLatestState} = apply_rounding($raw_peak_tracker_ref->{$vm_name}, $round_increment, $rounding_method);
+                $output_obj->{metadata}{peakTimestampFromLatestState} = $raw_peak_timestamp_tracker_ref->{$vm_name}
+                    if (defined $raw_peak_timestamp_tracker_ref->{$vm_name});
             }
 
             # Extract RunQ metrics from all transforms, keyed per profile name.
@@ -6426,7 +6435,7 @@ sub assemble_output {
             # --- Inject the TRUE raw peak into the per-state output ---
             # The true peak is a VM-level metric, not a state-level one. For consistency,
             # we add it to the metadata of the LAST state reported for the VM.
-            if (@output_objects && exists $raw_peak_tracker_ref->{$vm_name}) {
+            if (@output_objects && defined $raw_peak_tracker_ref->{$vm_name}) {
                 $output_objects[-1]->{metadata}{peakPhyscFromLatestState} = apply_rounding($raw_peak_tracker_ref->{$vm_name}, $round_increment, $rounding_method);
                 # CPU readings excluded as impossible (D-059), stated once for the LPAR.
                 $output_objects[-1]->{metadata}{excludedCpuSamples} = $CPU_EXCLUDED{$vm_name} + 0 if ($CPU_EXCLUDED{$vm_name});
@@ -6763,7 +6772,7 @@ sub assemble_aggregated_output {
 
     # Populate Peak and RunQ metrics
     # Use the TRUE raw peak from the tracker (Point 10, Peak Invariant)
-    if (exists $raw_peak_tracker_ref->{$vm_name}) {
+    if (defined $raw_peak_tracker_ref->{$vm_name}) {
         $output_obj->{metadata}{peakPhyscFromLatestState} = apply_rounding($raw_peak_tracker_ref->{$vm_name}, $round_increment, $rounding_method);
         # CPU readings excluded as impossible (D-059), stated once for the LPAR.
         $output_obj->{metadata}{excludedCpuSamples} = $CPU_EXCLUDED{$vm_name} + 0 if ($CPU_EXCLUDED{$vm_name});

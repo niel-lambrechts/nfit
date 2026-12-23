@@ -33,7 +33,7 @@ my $code = "package UUT;\nuse JSON ();\nuse Scalar::Util qw(looks_like_number);\
 for my $name (qw(_assemble_seasonal_snapshot clean_perc_label _safe_dig _occurrence_sampling_interval _annotate_occurrence_cadence
                  _occurrence_window_partial _expand_date_range _profile_definitions_fingerprint _fingerprint_site_terms _exclusion_definitions_fingerprint
                  _ceiling_kind _occurrence_ceiling_evidence _occurrence_needs_ceiling_evidence _reproduce_ceiling_evidence
-                 _plan_ceiling_evidence_backfill))
+                 _plan_ceiling_evidence_backfill _raw_peak_physc))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
