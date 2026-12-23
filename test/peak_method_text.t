@@ -6,8 +6,9 @@
 #            _engine_bins_of_result, _engine_bin_text, _engine_aggregation_text
 #            and _percentile_method_text.
 #            - the binning follows the engine: hybrid bins configuration states,
-#              windowed decay time windows, and the state-based model runs
-#              windowed decay when a profile enables growth prediction;
+#              windowed decay time windows, and the state-based model measures
+#              each configuration state whatever the profiles' growth settings
+#              (23 December 2026);
 #            - the method is read from the profile's flags: EMA by default with
 #              its weight per one-minute reading, a simple moving average only
 #              where asked for, the low-load filter per bin, the interpolated
@@ -49,10 +50,9 @@ is($avg, $engine_avg, 'the default averaging method is the engine\'s');
 is($level, $engine_level, 'the default decay level is the engine\'s');
 
 # --- The binning ------------------------------------------------------------------------------------------------------
-is(UUT::_engine_bin_mode(1, 0, 1), 'states', 'hybrid: configuration states');
-is(UUT::_engine_bin_mode(0, 1, 0), 'windows', 'windowed decay: time windows');
-is(UUT::_engine_bin_mode(0, 0, 1), 'windows', 'state-based with a growth-enabled profile: the engine runs windowed decay');
-is(UUT::_engine_bin_mode(0, 0, 0), 'none', 'state-based without growth: each state, no recency weighting');
+is(UUT::_engine_bin_mode(1, 0), 'states', 'hybrid: configuration states');
+is(UUT::_engine_bin_mode(0, 1), 'windows', 'windowed decay: time windows');
+is(UUT::_engine_bin_mode(0, 0), 'none', 'state-based: each configuration state, weighted equally, with or without growth profiles');
 is_deeply(UUT::_engine_bins_of_result({ analysisType => 'hybrid_decay_aggregated', metadata => { binBasis => 'state' } }, 30),
           { mode => 'states', halfLife => 30 }, 'an engine result: hybrid');
 is_deeply(UUT::_engine_bins_of_result({ analysisType => 'windowed_decay_aggregated', metadata => { binBasis => 'window_days_2' } }, 14),
@@ -71,7 +71,7 @@ is(UUT::_engine_aggregation_text({ mode => 'states', halfLife => 30 }, 3),
 is(UUT::_engine_aggregation_text({ mode => 'windows', unit => 'weeks', size => 1, halfLife => 30 }, 1),
    'recency-weighted average of the percentile of each 1-week window from the start of the period (half-life 30 days, by the end of each); '
    . '1 configuration state in the period', 'windowed: the windows, not the states, are weighted');
-like(UUT::_engine_aggregation_text({ mode => 'none' }, 2), qr/^the percentile of 2 configuration states, without recency weighting$/, 'state-based proper');
+is(UUT::_engine_aggregation_text({ mode => 'none' }, 2), 'the mean of the percentiles of 2 configuration states, each weighted equally', 'state-based');
 
 # --- The method sentence -----------------------------------------------------------------------------------------------
 my $peak = '-p 99.75 -w 1 --filter-above-perc 30 --decay high';

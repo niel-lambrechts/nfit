@@ -11,7 +11,9 @@
 #            Current, Cycle and Target pairs, the profile pairs the guides
 #            quote, the governing mechanisms (recurring served work, CAUTION,
 #            the staging guard, the conditional target) and the description of
-#            how the peak percentile was taken.
+#            how the peak percentile was taken. The capture has one
+#            configuration state, so the state-based model (each state, no
+#            growth; 23 December 2026) agrees with the hybrid one.
 # USAGE    : python3 test/sizing_guide_example_test.py
 # ==============================================================================
 import csv
@@ -42,7 +44,7 @@ GENERATOR = r'''
 # Published figures per model: CSV Credible Peak, online credible peak (rationale), P-99W1 pair.
 MODELS = {
     'hybrid':   ('hybrid-state-decay', '0.82', '5.1775', '0.8161', ('5.05', '8')),
-    'state':    ('state-based',        '1.41', '2.7570', '1.4078', ('2.50', '8')),
+    'state':    ('state-based',        '0.82', '5.1775', '0.8161', ('5.05', '8')),
     'windowed': ('windowed-decay',     '1.41', '2.7570', '1.4078', ('2.50', '8')),
 }
 
@@ -143,7 +145,8 @@ class SizingGuideExampleTests(unittest.TestCase):
                   'recency weight (half-life 30 days).')
         expected = {
             'hybrid': method.format(bin='configuration state', each='configuration state', plural='states'),
-            'state': method.format(bin='window', each='1-week window from the start of the period', plural='windows'),
+            'state': method.format(bin='configuration state', each='configuration state', plural='states')
+                     .replace('and the states are combined by recency weight (half-life 30 days)', 'and several states are averaged with equal weight'),
             'windowed': method.format(bin='window', each='1-week window from the start of the period', plural='windows'),
         }
         for model, (_, log, profiles) in self.reports.items():
@@ -154,7 +157,10 @@ class SizingGuideExampleTests(unittest.TestCase):
                 self.assertNotIn('unfiltered historical data', text, model)
         self.assertIn('Aggregation Method : the percentile of the one configuration state', flat(self.reports['hybrid'][2]))
         self.assertIn('Aggregation Method : recency-weighted average of the percentile of each 1-week window from the start of the period',
-                      flat(self.reports['state'][2]))
+                      flat(self.reports['windowed'][2]))
+        state = flat(self.reports['state'][2])
+        self.assertIn('State 1, 2026-01-01 to 2026-01-31 : Ent=4.00, MaxCPU=12.00, VPs=12, SMT=8, P99.75=', state)
+        self.assertIn('Aggregation Method : the percentile of the one configuration state - Growth Prediction : not applied', state)
 
 
 if __name__ == '__main__':

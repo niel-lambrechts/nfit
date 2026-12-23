@@ -97,26 +97,27 @@ class ManagedSystemPolicyTests(unittest.TestCase):
                       ' '.join(rationale(root, 'SYSHA1').split()))
 
     def test_a_fixed_standby_entitlement_is_set_with_the_workloads_width_and_is_final_at_analysis(self):
-        # The standby is installed at 1.50 on 4 VPs; its own workload needs about 0.80 on 1 VP; reduction safety is CLEAR.
-        # Ordinary sizing would step the VPs 4 to 3 (the tier's cap, towards the VPs that preserve 1.50). Neither is a
-        # need for VPs: the fixed 0.10 is set on the 1 VP the workload needs, in one coordinated change.
+        # The standby is installed at 1.50 on 4 VPs; its own workload needs 1.24 on 2 VPs (the state-based model measures
+        # its one configuration state; 23 December 2026); reduction safety is CLEAR. Ordinary sizing would step the VPs 4 to
+        # 3 (the tier's cap, towards the VPs that preserve 1.50). Neither is a need for VPs: the fixed 0.10 is set on the
+        # 2 VPs the workload needs, in one coordinated change.
         roots = [self.run_cycle(FIXED % '0.10', order) for order in (('SYSHA2', 'SYSHA1'), ('SYSHA1', 'SYSHA2'))]
         rows = [P.standby_row(root) for root in roots]
         self.assertEqual(rows[0], rows[1])
         row = rows[0]
-        self.assertEqual((row['Current EC'], row['Current VP'], row['Cycle EC'], row['Cycle VP']), ('1.50', '4', '0.10', '1'))
-        # The own-workload figure lies on a rounding boundary (0.795): 0.80 on some platforms, 0.79 on others. It is
-        # taken from the row and checked against the node's planning-profile column and the saved plan, not fixed here.
+        self.assertEqual((row['Current EC'], row['Current VP'], row['Cycle EC'], row['Cycle VP']), ('1.50', '4', '0.10', '2'))
+        # The own-workload figure is taken from the row and checked against the node's planning-profile column and the
+        # saved plan.
         said = re.match(r"PowerHA standby for hanodeB \(inferred\): fixed standby entitlement 0\.10 \(its managed system's default\)\. "
-                        r'Its own workload needs (0\.\d\d), above the standby allocation\. '
+                        r'Its own workload needs (\d\.\d\d), above the standby allocation\. '
                         r'The workload supports fewer VPs; the previous limit came from preserving installed entitlement\. '
                         r'Entitlement and VPs are assessed together\.', row['Action'])
         self.assertTrue(said, row['Action'])
         own = said.group(1)
-        self.assertIn(own, ('0.79', '0.80'))
+        self.assertEqual(own, '1.24')
         self.assertEqual(row['G2-98W10 EC'], own)                                       # the planning profile of a G2 node
         self.assertIn('entitlement 1.50 to 0.10', row['Action'])
-        self.assertIn('VPs 4 to 1', row['Action'])
+        self.assertIn('VPs 4 to 2', row['Action'])
         self.assertIn('Capacity at takeover is arranged outside nFit and is not verified.', row['Action'])
         self.assertNotIn('Provisional', row['Action'])
         self.assertIn('[STANDBY_FIXED]', row['Flags'])
@@ -125,15 +126,15 @@ class ManagedSystemPolicyTests(unittest.TestCase):
             self.assertNotIn('pendingRole', member)
             role, policy = member['role'], member['standbyPolicy']
             self.assertEqual((role['type'], role['fixedEntitlement'], role['source'], role['managedSystem'], role['entitlement'], role['VPs']),
-                             ('haStandbyFixed', 0.10, 'mgsys', 'SYSHA1', 0.10, 1))
+                             ('haStandbyFixed', 0.10, 'mgsys', 'SYSHA1', 0.10, 2))
             self.assertEqual((policy['applied'], policy['transition'], policy['fixedEntitlement']), (True, True, 0.10))
-            self.assertEqual(policy['ownRequirement'], {'entitlement': float(own), 'VPs': 1})
+            self.assertEqual(policy['ownRequirement'], {'entitlement': float(own), 'VPs': 2})
             trace = policy['trace']
             # What held the VPs in ordinary sizing was the installed entitlement and the step cap, not the workload.
             self.assertEqual((trace['strategicVPs'], trace['widthVPs'], trace['entitlementPreservingVPs'], trace['vpStep'], trace['safetyState'], trace['carriesVPs']),
-                             (1, 1, 2, 3, 'CLEAR', 2))
+                             (2, 2, 2, 3, 'CLEAR', 2))
             self.assertIn('current entitlement floor', trace['entitlementPreservingGovernedBy'])
-            self.assertEqual((member['published']['entitlement'], str(member['published']['VPs'])), ('0.10', '1'))
+            self.assertEqual((member['published']['entitlement'], str(member['published']['VPs'])), ('0.10', '2'))
             # The frame's totals count the fixed figure.
             with open(F.outputs(root, 'SYSHA1')['csv']) as fh:
                 total = sum(float(r['Cycle EC']) for r in csv.DictReader(fh) if r['Cycle EC'])
@@ -157,12 +158,12 @@ class ManagedSystemPolicyTests(unittest.TestCase):
             self.assertIn('Detail : 1.3 Managed System Shared Processor Capacity Summary, in the rationale of this managed system', footprint)
             whole = ' '.join(rationale(root, 'SYSHA1').split())
             self.assertIn('the largest known increment is hanodeA taking over from hanodeB: requirement %.2f (the target of hanodeB in its plan of this planning cycle (frame SYSHA2))' % target, whole)
-            self.assertIn('VPs: 1 planned, at least', whole)
+            self.assertNotIn('planned, at least', whole)                                # its 2 VPs can carry the 1.50 it would take over
             self.assertIn('It does not verify that a takeover would perform', whole)
         text = ' '.join(rationale(roots[0], 'SYSHA1').split())
         self.assertIn("Sizing policy: fixed standby entitlement of 0.10 (its managed system's default) while the node is standby", text)
         self.assertIn("(ha_sizing = standby_fixed, set for the standby hanodeA in its managed system's configuration stanza)", text)
-        self.assertIn('own workload requirement %s on 1 VP, above' % own, text)
+        self.assertIn('own workload requirement %s on 2 VPs, above' % own, text)
         self.assertIn('the workload supports fewer VPs than the step that preserved the installed entitlement', text)
         self.assertIn('does not report whether', text)
         # standby_vps = own: the VPs are the node's own, and the frame check names the standby as narrower than its primary.
@@ -171,7 +172,7 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         self.assertIn('The VPs are the width its own workload needs.', text)
         cycle_vps, target_vps = self.primary_vps(roots[0])
         self.assertIn("Standby VP width: 1 of the 1 standby whose primary's VPs are known keeps fewer VPs than the primary. Until VPs are added at takeover, "
-                      'the workload cannot run at the width it has on the primary: hanodeA for hanodeB: this cycle 1 against %d, at target 1 against %d '
+                      'the workload cannot run at the width it has on the primary: hanodeA for hanodeB: this cycle 2 against %d, at target 2 against %d '
                       '(standby_vps = own).' % (cycle_vps, target_vps), text)
         self.assertNotIn('STANDBY_VPS', row['Flags'])
         self.assertEqual(P.load(F.outputs(roots[0], 'SYSHA1')['plan'])['members']['hanodeA']['role']['standbyVPs']['policy'], 'own')
@@ -185,7 +186,7 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         return int(primary['published']['VPs']), target
 
     def test_a_fixed_standby_keeps_its_primarys_vps_by_default_in_either_order(self):
-        # standby_vps is not set: match_primary. The standby (1.50 on 4 VPs; its own workload needs 1 VP) keeps the VPs its
+        # standby_vps is not set: match_primary. The standby (1.50 on 4 VPs; its own workload needs 2 VPs) keeps the VPs its
         # primary has, this cycle and at target, and the fixed 0.10 is raised to the minimum entitlement for them. The
         # primary is on the other frame: the width is set at the finalisation, whichever frame was analysed first.
         roots = [self.run_cycle(FIXED_MATCHED % '0.10', order) for order in (('SYSHA2', 'SYSHA1'), ('SYSHA1', 'SYSHA2'))]
@@ -193,11 +194,11 @@ class ManagedSystemPolicyTests(unittest.TestCase):
         self.assertEqual(rows[0], rows[1])
         row = rows[0]
         cycle_vps, target_vps = self.primary_vps(roots[0])
-        self.assertGreater(cycle_vps, 1)                                                # the fixture's primary is wider than the standby's own 1 VP
+        self.assertGreater(cycle_vps, 2)                                                # the fixture's primary is wider than the standby's own 2 VPs
         self.assertEqual((int(row['Cycle VP']), int(row['Target VP'])), (cycle_vps, target_vps))
         self.assertEqual((row['Cycle EC'], row['Target EC']), ('%.2f' % max(0.10, 0.05 * cycle_vps), '%.2f' % max(0.10, 0.05 * target_vps)))
         self.assertIn('Standby VPs (standby_vps = match_primary): keeps %d VPs this cycle and %d VPs at target to match its primary hanodeB (%d and %d); '
-                      'its own sizing gives 1 VP.' % (cycle_vps, target_vps, cycle_vps, target_vps), row['Action'])
+                      'its own sizing gives 2 VPs.' % (cycle_vps, target_vps, cycle_vps, target_vps), row['Action'])
         self.assertIn('raised to %.2f, the minimum entitlement for a width of %d VPs' % (0.05 * target_vps, target_vps), row['Action'])
         self.assertIn('entitlement and %d VPs; capacity at takeover is arranged outside nFit and is not verified.' % target_vps, row['Action'])
         self.assertNotIn('Provisional', row['Action'])
@@ -210,7 +211,7 @@ class ManagedSystemPolicyTests(unittest.TestCase):
             role = member['role']
             self.assertEqual((role['type'], role['fixedEntitlement'], role['VPs'], role['targetVPs']), ('haStandbyFixed', 0.10, cycle_vps, target_vps))
             self.assertEqual(role['standbyVPs'], {'policy': 'match_primary', 'source': 'built-in', 'basis': 'plan', 'primaryCycleVPs': cycle_vps,
-                                                  'primaryTargetVPs': target_vps, 'primaryInstalledVPs': 4, 'ownTargetVPs': 1, 'matched': True})
+                                                  'primaryTargetVPs': target_vps, 'primaryInstalledVPs': 4, 'ownTargetVPs': 2, 'matched': True})
             self.assertEqual(member['finalisation']['state'], 'resolved')
             self.assertEqual((member['published']['entitlement'], int(member['published']['VPs'])), (row['Cycle EC'], cycle_vps))
             # The frame's totals count the figures as finalised.
