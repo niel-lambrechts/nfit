@@ -6,7 +6,8 @@
 #            analysis of that month alone (its daily series starts and ends in the month), the same choice whatever
 #            order the results cache is read in; an analysis spanning months, or without daily dates, is written
 #            nowhere; a month without its own analysis is left as it is; a second run on the same inputs writes
-#            nothing, and an equal value stored as text is not rewritten.
+#            nothing, and an equal value stored as text is not rewritten. A windowed analysis of a processing window
+#            other than the default (one week) is written nowhere (23 December 2026).
 # USAGE    : perl growth_rationale_enrichment.t      (from test/; or via dev/run-tests)
 # ==============================================================================
 use strict;
@@ -22,6 +23,11 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT;\nuse JSON::PP; BEGIN { *JSON:: = \\%JSON::PP:: unless defined &JSON::true; }\n"
          . "use Scalar::Util qw(looks_like_number);\nuse File::Spec;\nour \$WRITES = 0;\nsub _write_full_history { \$WRITES++ }\n";
+foreach my $name (qw(DEFAULT_PROCESS_WINDOW_UNIT_FOR_NFIT DEFAULT_PROCESS_WINDOW_SIZE_FOR_NFIT))
+{
+    $src =~ /^my \$\Q$name\E\s*=\s*([^;]+);/m or die "could not extract \$$name from $SRC\n";
+    $code .= "our \$$name = $1;\n";
+}
 for my $name (qw(_enrich_history_with_growth_rationale _safe_dig))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -81,5 +87,16 @@ is(run_once([qw(k1 k2 k3 k4)], $h1), 0, 'an equal value stored as text is not re
 $h1->{'2026-09'}{MonthlyWorkloadAnalysis}{vmA}{growthRationale}{P}{windowed_decay} = { sen_slope => 0.5 };
 is(run_once([qw(k1 k2 k3 k4)], $h1), 1, 'a stored rationale that differs is replaced');
 is($h1->{'2026-09'}{MonthlyWorkloadAnalysis}{vmA}{growthRationale}{P}{windowed_decay}{sen_slope}, 0.01, '... by the chosen one');
+
+# Another processing window: not the history's windowed decay, whatever the order the cache is read in.
+$cache{k5} = analysis('vmA', '2026-09-01', '2026-09-30', 0.33, 1.9);
+$cache{k5}[0]{metadata} = { binBasis => 'window_days_2' };
+$cache{k1}[0]{metadata} = { binBasis => 'window_weeks_1' };
+my $h3 = $history->();
+run_once([qw(k5 k1 k2 k3 k4)], $h3);
+is($h3->{'2026-09'}{MonthlyWorkloadAnalysis}{vmA}{growthRationale}{P}{windowed_decay}{sen_slope}, 0.01,
+   'an analysis of two-day windows is written nowhere; the one-week analysis is');
+my $h4 = $history->();
+is(run_once([qw(k5)], $h4), 0, 'with only the two-day analysis, nothing is written');
 
 done_testing();
