@@ -7,7 +7,10 @@
 #              their slopes on the actual dates, their missing days, the days a
 #              slope and a description need, and each description;
 #            - nfit-profile's _growth_persistence_rows: what the rationale says,
-#              and that every description of the engine has a text.
+#              as historical behaviour, and that every description of the
+#              engine has a text;
+#            - nfit-profile's _growth_check_lines (26 December 2026): the check
+#              on every positive allowance, whatever the persistence.
 #            End to end: test/growth_persistence_test.py.
 # USAGE:     perl test/growth_persistence.t   (or through dev/run-tests)
 # ==============================================================================
@@ -23,7 +26,7 @@ $engine =~ /^my (%GROWTH_PERSISTENCE_RULE = \(.*?\);)/ms or die "rule not found\
 $code .= "our $1\n";
 $profile =~ /^my (%GROWTH_PERSISTENCE_TEXT = \(.*?^\);)/ms or die "texts not found\n";
 $code .= "our $1\n";
-foreach my $wanted ([ \$engine, qw(_growth_persistence calculate_sens_slope _calculate_median) ], [ \$profile, '_growth_persistence_rows' ])
+foreach my $wanted ([ \$engine, qw(_growth_persistence calculate_sens_slope _calculate_median) ], [ \$profile, qw(_growth_persistence_rows _growth_check_lines) ])
 {
     my ($src, @names) = @$wanted;
     foreach my $name (@names)
@@ -32,7 +35,7 @@ foreach my $wanted ([ \$engine, qw(_growth_persistence calculate_sens_slope _cal
         $code .= "$1\n";
     }
 }
-eval "package UUT; $code 1;" or die "harness eval failed: $@\n";
+eval "package UUT; use Scalar::Util qw(looks_like_number); $code 1;" or die "harness eval failed: $@\n";
 
 my $ALL  = { map { $_ => 1 } 0 .. 6 };
 my $WEEK = { map { $_ => 1 } 1 .. 5 };
@@ -73,16 +76,25 @@ is_deeply([ $odd->{earlier}{days}, $odd->{recent}{days} ], [ 18, 19 ], 'the rece
 is($odd->{version}, 1, 'the version of the rule');
 
 # --- The rationale ---------------------------------------------------------------------------------------------------
-my $rows = sub { return [ UUT::_growth_persistence_rows({ persistence => $_[0] }, 'O3-95W15', 0.3) ]; };
+my $rows = sub { return [ UUT::_growth_persistence_rows({ persistence => $_[0] }, 'O3-95W15') ]; };
 my $step = $rows->(assess(0.03, (2) x 18, (3) x 18));
-is_deeply([ map { $_->[0] } @$step ], [ '- Growth Persistence', '  - Whole period', '  - Earlier half', '  - Recent half', '- Check' ], 'a level change: the rows');
-is($step->[0][1], 'Possible change in operating level: neither half grows on its own (O3-95W15)', '... names the profile assessed');
+is_deeply([ map { $_->[0] } @$step ], [ '- Growth Persistence', '  - Whole period', '  - Earlier half', '  - Recent half' ], 'a level change: the rows');
+is($step->[0][1], 'Possible change in operating level: neither half grows on its own (O3-95W15; historical behaviour, not a forecast)',
+   '... names the profile assessed, as historical behaviour');
 is($step->[2][1], '+0.0000 cores/day (18 operating days, 2026-01-01 to 2026-01-18)', '... and its earlier half');
-like($step->[4][1], qr/^Is demand expected to keep rising\? The allowance of \+0\.3000 cores assumes so\. .* changes no figure$/, '... asks for a check');
-is(scalar(@{ $rows->(assess(0.02, map { 2 + 0.02 * $_ } 0 .. 35)) }), 4, 'growth in both halves: no check asked');
+is(scalar(@{ $rows->(assess(0.02, map { 2 + 0.02 * $_ } 0 .. 35)) }), 4, 'growth in both halves: the same rows');
 like($rows->($gaps)->[2][1], qr/\(9 operating days, 2026-01-01 to 2026-01-14; 1 missing\)$/, 'missing days are stated');
-is_deeply($rows->($six), [ [ '- Growth Persistence', 'Not assessed: too few operating days in each half (O3-95W15)' ] ], 'too few days: one row');
-is_deeply([ UUT::_growth_persistence_rows({}, 'O3-95W15', 0) ], [], 'no assessment: no rows');
+is_deeply($rows->($six), [ [ '- Growth Persistence', 'Not assessed: too few operating days in each half (O3-95W15; historical behaviour, not a forecast)' ] ], 'too few days: one row');
+is_deeply([ UUT::_growth_persistence_rows({}, 'O3-95W15') ], [], 'no assessment: no rows');
+
+# --- The check on every positive allowance ---------------------------------------------------------------------------
+is_deeply([ UUT::_growth_check_lines(0.4543) ],
+          [ 'Is demand expected to keep rising?', 'The growth allowance of +0.4543 cores assumes', 'that the observed increase will continue.',
+            'Confirm this assumption against known changes', 'in workload and business activity.' ], 'a positive allowance: the check, line by line');
+is((UUT::_growth_check_lines(0.00005))[1], 'The growth allowance of +0.0001 cores assumes', 'the smallest allowance that prints');
+is(scalar(() = UUT::_growth_check_lines($_->[0])), 0, $_->[1])
+    foreach ([ 0, 'no allowance: no check' ], [ 0.00004, 'an allowance that prints as +0.0000: none' ], [ -0.2, 'a negative figure: none' ],
+             [ undef, 'no figure: none' ], [ 'N/A', 'not a number: none' ]);
 my %codes = map { $_ => 1 } ($engine =~ /^(sub _growth_persistence\s*\{.*?^\})/ms)[0] =~ /'(negative_recent|level_change|weaker_recent|both_halves|recent_half|inconclusive|slopes_only|not_assessed)'/g;
 { no warnings 'once'; is_deeply([ sort keys %codes ], [ sort keys %UUT::GROWTH_PERSISTENCE_TEXT ], 'every description of the engine has its text'); }
 

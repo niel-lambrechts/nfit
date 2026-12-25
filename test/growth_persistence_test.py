@@ -15,6 +15,8 @@
 #            - falling demand and a slow rise below the growth threshold: no
 #              allowance, so no assessment;
 #            - the state-based model, which applies no growth: none.
+#            Every applied allowance carries the planner's check (26 December
+#            2026), whatever its persistence; no other LPAR does.
 #            A second run, from the results cache, reports the same.
 #            The rules themselves: test/growth_persistence.t.
 # USAGE    : python3 test/growth_persistence_test.py
@@ -126,6 +128,7 @@ class GrowthPersistenceTests(unittest.TestCase):
             growth = (members[host]['profiles']['O3-95W15'].get('baseAnalysis') or {}).get('growth') or {}
             result[host] = (rows[host], growth)
         result['log'] = ' '.join(text.split())
+        result['text'] = text
         return result
 
     def persistence(self, host, model):
@@ -164,13 +167,33 @@ class GrowthPersistenceTests(unittest.TestCase):
 
     def test_the_rationale_states_it_and_flags_do_not(self):
         log = self.results['hybrid']['log']
-        self.assertIn('Growth Persistence : Possible change in operating level: neither half grows on its own (O3-95W15)', log)
-        self.assertIn('Growth Persistence : Weaker recent growth (O3-95W15)', log)
+        self.assertIn('Growth Persistence : Possible change in operating level: neither half grows on its own (O3-95W15; '
+                      'historical behaviour, not a forecast)', log)
+        self.assertIn('Growth Persistence : Weaker recent growth (O3-95W15; historical behaviour, not a forecast)', log)
         self.assertRegex(log, r'Earlier half : [+-]0\.\d{4} cores/day \(32 operating days, 2026-01-01 to 2026-02-13\)')
-        self.assertIn('Check : Is demand expected to keep rising?', log)
         self.assertIn('Growth persistence Where in the period an applied growth allowance was measured', log)
         for host in CAPTURES:
             self.assertNotIn('GROWTH', self.results['hybrid'][host][0]['Flags'], host)
+
+    def test_every_applied_allowance_asks_the_planner_to_confirm_it(self):
+        check = re.compile(r'- Check : Is demand expected to keep rising\? The growth allowance of (\+\d+\.\d{4}) cores assumes that the '
+                           r'observed increase will continue\. Confirm this assumption against known changes in workload and '
+                           r'business activity\. -')
+        for model in ('hybrid', 'windowed'):
+            applied = sorted('%+.4f' % self.results[model][host][1]['applied'] for host in CAPTURES if self.results[model][host][1]['applied'] > 0)
+            self.assertEqual(len(applied), 6, model)
+            self.assertEqual(sorted(check.findall(self.results[model]['log'])), applied, model)
+        self.assertNotIn('Is demand expected to keep rising?', self.results['state']['log'])
+
+    def test_the_check_stands_as_written(self):
+        lines = self.results['hybrid']['text'].splitlines()
+        at = next(i for i, line in enumerate(lines) if re.search(r'- Check\s+: Is demand expected to keep rising\?$', line))
+        column = lines[at].index('Is demand')
+        self.assertRegex(lines[at + 1][column:], r'^The growth allowance of \+\d+\.\d{4} cores assumes$')
+        self.assertEqual([line[column:] for line in lines[at + 2:at + 5]],
+                         ['that the observed increase will continue.', 'Confirm this assumption against known changes',
+                          'in workload and business activity.'])
+        self.assertTrue(all(line[:column].strip() == '' for line in lines[at + 1:at + 5]))
 
     def test_the_saved_plan_holds_the_evidence_of_the_test(self):
         step = self.results['hybrid']['step03'][1]
@@ -183,6 +206,7 @@ class GrowthPersistenceTests(unittest.TestCase):
     def test_the_results_cache_gives_the_same(self):
         for host in CAPTURES:
             self.assertEqual(self.cached[host], self.results['hybrid'][host], host)
+        self.assertEqual(self.cached['log'].count('Is demand expected to keep rising?'), 6)
 
 
 if __name__ == '__main__':
