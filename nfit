@@ -73,7 +73,9 @@ my $VERSION = '10.26.355.0';
 #      entry with the same inputs can hold values measured the old way.
 #   9: an observed zero is a raw peak (metadata.peakPhyscFromLatestState); an
 #      earlier entry of an LPAR whose eligible readings were all zero lacks it.
-my $L2_CACHE_FORMAT_VERSION = 9;
+#  10: the growth significance test (25 December 2026): the autocorrelation correction widens the variance of the
+#      Mann-Kendall test where it narrowed it; an earlier entry can hold an allowance the test does not support.
+my $L2_CACHE_FORMAT_VERSION = 10;
 
 # --- Impossible CPU readings (D-059) ---
 # A PhysC or PhysB reading above what the LPAR's virtual processors can consume
@@ -192,6 +194,7 @@ my $GROWTH_MIN_HISTORICAL_PERIODS       = 5;    # Min number of windowed periods
 my $GROWTH_MAX_CV_THRESHOLD             = 0.50; # Max Coefficient of Variation (StdDev/Mean); if > this, data too volatile
 my $GROWTH_MIN_POSITIVE_SLOPE_THRESHOLD = 0.01; # Min slope (units/period) to consider as actual growth for inflation
 my $GROWTH_MAX_PROJECTION_HISTORY_RATIO = 2.0;  # Max ratio of projection duration to history duration used for trend
+my $HAMED_RAO_MAX_LAG                   = 3;    # Lags of the autocorrelation correction (mann_kendall_test_hamed_rao)
 
 # --- Clipping Detection Configuration ---
 my $CLIPPING_DEFINITE_THRESHOLD = 0.95; # P99.75 > 95% of max_capacity = definite clip
@@ -1228,17 +1231,10 @@ sub mann_kendall_test_standard {
     # ─────────────────────────────────────────────────────────────────────────
     # STEP 2: Calculate variance of S (standard formula, no autocorr correction)
     # ─────────────────────────────────────────────────────────────────────────
-    # Var(S) = n(n-1)(2n+5) / 18
-    # Note: This assumes independent observations
-    # V2 will add Hamed-Rao correction: Var(S)* = Var(S) / (1 + 2·sum(rho_k))
+    # Var(S) = n(n-1)(2n+5) / 18, less the tied groups (_mann_kendall_variance)
+    # Note: This assumes independent observations; mann_kendall_test_hamed_rao corrects for autocorrelation.
 
-    my $var_S = ($n * ($n - 1) * (2 * $n + 5)) / 18;
-
-    # Handle edge case: variance should never be zero for n >= 4
-    if ($var_S < $FLOAT_EPSILON) {
-        warn "Warning: Mann-Kendall variance is zero for n=$n. This should not happen.\n";
-        return undef;
-    }
+    my $var_S = _mann_kendall_variance(\@y_values);
 
     # ─────────────────────────────────────────────────────────────────────────
     # STEP 3: Calculate Z-statistic with continuity correction
@@ -1430,23 +1426,18 @@ sub calculate_growth_trend_robust_v1 {
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     # Mann-Kendall Significance Test Selection
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # The Hamed-Rao variant includes intelligent routing:
-    #   1. Trend-dominance pre-check: If |τ| ≥ 0.4, use standard MK
-    #   2. Autocorrelation correction: If trend moderate, apply Hamed-Rao
-    #   3. Reactive fallback: If adjustment unstable, fallback to standard MK
-    #
-    # The 'variant' field in the result indicates which path was taken:
-    #   - 'standard_mk_trend_dominant'           : Strong trend detected (skipped H-R)
-    #   - 'hamed-rao'                            : H-R correction applied successfully
-    #   - 'standard_mk_via_hamed_rao_fallback'   : H-R unstable, fell back
-    #   - 'standard'                             : Standard MK (H-R not requested)
+    # The 'variant' field in the result names the test:
+    #   - 'hamed-rao' : corrected for autocorrelation (an adjustment factor of 1 where none is significant)
+    #   - 'standard'  : no correction (H-R not requested)
+    # Results from before 25 December 2026 can also hold 'standard_mk_trend_dominant' and
+    # 'standard_mk_via_hamed_rao_fallback', two bypasses the correction on the detrended series does not need.
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
     my $mk_result;
     if ($use_hamed_rao) {
         $mk_result = mann_kendall_test_hamed_rao($vm_name, $profile_name, $time_series_aref, $mk_alpha);
     } else {
-        $mk_result = mann_kendall_test_standard($vm_name, $profile_name, $time_series_aref, $mk_alpha);
+        $mk_result = mann_kendall_test_standard($time_series_aref, $mk_alpha);
     }
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -7067,6 +7058,9 @@ sub calculate_per_profile_growth_adjustments {
             # report states it beside a projection the threshold or the limit held back.
             $robust_rationale_hash->{growth_cap_percent} = $max_growth_perc;
             $robust_rationale_hash->{growth_cap_cores}   = $cap_abs;
+            # The significance test the allowance rests on: 2 since the corrected autocorrelation adjustment (25 December
+            # 2026; mann_kendall_test_hamed_rao). Absent on earlier results.
+            $robust_rationale_hash->{significance_test} = 2;
             # The daily series: operating days on the profile hours' clock, kept by coverage (v10 step 5).
             $robust_rationale_hash->{day_basis}    = 'operating';
             $robust_rationale_hash->{days_kept}    = $days_kept;
@@ -7151,6 +7145,57 @@ sub calculate_lag_autocorrelation {
 }
 
 # ==============================================================================
+# SUBROUTINE: _mann_kendall_variance
+# PURPOSE:    Variance of Kendall's S for independent observations, with the
+#             correction for tied groups:
+#               Var(S) = [n(n-1)(2n+5) - sum t(t-1)(2t+5)] / 18
+# ARGUMENTS:  1. $values_aref - Array ref of the measured values
+# RETURNS:    The variance (0 where every value is equal; S is then 0 as well)
+# ==============================================================================
+sub _mann_kendall_variance
+{
+    my ($values_aref) = @_;
+    my $n = scalar @{$values_aref};
+    my $var = $n * ($n - 1) * (2 * $n + 5);
+    my @sorted = sort { $a <=> $b } @{$values_aref};
+    my $t = 1;
+    for my $i (1 .. $n)
+    {
+        if ($i < $n && $sorted[$i] - $sorted[$i - 1] < $FLOAT_EPSILON)
+        {
+            $t++;
+            next;
+        }
+        $var -= $t * ($t - 1) * (2 * $t + 5);
+        $t = 1;
+    }
+    return $var / 18;
+}
+
+# ==============================================================================
+# SUBROUTINE: _tied_ranks
+# PURPOSE:    Ranks of a list of numbers, tied values sharing their mean rank
+# ARGUMENTS:  1. $values_aref - Array ref of numbers
+#             2. $tolerance   - Neighbours closer than this are tied
+# RETURNS:    Array ref of ranks (1 .. n) in the order of the input
+# ==============================================================================
+sub _tied_ranks
+{
+    my ($values_aref, $tolerance) = @_;
+    my @order = sort { $values_aref->[$a] <=> $values_aref->[$b] } (0 .. $#{$values_aref});
+    my @ranks;
+    my $i = 0;
+    while ($i <= $#order)
+    {
+        my $j = $i;
+        $j++ while ($j < $#order && $values_aref->[$order[$j + 1]] - $values_aref->[$order[$j]] < $tolerance);
+        $ranks[$order[$_]] = ($i + $j) / 2 + 1 for ($i .. $j);
+        $i = $j + 1;
+    }
+    return \@ranks;
+}
+
+# ==============================================================================
 # SUBROUTINE: mann_kendall_test_hamed_rao
 # PURPOSE:    Mann-Kendall trend test with Hamed-Rao autocorrelation correction
 # ARGUMENTS:
@@ -7160,279 +7205,81 @@ sub calculate_lag_autocorrelation {
 #   4. $alpha             - Significance level (optional, default 0.05)
 # RETURNS:
 #   Hash ref with test results including Hamed-Rao corrections:
-#     { statistic, tau, z_score, p_value, trend, passed, alpha,
-#       variant, n_eff, autocorr_k, adjustment_factor }
+#     { statistic, tau, z_score, p_value, trend, passed, alpha, n_ties,
+#       variant, n_eff, autocorr_max_lag, adjustment_factor, lag1_autocorr }
 #   Returns undef if insufficient data (n < 4)
-# NOTES:
-#   - Corrects Mann-Kendall variance for autocorrelated time series
-#   - Uses Hamed & Rao (1998) variance adjustment method
-#   - Calculates effective sample size n_eff = n / adjustment_factor
-#   - More conservative than standard MK for autocorrelated data
-#   - Recommended for daily aggregated data from 1-minute samples
+# METHOD (25 December 2026):
+#   Days that resemble the day before carry less independent evidence of a
+#   trend than their number suggests, so the variance of S is multiplied by
+#     factor = 1 + 2 / [n(n-1)(n-2)] * sum (n-k)(n-k-1)(n-k-2) * rho_k
+#   and the effective sample size is n / factor.
+#   - rho_k is the lag-k autocorrelation of the RANKS of the series less its
+#     Theil-Sen line: on the series itself the trend under test reads as
+#     autocorrelation.
+#   - Only a rho_k that differs from 0 at 5% counts (|rho_k| > 1.96 / sqrt(n)),
+#     over the first $HAMED_RAO_MAX_LAG lags.
+#   - The factor is never below 1 (nFit's rule, not the paper's): the negative
+#     autocorrelation of a short detrended series is largely an artefact of the
+#     detrending, and must not make a trend easier to find.
+#   Until then the variance was divided by the factor, which was taken from the
+#   series with its trend, and strong trends bypassed the correction: positively
+#   autocorrelated days without a trend passed more often than with no correction.
+# LIMITS:
+#   - The correction reduces false trends in autocorrelated days and does not
+#     remove them, least of all below about 30 days.
+#   - It does not tell a lasting step from growth.
 # REFERENCE:
 #   Hamed, K.H. & Rao, A.R. (1998). "A modified Mann-Kendall trend test
 #   for autocorrelated data." Journal of Hydrology, 204(1-4), 182-196.
 # ==============================================================================
 sub mann_kendall_test_hamed_rao {
     my ($vm_name, $profile_name, $series_aref, $alpha) = @_;
-    $alpha //= 0.05;  # Default significance level
 
+    # Kendall's S, tau and the variance for independent observations
+    my $result = mann_kendall_test_standard($series_aref, $alpha);
+    return undef unless $result;
     my $n = scalar @{$series_aref};
+    my $S = $result->{statistic};
 
-    # Need at least 4 points for meaningful trend test
-    return undef if $n < 4;
+    # The series less its Theil-Sen line, as ranks. Residuals within a millionth of a core are rounding of the stored
+    # readings, not a pattern: they tie.
+    my $sen = calculate_sens_slope($series_aref);
+    my $slope = $sen ? $sen->{slope} : 0;
+    my $ranks = _tied_ranks([ map { $_->[1] - $slope * $_->[0] } @{$series_aref} ], 1e-6);
+    my @ranked_series = map { [ $series_aref->[$_][0], $ranks->[$_] ] } (0 .. $n - 1);
 
-    # Extract y-values (the actual measurements)
-    my @y_values = map { $_->[1] } @{$series_aref};
-
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # STEP 1: Calculate Kendall's S statistic (same as standard MK)
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-    my $S = 0;
-    my $n_ties = 0;
-
-    for my $i (0 .. $n-2) {
-        for my $j ($i+1 .. $n-1) {
-            my $diff = $y_values[$j] - $y_values[$i];
-
-            if (abs($diff) < $FLOAT_EPSILON) {
-                $n_ties++;
-            } elsif ($diff > 0) {
-                $S++;
-            } else {
-                $S--;
-            }
-        }
+    # The adjustment factor from the significant autocorrelations
+    my $max_lag = min($HAMED_RAO_MAX_LAG, $n - 1);
+    my $limit = 1.959964 / sqrt($n);
+    my ($weighted_sum, $lag1) = (0, undef);
+    for my $k (1 .. $max_lag)
+    {
+        my $rho = calculate_lag_autocorrelation(\@ranked_series, $k);
+        next unless defined $rho;                  # every residual equal: nothing left to correlate
+        $lag1 = $rho if ($k == 1);
+        $weighted_sum += ($n - $k) * ($n - $k - 1) * ($n - $k - 2) * $rho if (abs($rho) > $limit);
     }
+    my $adjustment_factor = max(1, 1 + 2 * $weighted_sum / ($n * ($n - 1) * ($n - 2)));
 
-    # Calculate Kendall's tau for trend-dominance assessment
-    my $tau = $S / ($n * ($n - 1) / 2);
-
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # STEP 2: Trend-Dominance Pre-Check
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # For strongly trending data (|τ| ≥ 0.4), Hamed-Rao's stationarity assumption
-    # is violated. Higher-lag autocorrelations become negative due to trend,
-    # causing unstable adjustment factors. Skip H-R and use standard MK instead.
-    #
-    # RATIONALE: When trend dominates, autocorrelation correction is inappropriate.
-    # Standard MK is the correct test for monotonic trending data.
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-    if (abs($tau) >= 0.4) {
-        # Calculate standard variance (no autocorrelation correction)
-        my $var_S_standard = ($n * ($n - 1) * (2 * $n + 5)) / 18;
-
-        # Calculate Z-statistic
-        my $Z;
-        if ($S > 0) {
-            $Z = ($S - 1) / sqrt($var_S_standard);
-        } elsif ($S < 0) {
-            $Z = ($S + 1) / sqrt($var_S_standard);
-        } else {
-            $Z = 0;
-        }
-
-        # Calculate p-value
-        my $p_value = 2 * (1 - _standard_normal_cdf(abs($Z)));
-        $p_value = 0.0 if $p_value < 0;
-        $p_value = 1.0 if $p_value > 1;
-
-        # Determine trend
-        my $passed = ($p_value < $alpha) ? 1 : 0;
-        my $trend;
-        if ($passed) {
-            $trend = ($tau > 0) ? 'increasing' : 'decreasing';
-        } else {
-            $trend = 'none';
-        }
-
-        return {
-            # Standard Mann-Kendall fields
-            statistic  => $S,
-            tau        => $tau,
-            z_score    => $Z,
-            p_value    => $p_value,
-            trend      => $trend,
-            passed     => $passed,
-            alpha      => $alpha,
-            n_ties     => $n_ties,
-
-            # Metadata indicating trend-dominance path
-            variant    => 'standard_mk_trend_dominant',
-            n_eff      => $n,
-            hamed_rao_skipped => 1,
-            # Escapes, not literals: nfit has no 'use utf8', so a raw non-ASCII
-            # literal would be UTF-8-encoded twice on JSON output.
-            hamed_rao_skip_reason => sprintf("Strong trend detected (|\x{03C4}|=%.4f \x{2265} 0.4)", abs($tau)),
-            lag1_autocorr => undef,  # Not calculated for trend-dominant series
-        };
-    }
-
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # STEP 3: Calculate standard variance (unadjusted)
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-    my $var_S_standard = ($n * ($n - 1) * (2 * $n + 5)) / 18;
-
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # STEP 4: Calculate Hamed-Rao autocorrelation adjustment
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-    # Maximum lag K (typically n/3 as per Hamed & Rao)
-    my $K = int($n / 3);
-    $K = max(1, min($K, $n - 1));  # Ensure valid range: 1 ≤ K < n
-
-    my $autocorr_sum = 0;
-    my @rho_values;
-
-    # Calculate autocorrelations for lags 1 to K
-    for my $k (1 .. $K) {
-        my $rho_k = calculate_lag_autocorrelation($series_aref, $k);
-        if (defined $rho_k) {
-            push @rho_values, $rho_k;
-            # Weighted sum: ρₖ * (n-k) / n
-            $autocorr_sum += $rho_k * ($n - $k) / $n;
-        }
-    }
-
-    # Hamed-Rao adjustment factor: 1 + 2·Σ[ρₖ·(n-k)/n]
-    my $adjustment_factor = 1 + 2 * $autocorr_sum;
-
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # STEP 5: Guard - Fallback to Standard MK for Unstable Adjustment
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # When adjustment_factor ≤ 0.5, higher-lag autocorrelations are strongly
-    # negative due to residual trend effects. Hamed-Rao's stationarity assumption
-    # is violated. Fallback to standard MK which handles trending data correctly.
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-    if ($adjustment_factor <= 0.5) {
-        # Calculate Z with unadjusted variance
-        my $Z;
-        if ($S > 0) {
-            $Z = ($S - 1) / sqrt($var_S_standard);
-        } elsif ($S < 0) {
-            $Z = ($S + 1) / sqrt($var_S_standard);
-        } else {
-            $Z = 0;
-        }
-
-        # Calculate p-value
-        my $p_value = 2 * (1 - _standard_normal_cdf(abs($Z)));
-        $p_value = 0.0 if $p_value < 0;
-        $p_value = 1.0 if $p_value > 1;
-
-        # Determine trend
-        my $passed = ($p_value < $alpha) ? 1 : 0;
-        my $trend;
-        if ($passed) {
-            $trend = ($tau > 0) ? 'increasing' : 'decreasing';
-        } else {
-            $trend = 'none';
-        }
-
-        # Emit warning for diagnostics
-        if ($adjustment_factor <= 0 && $verbose) {
-            warn sprintf(
-                "Warning: Hamed-Rao adjustment factor is non-positive (%.4f) for VM '%s', Profile '%s'.\n" .
-                "         Falling back to standard Mann-Kendall (appropriate for trending data).\n",
-                $adjustment_factor, $vm_name // 'unknown', $profile_name // 'unknown'
-            );
-        }
-
-        return {
-            # Standard Mann-Kendall fields
-            statistic  => $S,
-            tau        => $tau,
-            z_score    => $Z,
-            p_value    => $p_value,
-            trend      => $trend,
-            passed     => $passed,
-            alpha      => $alpha,
-            n_ties     => $n_ties,
-
-            # Metadata indicating fallback path
-            variant    => 'standard_mk_via_hamed_rao_fallback',
-            n_eff      => $n,
-            hamed_rao_attempted => 1,
-            hamed_rao_adjustment_factor => sprintf("%.4f", $adjustment_factor),
-            hamed_rao_fallback_reason => "Adjustment factor unstable (\x{2264} 0.5)",
-            autocorr_max_lag => $K,
-            lag1_autocorr => scalar(@rho_values) > 0 ? sprintf("%.4f", $rho_values[0]) : undef,
-        };
-    }
-
-    # Additional guard: Clamp adjustment factor to reasonable upper bound [0.5, 3.0]
-    # This prevents extreme corrections while preserving validity
-    if ($adjustment_factor > 3.0) {
-        $adjustment_factor = 3.0;
-    }
-
-    # Adjusted variance: Var(S)* = Var(S) / adjustment_factor
-    my $var_S_adjusted = $var_S_standard / $adjustment_factor;
-
-    # Effective sample size
-    my $n_eff = $n / $adjustment_factor;
-
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # STEP 6: Calculate Z-statistic with adjusted variance
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-    my $Z;
-    if ($S > 0) {
-        $Z = ($S - 1) / sqrt($var_S_adjusted);
-    } elsif ($S < 0) {
-        $Z = ($S + 1) / sqrt($var_S_adjusted);
-    } else {
-        $Z = 0;
-    }
-
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # STEP 7: Calculate two-tailed p-value
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-    my $p_value = 2 * (1 - _standard_normal_cdf(abs($Z)));
-
-    # Ensure p-value is in valid range [0, 1]
-    $p_value = 0.0 if $p_value < 0;
-    $p_value = 1.0 if $p_value > 1;
-
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # STEP 8: Determine trend direction and significance
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-    my $passed = ($p_value < $alpha) ? 1 : 0;
-
-    my $trend;
-    if ($passed) {
-        $trend = ($tau > 0) ? 'increasing' : 'decreasing';
-    } else {
-        $trend = 'none';
-    }
-
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # STEP 9: Return complete test results with Hamed-Rao metadata
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    # The variance widens by the factor, so Z shrinks by its square root
+    my $Z = $result->{z_score} / sqrt($adjustment_factor);
+    my $p_value = max(0, min(1, 2 * (1 - _standard_normal_cdf(abs($Z)))));
+    $p_value = 1 if ($S == 0);
+    my $passed = ($p_value < $result->{alpha}) ? 1 : 0;
 
     return {
-        # Standard Mann-Kendall fields
-        statistic  => $S,
-        tau        => $tau,
+        %$result,
         z_score    => $Z,
         p_value    => $p_value,
-        trend      => $trend,
         passed     => $passed,
-        alpha      => $alpha,
-        n_ties     => $n_ties,
+        trend      => (!$passed ? 'none' : ($S > 0) ? 'increasing' : 'decreasing'),
 
         # Hamed-Rao specific fields
-        variant    => 'hamed-rao',
-        n_eff      => sprintf("%.2f", $n_eff),
-        autocorr_max_lag => $K,
+        variant           => 'hamed-rao',
+        n_eff             => sprintf("%.2f", $n / $adjustment_factor),
+        autocorr_max_lag  => $max_lag,
         adjustment_factor => sprintf("%.4f", $adjustment_factor),
-        lag1_autocorr => scalar(@rho_values) > 0 ? sprintf("%.4f", $rho_values[0]) : undef,
+        lag1_autocorr     => (defined $lag1 ? sprintf("%.4f", $lag1) : undef),
     };
 }
 

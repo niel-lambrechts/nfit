@@ -9,6 +9,8 @@
 #            nothing, and an equal value stored as text is not rewritten. A windowed analysis of a processing window
 #            other than the default (one week) is written nowhere (23 December 2026); _history_model_of_result, which
 #            the pre-update validation shares, decides which results are the history's.
+#            An analysis of the significance test before its correction gives way to one of the current test (25
+#            December 2026).
 # USAGE    : perl growth_rationale_enrichment.t      (from test/; or via dev/run-tests)
 # ==============================================================================
 use strict;
@@ -99,6 +101,18 @@ is($h3->{'2026-09'}{MonthlyWorkloadAnalysis}{vmA}{growthRationale}{P}{windowed_d
    'an analysis of two-day windows is written nowhere; the one-week analysis is');
 my $h4 = $history->();
 is(run_once([qw(k5)], $h4), 0, 'with only the two-day analysis, nothing is written');
+
+# The cache also holds the entry of the significance test before its correction (25 December 2026): not chosen, though
+# its data end is as late or its text sorts first.
+$cache{k6} = analysis('vmA', '2026-09-02', '2026-09-30', 0.02, 1.4);
+$cache{k6}[0]{metrics}{physc}{P}{growthRationale}{significance_test} = 2;
+foreach my $order ([qw(k1 k6 k2)], [qw(k6 k2 k1)])
+{
+    my $h5 = $history->();
+    run_once($order, $h5);
+    is_deeply($h5->{'2026-09'}{MonthlyWorkloadAnalysis}{vmA}{growthRationale}{P}{windowed_decay}, { sen_slope => 0.02, significance_test => 2 },
+              'the analysis of the current significance test is written, whatever the order');
+}
 
 # The results the history uses, shared with the pre-update validation.
 is(UUT::_history_model_of_result({ analysisType => 'hybrid_decay_aggregated' }), 'decay_over_states', 'hybrid');

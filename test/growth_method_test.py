@@ -4,19 +4,19 @@
 # PURPOSE  : How the reports name a trend (23 December 2026), end to end, in
 #            the windowed and hybrid models. Synthetic one-minute January
 #            captures (RunQ 1, EC 5, 12 VPs, SMT 8), O3 planning profile:
-#            - a step from 1.00 to 3.00 cores on 11 January, then a plateau: the
-#              Mann-Kendall test passes (p=0.0034) but the median slope is
-#              negligible: "Trend too small", p-value 0.0034, no confidence and
-#              no trend in the CSV, a Growth Status that says nothing is added,
-#              and no allowance; the CSV calls it "Below growth threshold";
+#            - a step from 1.00 to 3.00 cores on 11 January, then a plateau: its
+#              days are autocorrelated, so the corrected Mann-Kendall test fails
+#              (p=0.0695; uncorrected it passed): "Trend not significant", no
+#              allowance;
 #            - 1.00 and 1.20 cores on alternate days: the test fails: "Trend
-#              not significant", p-value 0.7780, no allowance;
+#              not significant", p-value 0.7427, no allowance;
 #            - 1.00 core rising by 0.03 a day: a material trend: "Trend
 #              applied", increasing, a positive (capped) allowance;
 #            - 1.00 core rising by 0.005 a day: significant, below the growth
-#              threshold: the rationale states what it held back (+0.1500
-#              cores over 30 days, 13.1% of the 1.1450 base; limit +0.1718).
-#            The calculation is unchanged: only the naming is checked.
+#              threshold: no confidence and no trend in the CSV, a Growth
+#              Status that says nothing is added, and the rationale states what
+#              the threshold held back (+0.1500 cores over 30 days, 13.1% of
+#              the 1.1450 base; limit +0.1718).
 # USAGE    : python3 test/growth_method_test.py
 # ==============================================================================
 import csv
@@ -117,26 +117,27 @@ class GrowthMethodTests(unittest.TestCase):
     def fields(self, row):
         return (row['Growth Method'], row['Growth Confidence'], row['Growth Trend'], row['Growth Significance'])
 
-    def test_a_significant_step_with_a_negligible_slope_is_too_small(self):
+    def test_a_step_is_not_a_significant_trend(self):
         for model in MODELS:
             row, status = self.results[('LAB401', model)]
-            self.assertEqual(self.fields(row), ('Below growth threshold (sen_slope_too_small)', '', '', '0.0034'), model)
+            self.assertEqual(self.fields(row), ('Trend not significant (sen_slope_not_significant)', '', '', '0.0695'), model)
             self.assertEqual(row['Growth Adj'], '0.00', model)
-            self.assertEqual(status, 'Below the growth threshold: significant (p=0.0034), but the median slope (+0.000000 '
-                                     'cores/day) is under the minimum of 0.010000 cores/day; nothing is added', model)
+            self.assertEqual(status, 'Skipped (Trend not significant (p=0.0695 > alpha=0.05))', model)
 
     def test_a_failed_significance_test_is_not_significant(self):
         for model in MODELS:
             row, status = self.results[('LAB402', model)]
-            self.assertEqual(self.fields(row), ('Trend not significant (sen_slope_not_significant)', '', '', '0.7780'), model)
+            self.assertEqual(self.fields(row), ('Trend not significant (sen_slope_not_significant)', '', '', '0.7427'), model)
             self.assertEqual(row['Growth Adj'], '0.00', model)
-            self.assertEqual(status, 'Skipped (Trend not significant (p=0.7780 > alpha=0.05))', model)
+            self.assertEqual(status, 'Skipped (Trend not significant (p=0.7427 > alpha=0.05))', model)
 
     def test_what_the_threshold_held_back_is_stated(self):
         for model in MODELS:
             row, status = self.results[('LAB404', model)]
-            self.assertEqual(row['Growth Method'], 'Below growth threshold (sen_slope_too_small)', model)
+            self.assertEqual(self.fields(row), ('Below growth threshold (sen_slope_too_small)', '', '', '0.0000'), model)
             self.assertEqual(row['Growth Adj'], '0.00', model)
+            self.assertEqual(status, 'Below the growth threshold: significant (p=0.0000), but the median slope (+0.005000 '
+                                     'cores/day) is under the minimum of 0.010000 cores/day; nothing is added', model)
             text = ' '.join(self.logs[('LAB404', model)].split())
             self.assertRegex(text, r'Unrestricted Projection : \+0\.1500 cores over 30 days \(\+1[0-9]\.\d% of the base\) - Growth Limit : '
                                    r'\+0\.1\d{3} cores \(15% of the base\) - Allowance Applied : \+0\.0000 cores: the threshold is a configured rule',
