@@ -75,7 +75,9 @@ my $VERSION = '10.26.355.0';
 #      earlier entry of an LPAR whose eligible readings were all zero lacks it.
 #  10: the growth significance test (25 December 2026): the autocorrelation correction widens the variance of the
 #      Mann-Kendall test where it narrowed it; an earlier entry can hold an allowance the test does not support.
-my $L2_CACHE_FORMAT_VERSION = 10;
+#  11: a growth allowance carries its persistence (growthRationale.persistence); an earlier entry lacks it, which
+#      must not read as an assessment that found nothing. Every figure is recomputed unchanged.
+my $L2_CACHE_FORMAT_VERSION = 11;
 
 # --- Impossible CPU readings (D-059) ---
 # A PhysC or PhysB reading above what the LPAR's virtual processors can consume
@@ -195,6 +197,10 @@ my $GROWTH_MAX_CV_THRESHOLD             = 0.50; # Max Coefficient of Variation (
 my $GROWTH_MIN_POSITIVE_SLOPE_THRESHOLD = 0.01; # Min slope (units/period) to consider as actual growth for inflation
 my $GROWTH_MAX_PROJECTION_HISTORY_RATIO = 2.0;  # Max ratio of projection duration to history duration used for trend
 my $HAMED_RAO_MAX_LAG                   = 3;    # Lags of the autocorrelation correction (mann_kendall_test_hamed_rao)
+# Where in the period an applied growth allowance was measured (_growth_persistence; advisory, 25 December 2026):
+# operating days each half needs for its slope and for a description, and the shares of the period's slope that read
+# as growth and as flat. The shares are provisional until the census of saved plans (dev/nfit-growth-census).
+my %GROWTH_PERSISTENCE_RULE = (version => 1, slope_days => 7, describe_days => 18, growing => 0.5, flat => 0.25);
 
 # --- Clipping Detection Configuration ---
 my $CLIPPING_DEFINITE_THRESHOLD = 0.95; # P99.75 > 95% of max_capacity = definite clip
@@ -2671,7 +2677,8 @@ sub _day_run_mark
 
 # The daily series of the growth trend (v10 step 5): the smoothed values of a transform grouped by operating day (the
 # runs of _day_run_mark, bin by bin), a day kept where it holds at least 75% of the readings the calendar expects
-# of it. Returns ([ [ day offset from the first day kept, values ] ], kept, dropped). Pure but for %CALENDAR.
+# of it. Returns ([ [ day offset from the first day kept, values ] ], kept, dropped, first day kept). Pure but for
+# %CALENDAR.
 sub _growth_daily_values
 {
     my ($bins_aref, $calendar, $interval_seconds) = @_;
@@ -2706,7 +2713,56 @@ sub _growth_daily_values
             $dropped++;
         }
     }
-    return (\@kept, scalar(@kept), $dropped // 0);
+    return (\@kept, scalar(@kept), $dropped // 0, $first);
+}
+
+# Where in the period the growth was measured (advisory; 25 December 2026): the daily series of an applied allowance is
+# split by count of operating days into an earlier and a recent half, and the Theil-Sen slope of each (on the actual
+# dates) is read against the slope of the period. It describes the period: it is no forecast and no test, and nothing
+# is sized on it. A step near the middle of the period has a slope as growth has, and only the halves show it.
+#   $series_aref - [ [ day offset, value ], ... ] in order        $slope    - the slope of the period (above 0)
+#   $first_day   - the day number of offset 0                     $weekdays - the calendar's admitted weekdays (0 = Sunday)
+# Returns { version, description, slope, earlier => { days, from, to, missingDays, slope }, recent => {...} }: slopes only
+# where each half holds enough days; missingDays are calendar days without a value (the recent half counts from the
+# end of the earlier one). Pure.
+sub _growth_persistence
+{
+    my ($series_aref, $slope, $first_day, $weekdays) = @_;
+    my $rule = \%GROWTH_PERSISTENCE_RULE;
+    my $n = scalar(@$series_aref);
+    my $split = int($n / 2);                                  # the recent half takes the odd day
+    my %half = (earlier => [ @{$series_aref}[0 .. $split - 1] ], recent => [ @{$series_aref}[$split .. $n - 1] ]);
+    my (%result, %slope) = (version => $rule->{version}, slope => 0 + sprintf('%.6f', $slope));
+    my $after = $series_aref->[0][0] - 1;
+    foreach my $name (qw(earlier recent))
+    {
+        my @days = @{ $half{$name} };
+        my $last = $days[-1][0];
+        my $expected = grep { $weekdays->{ ($first_day + $_ + 4) % 7 } } ($after + 1 .. $last);
+        $result{$name} = { days => scalar(@days), missingDays => $expected - scalar(@days),
+                           from => POSIX::strftime('%Y-%m-%d', gmtime(($first_day + $days[0][0]) * 86400)),
+                           to   => POSIX::strftime('%Y-%m-%d', gmtime(($first_day + $last) * 86400)) };
+        if ($split >= $rule->{slope_days})
+        {
+            $slope{$name} = calculate_sens_slope(\@days)->{slope};
+            $result{$name}{slope} = 0 + sprintf('%.6f', $slope{$name});
+        }
+        $after = $last;
+    }
+    if ($split < $rule->{describe_days})
+    {
+        $result{description} = ($split < $rule->{slope_days}) ? 'not_assessed' : 'slopes_only';
+        return \%result;
+    }
+    my ($earlier, $recent) = map { $slope{$_} / $slope } qw(earlier recent);
+    my ($growing, $flat) = @$rule{qw(growing flat)};
+    $result{description} = ($recent <= -$flat)                              ? 'negative_recent'
+                         : (abs($earlier) < $flat && abs($recent) < $flat)  ? 'level_change'
+                         : ($earlier >= $growing && abs($recent) < $flat)   ? 'weaker_recent'
+                         : ($earlier >= $growing && $recent >= $growing)    ? 'both_halves'
+                         : (abs($earlier) < $flat && $recent >= $growing)   ? 'recent_half'
+                         :                                                    'inconclusive';
+    return \%result;
 }
 
 # Every transform's calendar is defined (an unknown time filter is refused, not read as no hours).
@@ -6991,7 +7047,7 @@ sub calculate_per_profile_growth_adjustments {
         # ──────────────────────────────────────────────────────────────────────
 
         my @series_for_trend;
-        my ($daily_values, $days_kept, $days_dropped) = _growth_daily_values(\@bins_with_days,
+        my ($daily_values, $days_kept, $days_dropped, $first_day) = _growth_daily_values(\@bins_with_days,
             _calendar_key($transform_info, $vm_name), $expected_interval_seconds);
         foreach my $d (@$daily_values) {
             push @series_for_trend, [ $d->[0], calculate_percentile($d->[1], $p_val, { floats => 1 }) ];
@@ -7061,6 +7117,10 @@ sub calculate_per_profile_growth_adjustments {
             # The significance test the allowance rests on: 2 since the corrected autocorrelation adjustment (25 December
             # 2026; mann_kendall_test_hamed_rao). Absent on earlier results.
             $robust_rationale_hash->{significance_test} = 2;
+            # Where in the period an applied allowance was measured (advisory: no figure reads it).
+            $robust_rationale_hash->{persistence} = _growth_persistence(\@series_for_trend, $sen_slope, $first_day,
+                    $CALENDAR{ _calendar_key($transform_info, $vm_name) }{days})
+                if ($final_growth_adj > 0);
             # The daily series: operating days on the profile hours' clock, kept by coverage (v10 step 5).
             $robust_rationale_hash->{day_basis}    = 'operating';
             $robust_rationale_hash->{days_kept}    = $days_kept;
