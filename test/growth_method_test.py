@@ -16,11 +16,12 @@
 #              threshold: no confidence and no trend in the CSV, a Growth
 #              Status that says nothing is added, and the rationale states what
 #              the threshold held back (+0.1500 cores over 30 days, 13.1% of
-#              the 1.1450 base; limit +0.1718).
+#              the 1.1450 base; limit +0.1718). The saved plan keeps it.
 # USAGE    : python3 test/growth_method_test.py
 # ==============================================================================
 import csv
 import glob
+import json
 import os
 import re
 import shutil
@@ -80,6 +81,7 @@ class GrowthMethodTests(unittest.TestCase):
         cls.run_tool(['./nfit-stage-nmon', '--srcdir', 'input'])
         cls.results = {}
         cls.logs = {}
+        cls.growth = {}
         for serial in CAPTURES:
             for model, flags in MODELS.items():
                 cls.results[(serial, model)] = cls.analyse(serial, model, flags)
@@ -105,6 +107,9 @@ class GrowthMethodTests(unittest.TestCase):
         for item in os.listdir(os.path.join(cls.tmp, 'output')):
             shutil.move(os.path.join(cls.tmp, 'output', item), os.path.join(out, item))
         csv_path, = [p for p in glob.glob(os.path.join(out, '*.csv')) if re.search(r'\.\d{8}(-\d+)?\.csv$', p)]
+        plan_path, = glob.glob(os.path.join(out, '*.proposal.*.json'))
+        with open(plan_path) as fh:
+            cls.growth[(serial, model)] = json.load(fh)['members'][CAPTURES[serial][0]]['profiles']['O3-95W15']['baseAnalysis']['growth']
         with open(csv_path, newline='') as fh:
             row = next(r for r in csv.DictReader(fh) if r['VM'] == CAPTURES[serial][0])
         log, = [p for p in glob.glob(os.path.join(out, '*.log')) if re.search(r'\.\d{8}(-\d+)?\.log$', p)]
@@ -147,6 +152,18 @@ class GrowthMethodTests(unittest.TestCase):
         self.assertIn('Unrestricted Projection : +0.1500 cores over 30 days (+13.1% of the base) - Growth Limit : +0.1718 cores', hybrid)
         for serial in ('LAB401', 'LAB402', 'LAB403'):
             self.assertNotIn('Unrestricted Projection', self.logs[(serial, 'windowed')], serial)
+
+    def test_the_saved_plan_keeps_what_was_held_back(self):
+        slow = self.growth[('LAB404', 'hybrid')]
+        self.assertEqual((slow['applied'], slow['projected'], slow['unrestrictedProjection']), (0, 0, 0.15))
+        self.assertEqual(slow['limit'], {'cores': 0.1718, 'percent': 15, 'reached': False})
+        rise = self.growth[('LAB403', 'hybrid')]
+        self.assertEqual(rise['unrestrictedProjection'], 0.9)
+        self.assertTrue(rise['limit']['reached'])
+        self.assertAlmostEqual(rise['applied'], rise['limit']['cores'], places=4)
+        for serial in ('LAB401', 'LAB402'):                 # no significant trend: nothing to project
+            self.assertNotIn('unrestrictedProjection', self.growth[(serial, 'hybrid')], serial)
+        self.assertEqual(self.growth[('LAB401', 'hybrid')]['pValue'], 0.0695)
 
     def test_a_material_positive_trend_is_applied(self):
         for model in MODELS:
