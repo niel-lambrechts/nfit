@@ -8,11 +8,14 @@
 #              Mann-Kendall test passes (p=0.0034) but the median slope is
 #              negligible: "Trend too small", p-value 0.0034, no confidence and
 #              no trend in the CSV, a Growth Status that says nothing is added,
-#              and no allowance;
+#              and no allowance; the CSV calls it "Below growth threshold";
 #            - 1.00 and 1.20 cores on alternate days: the test fails: "Trend
 #              not significant", p-value 0.7780, no allowance;
 #            - 1.00 core rising by 0.03 a day: a material trend: "Trend
-#              applied", increasing, a positive (capped) allowance.
+#              applied", increasing, a positive (capped) allowance;
+#            - 1.00 core rising by 0.005 a day: significant, below the growth
+#              threshold: the rationale states what it held back (+0.1500
+#              cores over 30 days, 13.1% of the 1.1450 base; limit +0.1718).
 #            The calculation is unchanged: only the naming is checked.
 # USAGE    : python3 test/growth_method_test.py
 # ==============================================================================
@@ -46,6 +49,7 @@ CAPTURES = {
     'LAB401': ('step01', '($d < 10 ? 1 : 3)'),
     'LAB402': ('flat02', '($d % 2 ? 1.2 : 1.0)'),
     'LAB403': ('rise03', '(1 + 0.03 * $d)'),
+    'LAB404': ('slow04', '(1 + 0.005 * $d)'),
 }
 
 
@@ -75,6 +79,7 @@ class GrowthMethodTests(unittest.TestCase):
                 subprocess.run(['perl', '-MPOSIX=strftime', '-e', GENERATOR, host, serial, expr], stdout=fh, check=True, env=cls.env)
         cls.run_tool(['./nfit-stage-nmon', '--srcdir', 'input'])
         cls.results = {}
+        cls.logs = {}
         for serial in CAPTURES:
             for model, flags in MODELS.items():
                 cls.results[(serial, model)] = cls.analyse(serial, model, flags)
@@ -106,6 +111,7 @@ class GrowthMethodTests(unittest.TestCase):
         with open(log, encoding='utf-8') as fh:
             text = fh.read()
         status = re.search(r'^\s*- Growth Status\s*: (.*?)\n(?!\s{20,}\S)', text, re.M | re.S)
+        cls.logs[(serial, model)] = text
         return row, (' '.join(status.group(1).split()) if status else None)
 
     def fields(self, row):
@@ -114,10 +120,10 @@ class GrowthMethodTests(unittest.TestCase):
     def test_a_significant_step_with_a_negligible_slope_is_too_small(self):
         for model in MODELS:
             row, status = self.results[('LAB401', model)]
-            self.assertEqual(self.fields(row), ('Trend too small (sen_slope_too_small)', '', '', '0.0034'), model)
+            self.assertEqual(self.fields(row), ('Below growth threshold (sen_slope_too_small)', '', '', '0.0034'), model)
             self.assertEqual(row['Growth Adj'], '0.00', model)
-            self.assertEqual(status, 'No material trend: significant (p=0.0034), but the median slope is negligible '
-                                     '(+0.000000 cores/day); nothing is added', model)
+            self.assertEqual(status, 'Below the growth threshold: significant (p=0.0034), but the median slope (+0.000000 '
+                                     'cores/day) is under the minimum of 0.010000 cores/day; nothing is added', model)
 
     def test_a_failed_significance_test_is_not_significant(self):
         for model in MODELS:
@@ -125,6 +131,21 @@ class GrowthMethodTests(unittest.TestCase):
             self.assertEqual(self.fields(row), ('Trend not significant (sen_slope_not_significant)', '', '', '0.7780'), model)
             self.assertEqual(row['Growth Adj'], '0.00', model)
             self.assertEqual(status, 'Skipped (Trend not significant (p=0.7780 > alpha=0.05))', model)
+
+    def test_what_the_threshold_held_back_is_stated(self):
+        for model in MODELS:
+            row, status = self.results[('LAB404', model)]
+            self.assertEqual(row['Growth Method'], 'Below growth threshold (sen_slope_too_small)', model)
+            self.assertEqual(row['Growth Adj'], '0.00', model)
+            text = ' '.join(self.logs[('LAB404', model)].split())
+            self.assertRegex(text, r'Unrestricted Projection : \+0\.1500 cores over 30 days \(\+1[0-9]\.\d% of the base\) - Growth Limit : '
+                                   r'\+0\.1\d{3} cores \(15% of the base\) - Allowance Applied : \+0\.0000 cores: the threshold is a configured rule',
+                             model)
+        hybrid = ' '.join(self.logs[('LAB404', 'hybrid')].split())
+        self.assertIn('Initial Base PhysC for Profile : 1.1450 cores', hybrid)
+        self.assertIn('Unrestricted Projection : +0.1500 cores over 30 days (+13.1% of the base) - Growth Limit : +0.1718 cores', hybrid)
+        for serial in ('LAB401', 'LAB402', 'LAB403'):
+            self.assertNotIn('Unrestricted Projection', self.logs[(serial, 'windowed')], serial)
 
     def test_a_material_positive_trend_is_applied(self):
         for model in MODELS:
