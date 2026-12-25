@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : dev/nfit-growth-census
+# PURPOSE  : How often each growth outcome occurs in a finalised planning cycle,
+#            read from its final saved plans. For the calibration of the growth
+#            threshold, the significance test and the persistence descriptions
+#            (nfit: %GROWTH_PERSISTENCE_RULE). For each model, the planning
+#            profiles of the LPARs, then apart the comparison profiles:
+#              - the outcome (applied, below the threshold, falling, ...);
+#              - the allowances: each persistence description by the strength of
+#                the slope and by whether autocorrelated days widened the
+#                variance of the test (an adjustment factor above 1);
+#              - growth held back by the threshold: the unrestricted projection
+#                as a share of the base, and its strength;
+#              - allowances at the growth limit;
+#              - LPARs and profiles left out, with the reason.
+#
+#            Totals only: no name of an LPAR, pool or managed system is read
+#            into the output. An LPAR that moved is counted once, on the frame
+#            it is on (its historic record is left out). Cores are added up for
+#            the planning profiles of one model only: profiles and models are
+#            alternatives, not capacity to be summed.
+# USAGE    : dev/nfit-growth-census CYCLE_DIR [--model MODEL]
+# EXIT     : 0; 1 when the cycle is not finalised or a plan cannot be read.
+# ==============================================================================
+import argparse
+import gzip
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+OUTCOMES = {
+    'sen_slope': 'Allowance applied',
+    'sen_slope_too_small': 'Below growth threshold',
+    'sen_slope_not_significant': 'Trend not significant',
+    'sen_slope_falling': 'Falling trend, not applied',
+    'none': 'No trend taken (too few days, volatile, or no growth in the profile)',
+}
+DESCRIPTIONS = {
+    'both_halves': 'Growth in both halves',
+    'recent_half': 'Growth in the recent half',
+    'weaker_recent': 'Weaker recent growth',
+    'level_change': 'Possible level change',
+    'negative_recent': 'Negative recent slope',
+    'inconclusive': 'Inconclusive',
+    'slopes_only': 'Slopes only (7 to 17 days a half)',
+    'not_assessed': 'Not assessed (under 7 days a half)',
+    None: 'No assessment in the plan',
+}
+# Slopes in cores a day (upper bounds, not included): the threshold is 0.01.
+STRENGTHS = ((0.0025, 'under 0.0025'), (0.005, '0.0025 to <0.005'), (0.01, '0.005 to <0.01'), (0.015, '0.01 to <0.015'),
+             (0.02, '0.015 to <0.02'), (0.05, '0.02 to <0.05'), (float('inf'), '0.05 and over'))
+# The unrestricted projection as a share of the base in per cent (upper bounds, not included; 15 is the supplied limit).
+SHARES = ((5, 'under 5%'), (10, '5% to <10%'), (15, '10% to <15%'), (float('inf'), '15% and over'))
+
+
+def band(value, bands):
+    return next(name for limit, name in bands if value < limit)
+
+
+def load_plans(cycle, model):
+    """The final plans of the cycle: one for each registered system and model. A plan the finalisation changed is under
+    final/; one it left as analysed is the plan its registration names (runs/), under plans/."""
+    try:
+        state = json.loads((cycle / 'finalised.json').read_text())
+        written, registrations = state['written'], state['registrations']
+    except (OSError, KeyError, ValueError):
+        raise SystemExit('The cycle is not finalised (no readable finalised.json): finalise it first.')
+    plans = []
+    for key, token in registrations.items():
+        try:
+            registered = json.loads((cycle / 'runs' / (key + '.json')).read_text())
+            if registered['token'] != token:
+                raise SystemExit('A managed system was analysed again after the finalisation: finalise the cycle first.')
+            final = (written.get(key) or {}).get('final')
+            path = ('final', final) if final else ('plans', registered['plan'])
+            with gzip.open(cycle / path[0] / (path[1] + '.json.gz'), 'rt', encoding='utf-8') as fh:
+                plan = json.load(fh)
+            plan['members'], plan['model']
+        except (OSError, KeyError, TypeError, ValueError, EOFError):
+            raise SystemExit('A final plan of the cycle cannot be read: no census is given on a part of the cycle.')
+        if model in (None, plan['model']):
+            plans.append(plan)
+    return plans
+
+
+class Tally:
+    """The growth outcomes of one set of profiles."""
+
+    def __init__(self):
+        self.outcomes, self.left_out = Counter(), Counter()
+        self.applied, self.held = Counter(), Counter()
+        self.cores = Counter()
+        self.limited = self.old_test = 0
+
+    def add(self, profile):
+        analysis = profile.get('baseAnalysis')
+        if not analysis:
+            self.left_out['no base analysis in the plan (the state-based model projects no growth)'] += 1
+            return
+        growth = analysis.get('growth') or {}
+        outcome = growth.get('method') or 'none'
+        self.outcomes[outcome] += 1
+        if outcome == 'none':
+            return
+        if growth.get('significanceTest') is None:
+            self.old_test += 1
+        slope, factor = growth.get('slope'), growth.get('autocorrelationFactor')
+        strength = band(abs(slope), STRENGTHS) if slope is not None else 'not recorded'
+        if outcome == 'sen_slope':
+            variance = 'not recorded' if factor is None else 'widened' if factor > 1 else 'unchanged'
+            description = (growth.get('persistence') or {}).get('description')
+            self.applied[(description if description in DESCRIPTIONS else None, strength, variance)] += 1
+            self.cores[description if description in DESCRIPTIONS else None] += growth.get('applied') or 0
+            self.limited += bool((growth.get('limit') or {}).get('reached'))
+        elif outcome == 'sen_slope_too_small':
+            projected, base = growth.get('unrestrictedProjection'), analysis.get('preGrowthBase')
+            if projected is None:
+                self.left_out['below the threshold: no unrestricted projection in the plan'] += 1
+            elif projected <= 0:
+                self.left_out['below the threshold: slope not positive, nothing held back'] += 1
+            elif not base or base <= 0:
+                self.left_out['below the threshold: no base to compare with'] += 1
+            else:
+                self.held[(band(100 * projected / base, SHARES), strength)] += 1
+
+    def lines(self, cores):
+        total = sum(self.outcomes.values())
+        if total:
+            yield 'Outcome'
+        for key in list(OUTCOMES) + sorted(set(self.outcomes) - set(OUTCOMES)):
+            if self.outcomes[key]:
+                yield '  %-70s %5d  %5.1f%%' % (OUTCOMES.get(key, key), self.outcomes[key], 100 * self.outcomes[key] / total)
+        if self.applied:
+            yield 'Allowances applied: %d, of which %d at the growth limit' % (sum(self.applied.values()), self.limited)
+            yield '  %-36s %-18s %-12s %5s' % ('Persistence', 'Cores a day', 'Variance', 'Count')
+            order = list(DESCRIPTIONS)
+            names = [name for _, name in STRENGTHS] + ['not recorded']
+            for (description, strength, variance), n in sorted(
+                    self.applied.items(), key=lambda i: (order.index(i[0][0]), names.index(i[0][1]), i[0][2])):
+                yield '  %-36s %-18s %-12s %5d' % (DESCRIPTIONS[description], strength, variance, n)
+            if cores:
+                yield 'Cores of allowance'
+                for description in order:
+                    if description in self.cores:
+                        yield '  %-36s %10.4f' % (DESCRIPTIONS[description], self.cores[description])
+        if self.held:
+            yield 'Held back by the growth threshold: %d' % sum(self.held.values())
+            yield '  %-36s %-18s %5s' % ('Unrestricted projection / base', 'Cores a day', 'Count')
+            shares, names = [name for _, name in SHARES], [name for _, name in STRENGTHS] + ['not recorded']
+            for (share, strength), n in sorted(self.held.items(), key=lambda i: (shares.index(i[0][0]), names.index(i[0][1]))):
+                yield '  %-36s %-18s %5d' % (share, strength, n)
+        if self.old_test:
+            yield 'Trends of the significance test before its correction: %d (analyse again)' % self.old_test
+        if self.left_out:
+            yield 'Left out'
+            for reason, n in sorted(self.left_out.items()):
+                yield '  %-70s %5d' % (reason, n)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Growth outcomes of a finalised planning cycle, totals only.')
+    parser.add_argument('cycle', type=Path)
+    parser.add_argument('--model')
+    args = parser.parse_args()
+    plans = load_plans(args.cycle, args.model)
+    if not plans:
+        raise SystemExit('The cycle holds no plan of that model.')
+    for model in sorted({p['model'] for p in plans}):
+        planning, comparison = Tally(), Tally()
+        lpars = Counter()
+        of_model = [p for p in plans if p['model'] == model]
+        for plan in of_model:
+            for member in plan['members'].values():
+                alerts = (member.get('published') or {}).get('alerts') or []
+                if '[HISTORIC]' in alerts:
+                    lpars['historic'] += 1
+                    continue
+                lpars['counted'] += 1
+                lpars['two frames'] += '[ON_TWO_FRAMES]' in alerts
+                chosen = member.get('planningProfile')
+                for name, profile in (member.get('profiles') or {}).items():
+                    (planning if name == chosen else comparison).add(profile)
+                if chosen not in (member.get('profiles') or {}):
+                    planning.left_out['no planning profile in the plan'] += 1
+        print('=' * 100)
+        print('Model: %s - %d managed systems, %d LPARs' % (model, len(of_model), lpars['counted']))
+        if lpars['historic']:
+            print('  Left out: %d historic records (LPARs no longer on the frame)' % lpars['historic'])
+        if lpars['two frames']:
+            print('  %d records of LPARs found on two frames at once: each may be counted twice' % lpars['two frames'])
+        print('\nPlanning profiles (one for each LPAR)')
+        print('\n'.join('  ' + line for line in planning.lines(cores=True)))
+        print('\nComparison profiles (several for each LPAR; not decisions, and no cores are added up)')
+        print('\n'.join('  ' + line for line in comparison.lines(cores=False)))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
