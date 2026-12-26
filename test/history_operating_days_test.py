@@ -150,8 +150,23 @@ class HistoryOperatingDaysTest(unittest.TestCase):
         assert n == 1
         with open(cfg, 'w') as fh:
             fh.write(text)
+        # And after another profile was narrowed to weekdays: with everything staged, and with Wednesday 14 October missing.
+        cls.narrowed = {}
+        for name, keep in (('whole', None), ('short', lambda ts: not '2026-10-13 22:00' <= ts < '2026-10-14 22:00')):
+            root = cls.narrowed[name] = make_root(cls.base, 'narrowed-' + name, keep=keep)
+            for key, month in cls.fresh_months.items():
+                write_month(root, key, month)
+            cfg = os.path.join(root, 'etc', 'nfit.profiles.cfg')
+            with open(cfg) as fh:
+                text = fh.read()
+            text, n = re.subn(r'(\[G3-95W15\]\s*\nnfit_flags = -p 95 -w 15 )', r'\g<1>-online -no-weekends ', text)
+            assert n == 1
+            with open(cfg, 'w') as fh:
+                fh.write(text)
+        third = [pool.submit(update, root, '--force') for root in cls.narrowed.values()]
         second = [pool.submit(update, r) for r in (cls.legacy, cls.resume, cls.cut)] + [pool.submit(update, cls.changed, '--force')]
         cls.legacy_log, cls.resume_log, _, cls.changed_log = [f.result() for f in second]
+        cls.narrowed_logs = [f.result() for f in third]
         cls.legacy_digests = digests(cls.legacy)
         cls.repeat_log = update(cls.legacy)
 
@@ -289,6 +304,20 @@ class HistoryOperatingDaysTest(unittest.TestCase):
         self.assertNotIn('DailyPeakSeriesByDefinition', vm)
         # Another profile, unchanged, has no side block.
         self.assertFalse(any('G1-99W5' in b for b in vm['DailyProfileSeriesByDefinition'].values()))
+
+    def test_a_profile_narrowed_to_weekdays_recovers_and_a_missing_weekday_does_not(self):
+        stored = self.fresh_months['2026-10']['MonthlyWorkloadAnalysis']['SYNTH_B']
+        old_id, weekend = stored['DailyProfileSeriesDefinition']['G3-95W15'], {'2026-10-10', '2026-10-11'}
+        self.assertTrue(weekend < set(stored['DailyProfileSeries']['G3-95W15']))
+        whole, short = (months(self.narrowed[n])['2026-10']['MonthlyWorkloadAnalysis']['SYNTH_B'] for n in ('whole', 'short'))
+        self.assertNotEqual(whole['DailyProfileSeriesDefinition']['G3-95W15'], old_id)
+        days = set(whole['DailyProfileSeries']['G3-95W15'])
+        self.assertFalse(weekend & days)
+        self.assertEqual(days, set(whole['DailyCoverage']['G3-95W15']))
+        self.assertEqual(whole['DailyProfileSeriesByDefinition'][old_id]['G3-95W15']['DailyProfileSeries'], stored['DailyProfileSeries']['G3-95W15'])
+        # The readings of a weekday are not staged any more: the stored series stays the one that is read.
+        self.assertEqual(short['DailyProfileSeriesDefinition']['G3-95W15'], old_id)
+        self.assertEqual(short['DailyProfileSeries']['G3-95W15'], stored['DailyProfileSeries']['G3-95W15'])
 
     def test_daily_credible_peaks_per_view(self):
         october = self.fresh_months['2026-10']

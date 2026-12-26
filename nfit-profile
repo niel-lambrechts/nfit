@@ -29244,7 +29244,15 @@ sub _daily_series_change
     my $now = _profile_measurements_now($vm)->{$profile} or return undef;
     my $then = _daily_series_measurement($month_data, $vm, $profile) or return undef;
     my @differences = _measurement_differences($then, $now) or return undef;
-    return { kind => 'profile', profiles => [ $profile ], differences => join(', ', @differences), known => 1, daily => 1 };
+    # Measured again as the profile measures now, but on staged data that did not hold every reading of before: the new
+    # days are kept apart (_divert_changed_definitions), and measuring once more from the same data would not help.
+    my $apart = _safe_dig($month_data, 'MonthlyWorkloadAnalysis', $vm, 'DailyProfileSeriesByDefinition') // {};
+    my $again = grep
+    {
+        my $m = exists $apart->{$_}{$profile} ? _daily_series_measurement({ Metadata => $month_data->{Metadata}, MonthlyWorkloadAnalysis => { $vm => { DailyProfileSeriesDefinition => { $profile => $_ } } } }, $vm, $profile) : undef;
+        $m && !_measurement_differences($m, $now);
+    } keys %$apart;
+    return { kind => 'profile', profiles => [ $profile ], differences => join(', ', @differences), known => 1, daily => 1, ($again ? (incomplete => 1) : ()) };
 }
 
 # The change that keeps a stored occurrence from being read for an LPAR's profile: its excluded days, or what the
@@ -29317,7 +29325,7 @@ sub _note_event_date_change
         ? _event_date_change_text($event_name, $month, { kind => $change->{kind}, daily => $change->{daily} }) : $text;
     $EVENT_DATES_WITHHELD{$vm}{$profile}{$key} =
         { event => $event_name, month => $month, kind => $change->{kind}, measured => $change->{measured}, configured => $change->{configured}, text => $text,
-          ($change->{kind} eq 'profile' ? (map { ($_ => $change->{$_}) } grep { defined $change->{$_} } qw(profiles differences known daily)) : ()) }
+          ($change->{kind} eq 'profile' ? (map { ($_ => $change->{$_}) } grep { defined $change->{$_} } qw(profiles differences known daily incomplete)) : ()) }
         if (defined $vm && defined $profile);
 }
 
@@ -29398,10 +29406,12 @@ sub _event_changes_text
         my @group = @{ $of{$key} };
         my %months;
         push @{ $months{ $_->{daily} ? 'the daily values of' : "$_->{event} in" } }, $_->{month} foreach (@group);
+        my @incomplete = map { $_->{month} } grep { $_->{incomplete} } @group;
         my $what = join(', ', @{ $group[0]{profiles} });
         push @text, (($group[0]{known} // 1) ? "$what is measured on another definition now ($group[0]{differences}) than in "
                                              : "$what cannot be shown to have been measured as now in ")
             . join(' and ', map { "$_ " . join(', ', sort @{ $months{$_} }) } sort { ($a =~ /^the daily/) <=> ($b =~ /^the daily/) || $a cmp $b } keys %months)
+            . (@incomplete ? '; ' . join(', ', sort @incomplete) . (@incomplete == 1 ? ' was' : ' were') . ' measured again without every reading of before: stage the whole month first' : '')
             . ($group[0]{chooses} ? ', and with no tier configured it helps to choose the planning profile' : '');
     }
     return join('; ', @text);
@@ -33137,28 +33147,61 @@ sub _merge_credible_peaks
 # with the day's coverage, merged with what that block holds. A series stored without an id takes the new one.
 # Where the new series covers every stored day at least as well, the month has been measured again as the profile
 # measures now: the new series becomes the main one, which every reader takes, and the stored one goes to the side block
-# under its own id (26 December 2026).
+# under its own id (26 December 2026). A stored day the new series does not hold, or holds with fewer readings, is not
+# missing where the new definition leaves it out (27 December 2026): its weekday is not in the calendar, or the staged
+# data hold that day as they did before, which a profile of every hour shows whose own definition has not changed.
 # Returns the profiles whose new days were kept apart, and those measured again whole, as "profile (old id -> new id)".
 sub _divert_changed_definitions
 {
     my ($existing_vm, $new_vm, $definitions) = @_;
     my (@moved, %again);
+    my $rank = sub { my ($coverage, $date) = @_; my $c = (ref($coverage) eq 'HASH') ? $coverage->{$date} : undef; return (ref($c) eq 'ARRAY') ? ($DAILY_COVERAGE_RANK{ $c->[2] // '' } // 0) : 0 };
+    my ($every_hour) = grep
+    {
+        my $calendar = _safe_dig($definitions->{$_}{series}[1], 'calendar') // {};
+        my @ranges = @{ $calendar->{ranges} // [] };
+        @ranges == 1 && $ranges[0][0] == 0 && $ranges[0][1] == 1440 && @{ $calendar->{days} // [] } == 7
+            && (_safe_dig($existing_vm, 'DailyProfileSeriesDefinition', $_) // '') eq $definitions->{$_}{series}[0]
+            && ref(_safe_dig($existing_vm, 'DailyCoverage', $_)) eq 'HASH' && ref(_safe_dig($new_vm, 'DailyCoverage', $_)) eq 'HASH';
+    } sort keys %$definitions;
+    my ($all_then, $all_now) = defined $every_hour ? ({ %{ $existing_vm->{DailyCoverage}{$every_hour} } }, { %{ $new_vm->{DailyCoverage}{$every_hour} } }) : ({}, {});
+    my $staged_as_before = sub
+    {
+        my ($date) = @_;
+        my ($before, $after) = ($all_then->{$date}, $all_now->{$date});
+        return (ref($before) eq 'ARRAY' && ref($after) eq 'ARRAY' && ($after->[0] // 0) >= ($before->[0] // 0) && $rank->($all_now, $date) >= $rank->($all_then, $date)) ? 1 : 0;
+    };
     my $day_values = sub { my ($series) = @_; return (ref($series) eq 'ARRAY') ? { map { ($_->{date} => 1) } grep { ref($_) eq 'HASH' && defined $_->{date} } @$series } : $series // {} };
     foreach my $profile (sort keys %$definitions)
     {
         my $covered = _safe_dig($new_vm, 'DailyCoverage', $profile);
-        my %changed;
+        my $was_covered = _safe_dig($existing_vm, 'DailyCoverage', $profile) // {};
+        my (%changed, %differs);
+        my $whole = 1;                     # both series, where both differ: they share the days and their coverage
+        foreach my $kind ([ 'series', 'DailyProfileSeries' ], [ 'peak', 'DailyPeakSeries' ])
+        {
+            my ($k, $block) = @$kind;
+            my ($id, $definition) = @{ $definitions->{$profile}{$k} };
+            my $stored = _safe_dig($existing_vm, "${block}Definition", $profile);
+            my $has_days = $day_values->(_safe_dig($existing_vm, $block, $profile));
+            next unless (defined $stored && $stored ne $id && %$has_days);
+            $differs{$k} = 1;
+            my $fresh = $day_values->(_safe_dig($new_vm, $block, $profile));
+            my $weekdays = _safe_dig($definition, 'calendar', 'days');
+            my %in_calendar = map { ($_ => 1) } (ref($weekdays) eq 'ARRAY') ? @$weekdays : (0 .. 6);
+            $whole = 0 unless (%$fresh);
+            $whole = 0 if (grep { !(exists $fresh->{$_} && $rank->($covered, $_) >= $rank->($was_covered, $_))
+                                  && !(!exists $fresh->{$_} && !$in_calendar{ Time::Piece->strptime($_, '%Y-%m-%d')->day_of_week })
+                                  && !$staged_as_before->($_) } keys %$has_days);
+        }
+        my $held_coverage = _safe_dig($existing_vm, 'DailyProfileSeriesByDefinition', $definitions->{$profile}{series}[0], $profile, 'DailyCoverage');
         foreach my $kind ([ 'series', 'DailyProfileSeries' ], [ 'peak', 'DailyPeakSeries' ])
         {
             my ($k, $block) = @$kind;
             my $id = $definitions->{$profile}{$k}[0];
             my $stored = _safe_dig($existing_vm, "${block}Definition", $profile);
             my $has_days = _safe_dig($existing_vm, $block, $profile);
-            my $differs = (defined $stored && $stored ne $id && $has_days && (ref($has_days) eq 'ARRAY' ? @$has_days : %$has_days)) ? 1 : 0;
-            my $was_covered = _safe_dig($existing_vm, 'DailyCoverage', $profile) // {};
-            my $rank = sub { my ($coverage, $date) = @_; my $c = (ref($coverage) eq 'HASH') ? $coverage->{$date} : undef; return (ref($c) eq 'ARRAY') ? ($DAILY_COVERAGE_RANK{ $c->[2] // '' } // 0) : 0 };
-            my $fresh = $day_values->(_safe_dig($new_vm, $block, $profile));
-            if ($differs && !(grep { !exists $fresh->{$_} || $rank->($covered, $_) < $rank->($was_covered, $_) } keys %{ $day_values->($has_days) }))
+            if ($differs{$k} && $whole)
             {
                 $new_vm->{"${block}ByDefinition"}{$stored}{$profile} = { $block => $has_days, (%$was_covered ? (DailyCoverage => { %$was_covered }) : ()) };
                 # What an earlier run kept apart under the new definition is what the new series is merged with.
@@ -33169,7 +33212,7 @@ sub _divert_changed_definitions
                 $new_vm->{"${block}Definition"}{$profile} = $id;
                 $again{$profile} = "$profile ($stored -> $id)";
             }
-            elsif ($differs)
+            elsif ($differs{$k})
             {
                 $changed{$k} = 1;
                 # The side block holds one profile's series and coverage; merged as a VM block of that one profile.
@@ -33189,6 +33232,13 @@ sub _divert_changed_definitions
             }
         }
         delete $new_vm->{DailyCoverage}{$profile} if ($changed{series} && $changed{peak});
+        if ($whole && $differs{series} && $differs{peak})
+        {
+            # The coverage goes with the series it is of: neither is left of the old definition to be merged with.
+            $existing_vm->{DailyCoverage} = { %{ $existing_vm->{DailyCoverage} // {} } };
+            delete $existing_vm->{DailyCoverage}{$profile};
+            $existing_vm->{DailyCoverage}{$profile} = $held_coverage if (ref($held_coverage) eq 'HASH');
+        }
     }
     # Side blocks the stored VM holds and this run does not add to are kept.
     foreach my $block (qw(DailyProfileSeriesByDefinition DailyPeakSeriesByDefinition))

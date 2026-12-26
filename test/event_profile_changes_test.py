@@ -25,7 +25,7 @@ PLANNED = (PROFILES, '[G3-95W15]\nnfit_flags = -p 95 ', '[G3-95W15]\nnfit_flags 
 OTHER = (PROFILES, '[G1-99W5]\nnfit_flags = -p 99 ', '[G1-99W5]\nnfit_flags = -p 50 ')
 BATCH = (PROFILES, '[B3-95W15]\nnfit_flags = -p 95 ', '[B3-95W15]\nnfit_flags = -p 50 ')
 TIER = ('etc/nfit.vms.cfg', '', '[app1]\ntier = G3\n')
-OFFICE = (PROFILES, '[G3-95W15]\nnfit_flags = -p 95 -w 15 ', '[G3-95W15]\nnfit_flags = -p 95 -w 15 -online ')
+WEEKDAYS = (PROFILES, '[G3-95W15]\nnfit_flags = -p 95 -w 15 ', '[G3-95W15]\nnfit_flags = -p 95 -w 15 -online -no-weekends ')
 
 
 @unittest.skipUnless(E.perl_ready(), 'perl with JSON and List::MoreUtils needed')
@@ -36,14 +36,15 @@ class EventProfileChangesTests(E.EventEvidenceChangesTests):
         'percentile': ((DATES, ''), (DATES, '', PLANNED), BOTH, '2026-03'),
         'percentile, older records': ((DATES, ''), (DATES, '', PLANNED), BOTH, '2026-03'),
         'percentile, after a forecast': ((DATES, ''), (DATES, '', PLANNED), BOTH, '2026-03'),
-        'hours': ((DATES, ''), (DATES, '', OFFICE), BOTH, '2026-03'),
+        # Office hours on weekdays: the weekends, and the nights, are no part of the profile any more.
+        'weekday hours': ((DATES, ''), (DATES, '', WEEKDAYS), BOTH, '2026-03'),
         'another profile': ((DATES, ''), (DATES, '', OTHER), (), ''),
         'another profile, older records': ((DATES, ''), (DATES, '', OTHER), (), ''),
         # Without a configured tier O3-95W15 and B3-95W15 choose the planning profile: here the edit turns G3 into O3.
         'a profile that chooses the plan': ((DATES, ''), (DATES, '', BATCH), BOTH, '2026-03'),
         'the same, with a tier': ((DATES, '', TIER), (DATES, '', TIER, BATCH), (), ''),
     }
-    IN_FULL = ('percentile',)
+    IN_FULL = ('percentile', 'weekday hours')
 
     @staticmethod
     def load(when):

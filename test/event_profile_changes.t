@@ -17,7 +17,7 @@ my $SRC = $ENV{NFIT_PROFILE} // '../nfit-profile';
 open my $fh, '<', $SRC or die "cannot read $SRC: $!\n";
 my $src = do { local $/; <$fh> };
 close $fh;
-my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse JSON;\n"
+my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(min max);\nuse Time::Piece;\nuse JSON;\n"
          . "our (%PROFILE_MEASUREMENTS_NOW, \%SEASONAL_DATES_CHANGED, \%EVENT_DATES_WITHHELD, \@profiles, \$FINGERPRINT, \%OWN_HOURS);\n"
          . "our (\$DEFAULT_AVG_METHOD, \$DEFAULT_DECAY_LEVEL, \$DEFAULT_NFIT_RUNQ_AVG_METHOD, \$MANDATORY_PEAK_PROFILE_FOR_HINT) = ('ema', 'medium', 'ema', 'P-99W1');\n"
          . "our (\$nfit_runq_avg_method_str, \$runq_perc_behavior_mode, \$PROFILE_HOURS_CLOCK_NAME, \$CURRENT_MGSYS) = ('ema', 'none', 'Africa/Johannesburg', 'SYN');\n"
@@ -188,6 +188,51 @@ is($differs->('G3'), '', 'growth, run queue and clipping settings measure nothin
     my $worse = $vm->(undef, 5, 'provisional', qw(01 02));
     ($apart) = $merge->($vm->('old', 9, 'complete', qw(01 02)), $worse, 'new');
     is_deeply($apart, [ 'G3 (old -> new)' ], 'nor is a day replaced by one with fewer readings');
+
+    # Days the new definition leaves out (January 2026: the 3rd and 4th are a weekend), with a profile of every hour, G1.
+    my $weekdays = { ranges => [ [ 480, 1020 ] ], days => [ 1 .. 5 ] };
+    my $every = { ranges => [ [ 0, 1440 ] ], days => [ 0 .. 6 ] };
+    my $narrow = { G1 => { series => [ 'g', { calendar => $every } ], peak => [ 'gp', { calendar => $every } ] },
+                   G3 => { series => [ 'new', { calendar => $weekdays } ], peak => [ 'newp', { calendar => $weekdays } ] } };
+    my $both = sub
+    {
+        my ($id, $value, $of_g3, $of_g1) = @_;              # each { day => [ readings, state ] }
+        my $v = {};
+        foreach my $p ([ 'G3', $of_g3, $id, "${id}p" ], [ 'G1', $of_g1, 'g', 'gp' ])
+        {
+            my ($name, $days, $series, $peak) = @$p;
+            next unless ($days);
+            $v->{DailyProfileSeries}{$name} = { map { ("2026-01-$_" => $value) } keys %$days };
+            $v->{DailyPeakSeries}{$name} = [ map { { date => "2026-01-$_", raw_peak_value => $value } } sort keys %$days ];
+            $v->{DailyCoverage}{$name} = { map { ("2026-01-$_" => [ $days->{$_}[0], 100, $days->{$_}[1] ]) } keys %$days };
+            ($v->{DailyProfileSeriesDefinition}{$name}, $v->{DailyPeakSeriesDefinition}{$name}) = ($series, $peak) if ($id ne '');
+        }
+        return $v;
+    };
+    my $days = sub { my ($state, @days) = @_; return { map { ($_ => [ 100, $state ]) } @days } };
+    my $all = $days->('complete', qw(01 02 03 04 05));
+    my $outcome = sub
+    {
+        my ($g3, $g1_now, $g1_then) = @_;
+        my $new = $both->('', 5, $g3, $g1_now);
+        UUT::_divert_changed_definitions(my $old = $both->('old', 9, $all, $g1_then // $all), $new, $narrow);
+        UUT::_merge_daily_with_coverage($old, $new);
+        return ($new->{DailyProfileSeriesDefinition}{G3} . ':' . join(' ', map { substr($_, 8) } sort keys %{ $new->{DailyProfileSeries}{G3} }), $new);
+    };
+    my ($got, $new) = $outcome->($days->('complete', qw(01 02 05)), $all);
+    is($got, 'new:01 02 05', 'the weekend the calendar leaves out is not missing');
+    is_deeply([ sort keys %{ $new->{DailyCoverage}{G3} } ], [ map { "2026-01-$_" } qw(01 02 05) ], 'nor is its coverage kept with a series that does not hold it');
+    is(scalar(@{ $new->{DailyPeakSeries}{G3} }), 3, 'the raw daily peak, on the same calendar, goes with it');
+    is(scalar(keys %{ $new->{DailyProfileSeriesByDefinition}{old}{G3}{DailyProfileSeries} }), 5, 'and every stored day is kept apart');
+    my ($without) = $outcome->($days->('complete', qw(01 05)), $days->('complete', qw(01 03 04 05)));
+    is($without, 'old:01 02 03 04 05', 'a weekday that is not staged any more is missing');
+    my ($fewer) = $outcome->($days->('complete', qw(01 05)), { %$all, '02' => [ 40, 'provisional' ] });
+    is($fewer, 'old:01 02 03 04 05', 'so is one staged with fewer readings than before');
+    my $outage = { %$all, '02' => [ 40, 'provisional' ] };
+    is(($outcome->($days->('complete', qw(01 05)), $outage, $outage))[0], 'new:01 05', 'one without readings in the new hours, staged as it was before, is not');
+    is(($outcome->({ %{ $days->('complete', qw(01 05)) }, '02' => [ 20, 'provisional' ] }, $outage, $outage))[0], 'new:01 02 05', 'nor one with only some of them');
+    is(($outcome->($days->('complete', qw(01 05)), undef, undef))[0], 'old:01 02 03 04 05', 'without a profile of every hour in the run the weekday alone decides');
+    is(($outcome->($days->('complete', qw(01 02 05)), undef, undef))[0], 'new:01 02 05', 'which is enough for the weekend');
 
     # Measured in part first, then whole.
     my $whole = $vm->(undef, 6, 'complete', qw(01 02 03));
