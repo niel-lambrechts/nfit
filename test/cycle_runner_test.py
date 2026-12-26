@@ -103,6 +103,28 @@ class RunnerHistoryTests(unittest.TestCase):
         with open(self.cycle + '.logs/failed.txt') as fh:
             self.assertIn('B: history-windowed failed', fh.read())
 
+    def test_nothing_after_the_cycle_runs_when_the_finalisation_fails(self):
+        # A cycle refused (its configuration changed, for one) leaves the history alone (26 December 2026).
+        after = ('--update-history', '--seasonal', '--forecast', 'ev')
+        r, calls = self.run_runner(*after, fail_on='--finalise-cycle cycle')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('Finalisation FAILED', r.stdout)
+        self.assertIn('After the cycle: not run, because the cycle is not finalised; no history was written', r.stdout)
+        self.assertEqual(self.of(calls, 'A'), [('cycle', '--decay-over-states')])
+        self.assertEqual(self.of(calls, 'B'), [('cycle', '--decay-over-states')])
+
+    def test_nothing_after_the_cycle_runs_when_an_analysis_fails(self):
+        r, calls = self.run_runner('--update-history', '--seasonal', fail_on='--cycle B')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('Not finalised: 1 step(s) failed', r.stdout)
+        self.assertIn('After the cycle: not run', r.stdout)
+        self.assertEqual(self.of(calls, 'A'), [('cycle', '--decay-over-states')])
+
+    def test_the_seasonal_run_alone_follows_a_finalised_cycle(self):
+        r, calls = self.run_runner('--seasonal')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len([c for c in calls if '--seasonal' in c]), 2)
+
     def test_config_reaches_the_history_update(self):
         # The history update reads the VM configuration as the analyses do (config-all.csv warning, 11 Dec).
         config = os.path.join(self.tmp, 'config-all.csv')
