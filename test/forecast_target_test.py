@@ -32,7 +32,7 @@ def load():
         return None
     with open(FORECAST, encoding='utf-8') as fh:
         tree = ast.parse(fh.read())
-    names = {'_iso_day', 'next_occurrence_after', 'ordinal_occurrence_target'}
+    names = {'_iso_day', 'explicit_event_windows', 'next_occurrence_after', 'ordinal_occurrence_target'}
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
