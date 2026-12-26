@@ -47,6 +47,9 @@ PROFILE, OTHER = 'G3-95W15', 'G2-98W10'              # the same hours; their own
 LPARS = ('vmA', 'vmB', 'vmS')
 EARLIER = ('2026-07', '2026-08')
 DATES = '2026-07-01:2026-07-01, 2026-08-01:2026-08-01, 2026-09-01:2026-09-01, 2026-09-12:2026-09-12'
+# The same calendar where September's own observation is stored as of the 12th (target_event): history holds the first
+# occurrence listed in a month.
+TARGET_DATES = '2026-07-01:2026-07-01, 2026-08-01:2026-08-01, 2026-09-12:2026-09-12, 2026-09-01:2026-09-01'
 NEXT_DATES = '2026-10-01:2026-10-01'
 MODELS = ('multiplicative_seasonal', 'predictive_peak')
 
@@ -98,6 +101,7 @@ class Case:
     def __init__(self, form='legacy', raw=1.5, residual=0.25, peak=None, hidden=0.0, latent_extra=0.0, generated=True,
                  earlier_record=None, latest_peak=None, target_event=None, models=MODELS, repeats=1, trace=False, stored_baseline=1.0, month_before=True, later_peak=None):
         fixture = M.MemberExposureTests
+        self.dates = DATES
         if Case.template is None:
             # The fixture's months and their history, generated once and copied for every case.
             M.DAYS = 12
@@ -108,6 +112,7 @@ class Case:
             self.root = Case.template
             self.configure(models[0])
             fixture.run_profile(Case.template, '--update-history', '--min-history-days', '1', '--pool-history', '--force')
+        self.dates = TARGET_DATES if target_event else DATES
         self.root = tempfile.mkdtemp(prefix='member-exp-')
         fixture.roots.append(self.root)
         shutil.copytree(Case.template, self.root, dirs_exist_ok=True)
@@ -211,7 +216,7 @@ class Case:
     def configure(self, model):
         with open(os.path.join(self.root, 'etc', 'nfit.seasonality.cfg'), 'w') as fh:
             # The occurrence after the last one in the data is configured as well: a forecast names it as its target.
-            fh.write(E.EVENT % (model, DATES + ', ' + NEXT_DATES, 8, 2 if model == 'predictive_peak' else 1, 1))
+            fh.write(E.EVENT % (model, self.dates + ', ' + NEXT_DATES, 8, 2 if model == 'predictive_peak' else 1, 1))
 
     def demand(self, model, vm, profile=PROFILE):
         return self.records[model][vm]['forecast'][profile]

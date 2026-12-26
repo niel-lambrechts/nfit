@@ -83,6 +83,8 @@ def forecast(site, *flags):
 @unittest.skipUnless(perl_ready(), 'perl with JSON and List::MoreUtils needed')
 class EventEvidenceChangesTests(unittest.TestCase):
 
+    CASES, IN_FULL = CASES, IN_FULL
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix='event-evidence-')
@@ -106,17 +108,17 @@ class EventEvidenceChangesTests(unittest.TestCase):
             return result
 
         with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
-            sites = {calendar: pool.submit(measured, calendar) for case in CASES.values() for calendar in case[:2]}
+            sites = {calendar: pool.submit(measured, calendar) for case in cls.CASES.values() for calendar in case[:2]}
             sites = {calendar: job.result() for calendar, job in sites.items()}
 
             def edited(name):
-                before, now = CASES[name][:2]
+                before, now = cls.CASES[name][:2]
                 work = Site(cls.tmp, stage)
                 shutil.copytree(os.path.join(sites[before].dir, 'history'), os.path.join(work.dir, 'history'))
                 configure(work, now)
                 run = {'edited': forecast(work)}
                 run['stored'] = cls.stored(work)
-                if name in IN_FULL:
+                if name in cls.IN_FULL:
                     run['repeat'] = forecast(work)
                     run['stored again'] = cls.stored(work)
                     run['all'] = forecast(work, '--seasonal-scope', 'all')
@@ -124,10 +126,10 @@ class EventEvidenceChangesTests(unittest.TestCase):
                     run['again'] = forecast(work)
                 return run
 
-            clean = {calendar: pool.submit(forecast, sites[calendar]) for calendar in {case[1] for case in CASES.values()}}
-            runs = {name: pool.submit(edited, name) for name in CASES}
+            clean = {calendar: pool.submit(forecast, sites[calendar]) for calendar in {case[1] for case in cls.CASES.values()}}
+            runs = {name: pool.submit(edited, name) for name in cls.CASES}
             cls.runs = {name: job.result() for name, job in runs.items()}
-            for name, case in CASES.items():
+            for name, case in cls.CASES.items():
                 cls.runs[name]['clean'] = clean[case[1]].result()
 
     @classmethod
@@ -165,7 +167,7 @@ class EventEvidenceChangesTests(unittest.TestCase):
         self.assertIn("the event's dates or exclusions changed after it was measured.", run['rationale'])
 
     def test_the_plan_is_that_of_a_clean_history_or_is_withheld(self):
-        for name, (_, _, withheld, month) in CASES.items():
+        for name, (_, _, withheld, month) in self.CASES.items():
             run = self.runs[name]
             for event in MODELS:
                 with self.subTest(edit=name, event=event):
@@ -178,28 +180,28 @@ class EventEvidenceChangesTests(unittest.TestCase):
                         self.assert_as_clean(run['edited'], run['clean'], event)
 
     def test_an_edit_that_concerns_no_past_reading_says_nothing(self):
-        for name in ('exclusion of another LPAR', 'exclusion for the future', 'date for the future'):
+        for name in (n for n in self.CASES if not self.CASES[n][2] and n != 'occurrence taken off'):
             self.assertFalse(any(self.runs[name]['stored'].values()), name)
             self.assertNotIn('changed after it was measured.', self.runs[name]['edited']['rationale'], name)
             for event in MODELS:
                 self.assertNotIn(f'{event} in 2026-', self.runs[name]['edited']['log'], (name, event))
 
     def test_every_occurrence_run_decides_as_the_latest(self):
-        for name in IN_FULL:
+        for name in self.IN_FULL:
             for event in MODELS:
                 self.assert_as_clean(self.runs[name]['all'], self.runs[name]['edited'], event)
 
     def test_a_repeat_changes_nothing(self):
         # An unchanged forecast writes no CSV again: the ones of the run before it stand.
-        for name in IN_FULL:
+        for name in self.IN_FULL:
             self.assertEqual(self.runs[name]['repeat']['log'].count('unchanged since last analysis'), 2, name)
             for event in MODELS:
                 self.assertNotIn((event, 'plan'), self.runs[name]['repeat'], (name, event))
-                self.assertIn(f'Measure {CASES[name][3]} again: until then', self.runs[name]['repeat']['log'])
+                self.assertIn(f'Measure {self.CASES[name][3]} again: until then', self.runs[name]['repeat']['log'])
             self.assertEqual(self.runs[name]['stored again'], self.runs[name]['stored'], name)
 
     def test_measured_again_the_plan_is_that_of_the_clean_history(self):
-        for name in IN_FULL:
+        for name in self.IN_FULL:
             for event in MODELS:
                 with self.subTest(edit=name, event=event):
                     self.assert_as_clean(self.runs[name]['again'], self.runs[name]['clean'], event)

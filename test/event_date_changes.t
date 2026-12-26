@@ -46,12 +46,25 @@ my $with = sub { my ($from, $to) = @_; return $sale =~ s/\Q$from\E/$to/r; };
 is($changes->($sale), '', 'the calendar it was measured on: every occurrence agrees');
 is($changes->("$sale, 2026-05-27:2026-05-29"), '', 'a date added for the future: still agrees');
 is($changes->(join(', ', reverse split(/, /, $sale))), '', 'the same dates in another order: still agree');
-is($changes->("2026-02-04:2026-02-05, $sale"), '', 'another occurrence listed first in a measured month: the one measured is still listed');
+is($changes->("$sale, 2026-02-04:2026-02-05"), '', 'another occurrence listed after the one measured in its month: still agrees');
+# History holds one observation per month, of the first occurrence listed that ends in it.
+is($changes->("2026-02-04:2026-02-05, $sale"), '2026-02:moved:2026-02-04/2026-02-05', 'one listed before it: that one is to be measured');
+is($changes->("2026-02-04:2026-02-05, $sale", { '2026-02' => [ undef, '2026-02-27' ] }), '2026-02:moved:2026-02-04/2026-02-05', 'also where the start measured is not stored');
+is($changes->("2026-03-25:2026-03-27, 2026-03-16:2026-03-18", { '2026-03' => [ '2026-03-16', '2026-03-18' ] }), '2026-03:moved:2026-03-25/2026-03-27', 'the two put in another order');
+is($changes->("2026-03-25:2026-03-27, 2026-03-16:2026-03-18", { '2026-03' => [ '2026-03-16', '2026-03-18' ] }, '2026-03-18'), '2026-03:removed',
+   'and before the one listed first is complete: not read, and nothing to measure yet');
+{
+    my $c = UUT::_event_window_changes({ dates => "2026-02-04:2026-02-05, $sale" }, \%measured, '2026-03-31');
+    is(UUT::_event_date_change_text('sale', '2026-02', $c->{'2026-02'}),
+       'sale in 2026-02 was measured over 2026-02-25 to 2026-02-27; the event now lists 2026-02-04 to 2026-02-05 first in that month', 'what is said of it');
+}
 is($changes->($with->('2026-03-25:', '2026-03-26:')), '2026-03:moved:2026-03-26/2026-03-27', 'a later start: moved');
 is($changes->($with->('2026-03-25:2026-03-27', '2026-03-25:2026-03-28')), '2026-03:moved:2026-03-25/2026-03-28', 'a later end: moved');
 is($changes->($with->('2026-03-25:2026-03-27', '2026-03-11:2026-03-12')), '2026-03:moved:2026-03-11/2026-03-12', 'other days of the month: moved');
-is($changes->($with->('2026-01-28:2026-01-30', '2026-01-30:2026-02-02')), '2026-01:moved:2026-01-30/2026-02-02',
-   'across the month end: moved, to be measured in the month it now ends in');
+is($changes->($with->('2026-01-28:2026-01-30', '2026-01-30:2026-02-02')), '2026-01:moved:2026-01-30/2026-02-02 2026-02:moved:2026-01-30/2026-02-02',
+   'across the month end: moved, to be measured in the month it now ends in, where it is now the first listed');
+is($changes->("2026-02-25:2026-02-27, 2026-01-30:2026-02-02, 2026-03-25:2026-03-27"), '2026-01:moved:2026-01-30/2026-02-02' =~ s/moved.*/removed/r,
+   'listed after the one of that month: history would not hold it');
 is($changes->($with->('2026-01-28:2026-01-30', '2026-01-30:2026-02-02'), { '2026-01' => $measured{'2026-01'}, '2026-02' => [ '2026-01-30', '2026-02-02' ] }),
    '2026-01:removed', 'and once that is measured, the old record is only taken off the calendar');
 is($changes->($with->('2026-02-25:2026-02-27, ', '')), '2026-02:removed', 'taken off the calendar: removed');

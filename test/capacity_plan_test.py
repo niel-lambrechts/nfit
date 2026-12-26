@@ -36,7 +36,7 @@ import member_exposure_test as M
 import event_window_test as E
 import profile_demand_test as P
 
-CONFIG = (E.EVENT % ('predictive_peak', P.DATES + ', ' + P.NEXT_DATES, 8, 2, 1)
+CONFIG = (E.EVENT % ('predictive_peak', P.TARGET_DATES + ', ' + P.NEXT_DATES, 8, 2, 1)
           + '[ad]\nmodel = adaptive_peak\nsource_event = ev\npriority = 20\nmin_historical_peaks = 2\n'
           # Another business event over the next occurrence, and another forecast of the same day (linked to it by
           # fallback_event: an event on the same dates that nothing links is a distinct event, v10 D-036).

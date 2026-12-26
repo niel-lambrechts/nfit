@@ -14,6 +14,8 @@
 #              6. results measured over dates the calendar no longer gives are not
 #                 read as observations, as in nfit-profile; what proves nothing
 #                 (no calendar, a future date, an unknown start) leaves them read.
+#              7. of several occurrences in a month, the one read is the one stored:
+#                 the first listed.
 #            The functions are extracted with ast and run in isolation.
 # USAGE    : python3 test/forecast_event_dates_test.py
 #            (NFIT_FORECAST=<path> to test another copy)
@@ -21,6 +23,7 @@
 import ast
 import calendar
 import configparser
+import itertools
 import os
 import re
 import shutil
@@ -119,6 +122,13 @@ class EventDatesTests(unittest.TestCase):
         self.assertFalse(read({'dates': dates.replace('03-25', '03-26')}))              # corrected
         self.assertEqual(NS['ZONE1_NOT_READ'], {('sale', '2026-03-27'): 'other dates'})
         self.assertFalse(read({'dates': '2026-02-25:2026-02-27'}))                      # taken off the calendar
+        # One observation per month, of the first occurrence listed that ends in it.
+        both = dates.replace('2026-03-25', '2026-03-16:2026-03-18, 2026-03-25')
+        self.assertFalse(read({'dates': both}))                                         # still listed, no longer first
+        self.assertFalse(read({'dates': both}, periodStartDate=None))
+        self.assertTrue(read({'dates': both}, periodStartDate='2026-03-16', periodEndDate='2026-03-18'))
+        self.assertTrue(read({'dates': dates + ', 2026-03-16:2026-03-18'}))             # listed after it
+        self.assertTrue(read({'dates': ', '.join(reversed(dates.split(', ')))}))        # the months in another order
         self.assertTrue(read({'dates': '2026-02-25:2026-02-27'}, periodStartDate=None))     # its window is unknown
         self.assertFalse(read({'dates': dates.replace('03-27', '03-28')}, periodStartDate=None))
         peaks = {'OccurrencePeaks': [{'occurrence_start': '2026-03-25', 'occurrence_end': '2026-03-27'}]}
@@ -127,6 +137,18 @@ class EventDatesTests(unittest.TestCase):
         self.assertTrue(read(month_end, periodEndDate='2026-03-31'))
         self.assertFalse(read(dict(month_end, duration_days='5'), periodEndDate='2026-03-31'))
         self.assertTrue(read({'period': 'weekly'}))
+
+    def test_what_is_read_is_the_occurrence_history_would_store(self):
+        agree, period = NS['zone1_dates_agree'], NS['SeasonalityUtils'].determine_event_period
+        self.addCleanup(NS['ZONE1_EVENT_CALENDAR'].clear)
+        windows = ['2026-03-16:2026-03-18', '2026-03-25:2026-03-27', '2026-02-27:2026-03-02', '2026-02-10']
+        for order in itertools.permutations(windows):
+            config = {'dates': ', '.join(order)}
+            NS['ZONE1_EVENT_CALENDAR']['sale'] = config
+            stored = {text([period(config, date(2026, month, 1))]) for month in (2, 3)}
+            read = {text([w]) for w in NS['explicit_event_windows'](config)
+                    if agree({'periodStartDate': w[0].isoformat(), 'periodEndDate': w[1].isoformat(), 'results': {}}, 'sale')}
+            self.assertEqual(read, stored, order)
 
     @unittest.skipUnless(shutil.which('perl') and os.path.exists(PROFILE), 'perl and nfit-profile needed')
     def test_nfit_profile_reads_the_same_days(self):

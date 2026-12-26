@@ -44,7 +44,7 @@ import profile_demand_test as P
 FORECAST = os.environ.get('NFIT_FORECAST') or os.path.abspath(os.path.join(REPO, '..', 'nfit-forecast', 'nfit-forecast'))
 # The predictive source event of the profile-demand fixture (past occurrences in history, the next one configured),
 # and an adaptive event that sizes through it.
-CONFIG = (E.EVENT % ('predictive_peak', P.DATES + ', ' + P.NEXT_DATES, 8, 2, 1)
+CONFIG = (E.EVENT % ('predictive_peak', P.TARGET_DATES + ', ' + P.NEXT_DATES, 8, 2, 1)
           + '[ad]\nmodel = adaptive_peak\nsource_event = ev\npriority = 20\nmin_historical_peaks = 2\n')
 PROFILE = 'G3-95W15'
 SIZED = ('G3-95W15', 'O3-95W15', 'B3-95W15', 'P-99W1', 'Cycle EC', 'Cycle VP', 'Action', 'Flags')
@@ -119,9 +119,9 @@ class SelectedDemandTests(unittest.TestCase):
         # E4: an occurrence the source event was measured on is taken off its calendar after the selection was made,
         # which cannot say whether it was read; then a selection that states it was not.
         cls.write_selection(sel)
-        first = P.DATES.split(',')[0].strip()
+        first = P.TARGET_DATES.split(',')[0].strip()
         with open(os.path.join(cls.root, 'etc', 'nfit.seasonality.cfg'), 'w') as fh:
-            fh.write(CONFIG.replace(P.DATES, P.DATES.split(',', 1)[1].strip()))
+            fh.write(CONFIG.replace(P.TARGET_DATES, P.TARGET_DATES.split(',', 1)[1].strip()))
         cls.taken_off = cls.run_event('ad', 'taken-off')
         cls.write_selection(sel, not_read=['ev ' + first.split(':')[-1]])
         cls.aware = cls.run_event('ad', 'aware')
