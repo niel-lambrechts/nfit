@@ -13314,6 +13314,61 @@ sub _snapshot_observations_usable
     return (1, '');
 }
 
+# Whether a snapshot's provenance mark (observationsUnverified) is disproved by the snapshot itself. Builds of nfit-profile
+# from 24 November to 26 December 2026 also set the mark on freshly measured occurrences that no earlier model store had
+# touched. The generator has stated the definitions of its measurement (definitions) only since after the
+# demand-quantity correction, and a month measured again keeps neither the mark nor the earlier model records: results
+# that state them were measured after the correction, and no model store since writes into results. A snapshot without
+# them keeps its mark (whether an earlier store wrote into it cannot be established), as does one that still holds an
+# earlier record. Measuring the month again is the remedy for those. Pure.
+sub _observation_mark_disproved
+{
+    my ($snapshot) = @_;
+    return 0 unless (ref($snapshot) eq 'HASH' && $snapshot->{observationsUnverified});
+    return 0 unless (defined _safe_dig($snapshot, 'definitions', 'profile_definitions'));
+    my %unmarked = %$snapshot;
+    delete $unmarked{observationsUnverified};
+    return (_snapshot_observations_usable(\%unmarked))[0] ? 1 : 0;
+}
+
+# Clears the disproved marks of one managed system's history, before the seasonal forecasts read it. Nothing else in the
+# history changes, and a month without such a mark is not written. The forecasts made without those occurrences are
+# found by their own record of what they left out (_load_stored_bucket_fingerprint) and made again.
+# RETURNS: the number of occurrences whose mark was cleared.
+sub _clear_disproved_observation_marks
+{
+    my ($system_cache_dir) = @_;
+    return 0 unless (-d _get_history_dir($system_cache_dir));
+    my $marked_events = sub
+    {
+        my ($snapshots) = @_;
+        return () unless (ref($snapshots) eq 'HASH');
+        return grep { _observation_mark_disproved($snapshots->{$_}) } sort keys %$snapshots;
+    };
+    my $stored = read_unified_history($system_cache_dir);
+    my @months = grep { $marked_events->(_safe_dig($stored, $_, 'SeasonalEventSnapshots')) } sort keys %$stored;
+    return 0 unless (@months);
+
+    # Read again under the lock, only the months to be written.
+    my $history_lock = _history_writer_lock($system_cache_dir);
+    my ($history_data, %dirty, $cleared) = ({});
+    foreach my $month (@months)
+    {
+        $history_data->{$month} = read_unified_history($system_cache_dir, $history_lock, $month)->{$month} or next;
+        my $snapshots = _safe_dig($history_data, $month, 'SeasonalEventSnapshots');
+        foreach my $event ($marked_events->($snapshots))
+        {
+            delete $snapshots->{$event}{observationsUnverified};
+            $dirty{$month} = 'disproved provenance mark';
+            $cleared++;
+        }
+    }
+    return 0 unless ($cleared);
+    _write_full_history($system_cache_dir, $history_data, \%dirty, $history_lock);
+    print STDERR "  [NOTE] $cleared measured occurrence(s) had been marked as unverified in error: the mark is cleared and they are read again\n";
+    return $cleared;
+}
+
 # One observation of a peak-capacity series, on a stated basis: an occurrence peak as stored
 # ('latent' or 'raw'), or, where the snapshot holds no occurrence peak, the profile value plus that
 # occurrence's own peak residual ('legacy'). Returns (value, basis), or nothing.
@@ -30243,13 +30298,10 @@ sub _store_model_forecast_to_history {
     # bucket orchestrator) from overwriting a richer stored result with one derived
     # from a shorter analysis window.  Bypass with --force ($force_update).
     unless ($force_update) {
-        my $stored_ctx = ($history_data->{$target_month_key}
-                                         {SeasonalEventSnapshots}
-                                         {$event_name}
-                                         {ModelForecasts}
-                                         {$model_type}
-                                         {'_meta'} // {});
-        my $stored_window_days = $stored_ctx->{AnalysisContext}{analysis_window_days} // 0;
+        # A lookup that creates nothing: a chain of keys would leave an empty record of this model behind, which the
+        # provenance check below would read as one from before the demand-quantity correction.
+        my $stored_window_days = _safe_dig($history_data, $target_month_key, 'SeasonalEventSnapshots', $event_name,
+                                           'ModelForecasts', $model_type, '_meta', 'AnalysisContext', 'analysis_window_days') // 0;
         if ($stored_window_days > $analysis_days && $analysis_days > 0) {
             print STDERR "    [SKIP] $target_month_key/$event_name/$model_type: "
                 . "stored window ($stored_window_days days) > current window ($analysis_days days); "
@@ -30515,7 +30567,7 @@ sub _store_model_forecast_to_history {
         foreach my $writer (qw(multiplicative_seasonal recency_decay))
         {
             my $earlier = (ref($event_snapshot->{ModelForecasts}) eq 'HASH') ? $event_snapshot->{ModelForecasts}{$writer} : undef;
-            next unless (ref($earlier) eq 'HASH');
+            next unless (ref($earlier) eq 'HASH' && %$earlier);      # an empty record was never written by a model
             my $version = _safe_dig($earlier, '_meta', 'semantics', 'version') // 0;
             $event_snapshot->{observationsUnverified} = "a $writer record from before the demand-quantity correction was stored here"
                 if ((!looks_like_number($version) || $version < 2) && ref($event_snapshot->{results}) eq 'HASH');
@@ -45144,12 +45196,7 @@ sub _compute_bucket_fingerprint {
         return undef unless (defined $history_data && ref($history_data) eq 'HASH');
 
         # Navigate to the stored _meta block
-        my $meta = $history_data->{$bucket_key}
-                              ->{SeasonalEventSnapshots}
-                              ->{$event_name}
-                              ->{ModelForecasts}
-                              ->{$model_type}
-                              ->{'_meta'};
+        my $meta = _safe_dig($history_data, $bucket_key, 'SeasonalEventSnapshots', $event_name, 'ModelForecasts', $model_type, '_meta');
 
         return undef unless (defined $meta && ref($meta) eq 'HASH');
 
@@ -45171,6 +45218,15 @@ sub _compute_bucket_fingerprint {
             $result{analysis_window_days} = $meta->{AnalysisContext}{analysis_window_days}
                 if (exists $meta->{AnalysisContext}
                     && exists $meta->{AnalysisContext}{analysis_window_days});
+
+            # Occurrences the stored result left out because their provenance was not verified ("<event> <month>"),
+            # and that can be read now (a disproved mark cleared, or the month measured again).
+            my $left_out = (ref($meta->{observationsNotUsed}) eq 'HASH') ? $meta->{observationsNotUsed} : {};
+            $result{observations_released} = scalar(grep
+            {
+                /^(.+) (\d{4}-\d{2})$/
+                    && (_snapshot_observations_usable(_safe_dig($history_data, $2, 'SeasonalEventSnapshots', $1)))[0]
+            } keys %$left_out);
 
             return \%result;
         }
@@ -45296,6 +45352,8 @@ sub _should_reprocess_bucket {
     my $stored_deps  = $stored_fp->{dependencies};
     my $dependencies_unrecorded = ($current_deps ne 'NONE' && (!defined $stored_deps || $stored_deps eq 'NONE'));
     my $dependencies_changed    = ($current_deps ne 'NONE' && !$dependencies_unrecorded && $stored_deps ne $current_deps);
+    # Occurrences the stored result withheld that can be read now: its inputs are incomplete whatever its window.
+    my $observations_released = $stored_fp->{observations_released} // 0;
     my $baseline_changed  = do {
         my $stored_bl  = $stored_fp->{baseline_fingerprint} // '';
         my $current_bl = ($baseline_fp_href && ref($baseline_fp_href) eq 'HASH')
@@ -45308,6 +45366,7 @@ sub _should_reprocess_bucket {
         && !$event_def_changed
         && !$participants_changed
         && !$dependencies_changed
+        && !$observations_released
         && !$baseline_changed) {
         # A richer result made under earlier seasonal rules cannot be made again as rich: it is kept, and says so.
         my $stored_rules = $stored_fp->{engine_version} // 'unknown';
@@ -45340,6 +45399,11 @@ sub _should_reprocess_bucket {
     }
     elsif ($dependencies_unrecorded) {
         push @diff_reasons, "observed history consumed not recorded with the stored result (stored before it was kept)";
+    }
+
+    if ($observations_released)
+    {
+        push @diff_reasons, "$observations_released observed occurrence(s) withheld from the stored result can be read now";
     }
 
     # Phase 5: Check baseline source mode change (L1 <-> history)
@@ -45724,6 +45788,9 @@ sub _execute_automatic_seasonal_discovery {
             print STDERR "  [DEBUG] Phase 4 probe: gate cannot execute; run will always behave as pre-Phase-4\n";
         }
     }
+
+    # An adaptive run stores nothing in history, so it repairs nothing there either.
+    _clear_disproved_observation_marks($current_cache_path) unless (%ADAPTIVE_RUN);
 
     # 2. Iterate and execute with CENTRALISED ANCHOR RESOLUTION
     foreach my $event_cfg (@active_events) {
