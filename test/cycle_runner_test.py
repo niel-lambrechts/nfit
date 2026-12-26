@@ -26,7 +26,12 @@ if [ -n "${FAIL_ON:-}" ]; then
     set -- $FAIL_ON
     case " $(tail -n 1 "$STUB_LOG") " in *" $1 "*"/$2 "*) exit 1 ;; esac
 fi
-case " $* " in *" --finalise-cycle "*) echo "Planning cycle T: finalised" ;; esac
+case " $* " in *" --finalise-cycle "*)
+    echo "Planning cycle T: finalised"
+    times=$(grep -c -e '--finalise-cycle' "$STUB_LOG")
+    if [ -n "${CYCLE_FILE:-}" ]; then echo "finalisation $times" > "$CYCLE_FILE"; fi     # other files each time
+    if [ "${FAIL_REPEAT:-}" = 1 ] && [ "$times" -gt 1 ]; then exit 1; fi ;;
+esac
 exit 0
 '''
 
@@ -48,8 +53,8 @@ class RunnerHistoryTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_runner(self, *args, fail_on=None):
-        env = dict(os.environ, NFIT_PROFILE_CMD=self.stub, STUB_LOG=self.log, FAIL_ON=fail_on or '')
+    def run_runner(self, *args, fail_on=None, **stub):
+        env = dict(os.environ, NFIT_PROFILE_CMD=self.stub, STUB_LOG=self.log, FAIL_ON=fail_on or '', **stub)
         r = subprocess.run(['bash', RUNNER, '--stage', self.stage, '--cycle', self.cycle, '--jobs', '1'] + list(args),
                            capture_output=True, text=True, env=env, timeout=120)
         with open(self.log) as fh:
@@ -119,6 +124,27 @@ class RunnerHistoryTests(unittest.TestCase):
         self.assertIn('Not finalised: 1 step(s) failed', r.stdout)
         self.assertIn('After the cycle: not run', r.stdout)
         self.assertEqual(self.of(calls, 'A'), [('cycle', '--decay-over-states')])
+
+    def test_nothing_after_the_cycle_runs_when_the_second_finalisation_disagrees(self):
+        after = ('--verify-repeat', '--update-history', '--seasonal', '--forecast', 'ev')
+        for stub, message in (({'FAIL_REPEAT': '1'}, 'Second finalisation: FAILED (see finalise-repeat.out)'),
+                              ({'CYCLE_FILE': os.path.join(self.cycle, 'cycle-summary.csv')},
+                               'Second finalisation: cycle files changed: the cycle does not repeat (see finalise-repeat.out)')):
+            os.makedirs(self.cycle, exist_ok=True)
+            if os.path.exists(self.log):
+                os.unlink(self.log)
+            r, calls = self.run_runner(*after, **stub)
+            self.assertEqual(r.returncode, 1, message)
+            self.assertIn(message, r.stdout)
+            self.assertIn('After the cycle: not run, because the cycle is not finalised and verified; no history was written', r.stdout)
+            self.assertEqual(self.of(calls, 'A'), [('cycle', '--decay-over-states')], message)
+            self.assertEqual(self.of(calls, 'B'), [('cycle', '--decay-over-states')], message)
+
+    def test_a_verified_cycle_goes_on(self):
+        r, calls = self.run_runner('--verify-repeat', '--seasonal')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('Second finalisation: cycle files unchanged', r.stdout)
+        self.assertEqual(len([c for c in calls if '--seasonal' in c]), 2)
 
     def test_the_seasonal_run_alone_follows_a_finalised_cycle(self):
         r, calls = self.run_runner('--seasonal')
