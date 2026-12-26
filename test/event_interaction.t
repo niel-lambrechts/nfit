@@ -27,7 +27,7 @@ close $fh;
 my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse Time::Piece; use Time::Seconds;\nour \$FLOAT_EPSILON = 1e-9;\n";
 for my $name (qw(parse_seasonality_config _build_vm_scope_filter_from_strings _event_windows_between _event_applies_to_vm
                  _events_linked_as_alternatives _detect_concurrent_events_strict _get_recurring_monthly_period add_months
-                 days_in_month _parse_day_of_week determine_event_period _seasonal_forecast_target _seasonal_target_overlaps))
+                 days_in_month _parse_day_of_week determine_event_period _explicit_event_windows _seasonal_forecast_target _seasonal_target_overlaps))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";

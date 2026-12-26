@@ -279,8 +279,8 @@ class EventWindowTests(unittest.TestCase):
         with open(os.path.join(REPO, 'nfit-profile'), encoding='utf-8') as fh:
             source = fh.read()
         subs = ''.join(re.search(r'^(sub %s\s*\{.*?^\})' % name, source, re.S | re.M).group(1) + '\n'
-                       for name in ('_event_past_windows', 'find_all_historical_periods', '_get_recurring_monthly_period'))
-        script = ('use strict; use warnings; use JSON; use Time::Piece; use Time::Seconds;\n' + subs +
+                       for name in ('_event_past_windows', '_explicit_event_windows', 'find_all_historical_periods', '_get_recurring_monthly_period'))
+        script = ('use strict; use warnings; use JSON; use Time::Piece; use Time::Seconds; use Scalar::Util qw(looks_like_number);\n' + subs +
                   'my $cfg = { dates => "2026-05-29:2026-05-31, 2026-08-30:2026-08-31, 2026-09-29:2026-09-30, 2026-10-30:2026-10-31" };\n'
                   'print JSON->new->canonical->encode([ map { _event_past_windows("ev", $cfg, "2026-08", Time::Piece->strptime($_, "%Y-%m-%d")) } '
                   '"2026-10-15", "2026-10-31", "2026-08-01" ]);')

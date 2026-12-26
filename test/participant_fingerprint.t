@@ -20,7 +20,7 @@ use Test::More;
 use JSON;
 
 my $SRC = $ENV{NFIT_PROFILE} // '../nfit-profile';
-my @SUBS = qw(_participant_definitions_fingerprint _seasonal_target_overlaps _seasonal_forecast_target determine_event_period
+my @SUBS = qw(_participant_definitions_fingerprint _seasonal_target_overlaps _seasonal_forecast_target determine_event_period _explicit_event_windows
               _detect_concurrent_events_strict _event_windows_between _events_linked_as_alternatives _get_recurring_monthly_period
               add_months days_in_month _parse_day_of_week _compute_event_definition_fingerprint
               _compute_execution_context_fingerprint _compute_bucket_fingerprint _should_reprocess_bucket);

@@ -12887,6 +12887,32 @@ sub parse_nfit_json_output
 }
 
 # ==============================================================================
+# SUBROUTINE: _explicit_event_windows
+# PURPOSE:    The occurrences an event lists in 'dates', in the order given: a range (YYYY-MM-DD:YYYY-MM-DD) or a single
+#             date (YYYY-MM-DD), which lasts duration_days where the event sets it and one day otherwise, as
+#             _event_windows_between reads them. An entry that is neither, or a range that ends before it starts, is
+#             left out. Shared by the event's period and the days excluded from baselines, so a date is read the same
+#             way when it is measured, forecast and excluded. Pure.
+# RETURNS:    list of [ start, end ] (Time::Piece, UTC days)
+# ==============================================================================
+sub _explicit_event_windows
+{
+    my ($event_config) = @_;
+    my $duration = (looks_like_number($event_config->{duration_days} // '') && $event_config->{duration_days} >= 1)
+        ? int($event_config->{duration_days}) : 1;
+    my @windows;
+    foreach my $entry (split /\s*,\s*/, $event_config->{dates} // '')
+    {
+        next unless ($entry =~ /^\s*(\d{4}-\d{2}-\d{2})(?:\s*:\s*(\d{4}-\d{2}-\d{2}))?\s*$/);
+        my ($first, $last) = ($1, $2);
+        my $start = eval { Time::Piece->strptime($first, '%Y-%m-%d') } or next;
+        my $end = defined $last ? eval { Time::Piece->strptime($last, '%Y-%m-%d') } : $start + ($duration - 1) * ONE_DAY;
+        push @windows, [ $start, $end ] if (defined $end && $end >= $start);
+    }
+    return @windows;
+}
+
+# ==============================================================================
 # Subroutine to determine the start and end date of a seasonal event period.
 # It reads the event's configuration and calculates the absolute date range
 # for the analysis.
@@ -12914,30 +12940,26 @@ sub determine_event_period {
 
     # --- Path for events defined by fixed 'dates' ---
     if (defined $event_config->{dates}) {
-        my @date_ranges = split /\s*,\s*/, $event_config->{dates};
         my ($next_event_start, $next_event_end);
 
-        foreach my $range (@date_ranges) {
-            if ($range =~ /(\d{4}-\d{2}-\d{2}):(\d{4}-\d{2}-\d{2})/) {
-                my $start_obj = Time::Piece->strptime($1, '%Y-%m-%d')->truncate(to => 'day');
-                my $end_obj   = Time::Piece->strptime($2, '%Y-%m-%d')->truncate(to => 'day');
+        foreach my $window (_explicit_event_windows($event_config)) {
+            my ($start_obj, $end_obj) = @$window;
 
-                if ($context eq 'forecast') {
-                    # FORECAST CONTEXT: Find the *next* event period relative to the current date.
-                    if ($end_obj >= $base_date) {
-                        if (!defined $next_event_start || $start_obj < $next_event_start) {
-                            $next_event_start = $start_obj;
-                            $next_event_end   = $end_obj;
-                        }
+            if ($context eq 'forecast') {
+                # FORECAST CONTEXT: Find the *next* event period relative to the current date.
+                if ($end_obj >= $base_date) {
+                    if (!defined $next_event_start || $start_obj < $next_event_start) {
+                        $next_event_start = $start_obj;
+                        $next_event_end   = $end_obj;
                     }
-                } else {
-                    # HISTORY CONTEXT: Check if this specific fixed-date event falls
-                    # within the historical month being processed. The base_date is the
-                    # first day of that historical month.
-                    my $month_end = $base_date->add_months(1) - ONE_DAY;   # keeps base_date's UTC/local flag
-                    if ($start_obj >= $base_date && $end_obj <= $month_end) {
-                        return ($start_obj, $end_obj);
-                    }
+                }
+            } else {
+                # HISTORY CONTEXT: Check if this specific fixed-date event belongs to the
+                # historical month being processed: the month it ends in, as seasonal
+                # discovery groups occurrences. The base_date is the first day of that month.
+                my $month_end = $base_date->add_months(1) - ONE_DAY;   # keeps base_date's UTC/local flag
+                if ($end_obj >= $base_date && $end_obj <= $month_end) {
+                    return ($start_obj, $end_obj);
                 }
             }
         }
@@ -29342,24 +29364,12 @@ sub find_all_historical_periods {
     my @periods;
     my $now = gmtime(); # Cache current time to avoid repeated calls.
 
-    # Pre-compile the regex once, outside the loops.
-    my $date_range_regex = qr/(\d{4}-\d{2}-\d{2}):(\d{4}-\d{2}-\d{2})/;
-
     foreach my $e_name (keys %$full_seasonality_config) {
         my $e_config = $full_seasonality_config->{$e_name};
 
         # --- Path for events defined with fixed 'dates' ---
         if (defined $e_config->{dates}) {
-            my @date_ranges = split /\s*,\s*/, $e_config->{dates};
-
-            foreach my $range (@date_ranges) {
-                next unless $range =~ $date_range_regex;
-
-                # Only create Time::Piece objects after a successful regex match.
-                my $start = Time::Piece->strptime($1, '%Y-%m-%d');
-                my $end = Time::Piece->strptime($2, '%Y-%m-%d');
-                push @periods, [$start, $end];
-            }
+            push @periods, _explicit_event_windows($e_config);
 
         # --- Path for events defined with a recurring 'period' ---
         } elsif (defined $e_config->{period} && $e_config->{period} eq 'monthly') {
@@ -31210,7 +31220,20 @@ sub _generate_monthly_and_seasonal_history {
             my $event_config = $seasonality_config->{$event_name};
             next if (($event_config->{model} // '') eq 'recency_decay');
 
-            my ($peak_start, $peak_end) = determine_event_period($event_config, $month_job->{start_obj});
+            my ($peak_start, $peak_end) = determine_event_period($event_config, Time::Piece->strptime("$month_key-01", '%Y-%m-%d'));
+            if (defined $event_config->{dates} && $peak_start && $peak_end)
+            {
+                # A window that begins before the staged data is not measured in part: its value would read as the whole.
+                if ($peak_start->ymd lt $cache_start_obj->ymd)
+                {
+                    print "    - NOTE: '$event_name' " . $peak_start->ymd . ' to ' . $peak_end->ymd
+                        . " begins before the staged data: not measured\n";
+                    next;
+                }
+                my $others = scalar(grep { $_->[1]->strftime('%Y-%m') eq $month_key } _explicit_event_windows($event_config)) - 1;
+                print "    - NOTE: '$event_name' has $others other occurrence(s) ending in $month_key: history holds one "
+                    . 'observation per event and month, the first one listed (' . $peak_start->ymd . ' to ' . $peak_end->ymd . ")\n" if ($others > 0);
+            }
 
             # Parse Exclusions
             my $exclusions = undef;
@@ -46397,7 +46420,7 @@ sub _enumerate_event_occurrences {
 
     # --- Priority 1: Explicit date events (dates= overrides period) ---
     if (defined $event_config->{dates} && length($event_config->{dates})) {
-        return _enumerate_explicit_date_occurrences($event_config->{dates}, $analysis_start, $analysis_end);
+        return _enumerate_explicit_date_occurrences($event_config->{dates}, $analysis_start, $analysis_end, $duration_days);
     }
 
     # --- Priority 2: Month-end monthly events ---
@@ -46690,7 +46713,7 @@ sub _max_occurrence_end {
 #   Parses an explicit 'dates' configuration value into candidate occurrences.
 #
 # SUPPORTED FORMS:
-#   - YYYY-MM-DD
+#   - YYYY-MM-DD (lasting duration_days, the optional fourth argument; default one day)
 #   - YYYY-MM-DD:YYYY-MM-DD
 #   - Comma-separated list of the above
 #
@@ -46699,7 +46722,7 @@ sub _max_occurrence_end {
 #
 # ==============================================================================
 sub _enumerate_explicit_date_occurrences {
-    my ($dates_str, $analysis_start, $analysis_end) = @_;
+    my ($dates_str, $analysis_start, $analysis_end, $duration_days) = @_;
 
     return [] unless (defined $dates_str && length($dates_str) && $analysis_start && $analysis_end);
 
@@ -46724,6 +46747,8 @@ sub _enumerate_explicit_date_occurrences {
 
         $start_obj = $start_obj->truncate(to => 'day');
         $end_obj   = $end_obj->truncate(to => 'day');
+        # A single date lasts duration_days where the event sets it (as _explicit_event_windows reads it).
+        $end_obj += (int($duration_days) - 1) * ONE_DAY if ($item !~ /:/ && ($duration_days // 1) > 1);
 
         # Normalise inverted ranges defensively
         if ($end_obj->epoch < $start_obj->epoch) {

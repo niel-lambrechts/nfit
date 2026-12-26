@@ -32,7 +32,7 @@ close $fh;
 my $code = "package UUT; use Scalar::Util qw(looks_like_number); use List::Util qw(sum0 max min); use JSON; use File::Spec;\n"
          . "use Time::Piece; use Time::Seconds; use File::Basename qw(basename);\n"
          . "our \$FLOAT_EPSILON = 1e-9; our \$MIN_ENT_PER_VP = 0.05; our \$STRUCTURAL_ENT_TOLERANCE = 0.005;\n";
-foreach my $name (qw(_safe_dig _rationale_wrap add_months days_in_month _get_recurring_monthly_period determine_event_period
+foreach my $name (qw(_safe_dig _rationale_wrap add_months days_in_month _get_recurring_monthly_period determine_event_period _explicit_event_windows
                      _detect_concurrent_events_strict _event_windows_between _events_linked_as_alternatives _parse_day_of_week _capacity_plan_pair _capacity_plan_pools _capacity_plan_event_days
                      _capacity_plan_calendar _capacity_plan_time_basis _capacity_plan_member_figures _capacity_plan_step_limit
                      _capacity_plan_build _capacity_plan_frame_lines _capacity_plan_lines _selection_combination))
