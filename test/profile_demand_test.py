@@ -112,8 +112,16 @@ class Case:
         fixture.roots.append(self.root)
         shutil.copytree(Case.template, self.root, dirs_exist_ok=True)
         self.folder = os.path.join(self.root, 'history', M.SERIAL)
-        with open(os.path.join(self.folder, 'nfit.hist.2026-09.json')) as fh:
-            analysis = json.load(fh)['2026-09']['MonthlyWorkloadAnalysis']
+        path = os.path.join(self.folder, 'nfit.hist.2026-09.json')
+        with open(path) as fh:
+            september = json.load(fh)
+        analysis = september['2026-09']['MonthlyWorkloadAnalysis']
+        # September was analysed before the months below are put in front of it, so the event on its first day had no
+        # baseline and is not in history. Its stored days are left out: they would say it can be measured now.
+        for name in ('ProcessedStartDate', 'ProcessedEndDate'):
+            september['2026-09']['Metadata'].pop(name, None)
+        with open(path, 'w') as fh:
+            json.dump(september, fh)
         self.values = {vm: {k: float(v) for k, v in (block.get('ProfileValues') or {}).items()} for vm, block in analysis.items()}
         peak = peak or {}
         # The event's value on each profile's own basis: B, unless a factor is given for the profile.

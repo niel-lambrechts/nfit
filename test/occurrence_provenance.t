@@ -70,7 +70,7 @@ my %occurrence = map { ($_->{vm} => $_) } @{ $snapshot->{results}{OccurrencePeak
 is(($snapshot->{results}{PeakValue} // $snapshot->{results}{HistoricPeak})->{split}{P}, 2.0, 'the stored value is the newest state\'s (as before)');
 # --- The definitions the observed values were measured on (CA-4) ------------------------------------
 is_deeply($snapshot->{definitions}, { profile_definitions => UUT::_profile_definitions_fingerprint([ { name => 'P', flags => '-p 50 -w 15' } ]),
-                                      exclusion_definitions => 'NONE' },
+                                      exclusion_definitions => 'NONE', exclusions => '' },
           'the snapshot states the profile and exclusion definitions, as the model records do');
 like($snapshot->{definitions}{profile_definitions}, qr/^flags-1:[0-9a-f]{32}$/, 'in the current fingerprint scheme');
 is_deeply([ @{ $occurrence{split} }{qw(window_coverage measured_start measured_end states_in_window)} ], [ 'partial', '2026-09-27', '2026-09-30', 2 ],
@@ -174,7 +174,7 @@ is_deeply($skipped, { 'the event is no longer configured' => 2 }, 'an event no l
 # --- The predictive model's reader: a window measured in part is left out for that LPAR-profile only -----------
 {
     package UUT;
-    our (%SEASONAL_LAST_TRAINED_END, %SEASONAL_UNVERIFIED_SNAPSHOTS, %SEASONAL_DATES_CHANGED, %EVENT_DATES_WITHHELD, %SEASONAL_PARTIAL_WINDOWS, $HISTORY);
+    our (%SEASONAL_LAST_TRAINED_END, %SEASONAL_UNVERIFIED_SNAPSHOTS, %SEASONAL_DATES_CHANGED, %EVENT_DATES_WITHHELD, %SEASONAL_PARTIAL_WINDOWS, $HISTORY, @profiles);
     no warnings 'redefine';
     eval q{
         sub read_unified_history { return $HISTORY; }
@@ -182,6 +182,8 @@ is_deeply($skipped, { 'the event is no longer configured' => 2 }, 'an event no l
         sub _resolve_layer_a_peak_from_snapshot { my ($r, $vm, $p) = @_; return { value => $r->{PeakValue}{$vm}{$p}, layer_a_source => 'synthetic' }; }
         sub _capacity_observation { return (undef, undef); }
         sub _event_date_changes { return {}; }
+        sub _exclusion_change { return undef; }
+        sub _occurrence_window { return {}; }
         1;
     } or die $@;
     $src =~ /^(sub _get_historical_peak_data\s*\{.*?^\})/ms or die 'could not extract _get_historical_peak_data';

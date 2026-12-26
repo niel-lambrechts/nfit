@@ -182,8 +182,8 @@ class EventDateChangesTests(unittest.TestCase):
     def test_a_corrected_date_withholds_the_recommendation(self):
         for event in MODELS:
             self.assert_withheld(self.corrected, event)
-            self.assertIn(f'SYNS001: {event} {TEXT}. Measure that month again', self.corrected['log'])
-            self.assertIn('Withheld (1 LPAR): the event\'s dates changed after they were measured.', self.corrected['rationale'])
+            self.assertIn(f'SYNS001: {event} {TEXT}. Measure 2026-03 again: until then', self.corrected['log'])
+            self.assertIn('Withheld (1 LPAR): the event\'s dates or exclusions changed after it was measured.', self.corrected['rationale'])
         self.assertIn('Event dates', self.corrected['rationale'])
 
     def test_the_observation_is_kept_as_measured(self):

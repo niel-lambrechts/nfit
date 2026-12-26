@@ -30,7 +30,7 @@ my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse Time::Pie
          . "our (\$FLOAT_EPSILON, \$SEASONAL_ENGINE_VERSION, \$debug, \$verbose, \$seasonality_config) = (1e-9, 'test', 0, 0, undef);\n"
          . "our \$STORED; sub _load_stored_bucket_fingerprint { return \$STORED; }\n"
          . "my %_observation_digest_cache;\n";      # the memo nfit-profile declares in the block around its sub
-foreach my $name (qw(_get_history_dir _safe_dig _snapshot_observations_usable _event_window_changes _stored_occurrence_start _event_date_change_text _history_observation_digests _history_occurrence_windows _resolve_upstream_dependency_fingerprint
+foreach my $name (qw(_get_history_dir _safe_dig _snapshot_observations_usable _event_window_changes _analysed_month _analysed_months_without_event _exclusion_change _occurrence_wholly_measured _lpars_with_changed_exclusions _exclusion_definitions_fingerprint _exclusion_days_for_vm _expand_date_range _stored_occurrence_start _event_date_change_text _history_observation_digests _history_event_changes _resolve_upstream_dependency_fingerprint
                      _seasonal_target_overlaps _seasonal_forecast_target determine_event_period _explicit_event_windows _detect_concurrent_events_strict
                      _event_windows_between _events_linked_as_alternatives _get_recurring_monthly_period add_months days_in_month
                      _parse_day_of_week _compute_event_definition_fingerprint _compute_execution_context_fingerprint
@@ -129,6 +129,13 @@ $month{'2025-04'}{SeasonalEventSnapshots}{easter}{results}{HistoricPeak}{vmA}{P}
 $write->();
 is($fp->(), $exclusive, 'nothing combined: another event\'s history is not an input');
 $config->{fy}{interaction_policy} = 'combined';
+
+# Exclusions changed for a measured occurrence: named for the LPARs with results of it, however old the month file.
+{
+    my $now = { %{ $config->{fy} }, exclude_dates => 'vmA:2025-03-26' };
+    is_deeply(UUT::_history_event_changes($history, 'fy', $now, '2026-03-31'), { '2025-03' => { kind => 'exclusions', lpars => 1 } }, 'an exclusion of a measured day: one LPAR');
+    is_deeply(UUT::_history_event_changes($history, 'fy', { %$now, exclude_dates => 'vmB:2025-03-26' }, '2026-03-31'), {}, 'of an LPAR without results there: none');
+}
 
 # --- The gate ---------------------------------------------------------------------------
 my $exec = { effective_start_date => $day->('2026-01-01'), effective_end_date => $day->('2026-03-31'),

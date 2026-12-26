@@ -93,16 +93,22 @@ class EventWindowTests(unittest.TestCase):
             # At 1.05 the model's demand stays below the level the past window protects, so the protection binds.
             folder = os.path.join(root, 'history', M.SERIAL)
             with open(os.path.join(folder, 'nfit.hist.2026-09.json')) as fh:
-                analysis = json.load(fh)['2026-09']['MonthlyWorkloadAnalysis']
+                september = json.load(fh)
+            analysis = september['2026-09']['MonthlyWorkloadAnalysis']
             values = {vm: {k: float(v) for k, v in (block.get('ProfileValues') or {}).items()} for vm, block in analysis.items()}
+            def occurrence(day, generated):
+                return {'ev': {'eventName': 'ev', 'periodEndDate': day, 'generatedOn': generated, 'results': {
+                    'HistoricPeak': {vm: {k: round(v * peak, 4) for k, v in pv.items()} for vm, pv in values.items()}, 'HistoricBaseline': values}}}
             august = {'2026-08': {
                 'Metadata': {'ProcessedStartDate': '2026-08-01', 'ProcessedEndDate': '2026-08-31', 'ProcessedDays': 31},
                 'MonthlyWorkloadAnalysis': month_of(analysis, values, '2026-08', 31),
-                'SeasonalEventSnapshots': {'ev': {'eventName': 'ev', 'periodEndDate': '2026-08-01', 'generatedOn': '2026-08-02T00:00:00', 'results': {
-                    'HistoricPeak': {vm: {k: round(v * peak, 4) for k, v in pv.items()} for vm, pv in values.items()},
-                    'HistoricBaseline': values}}}}}
+                'SeasonalEventSnapshots': occurrence('2026-08-01', '2026-08-02T00:00:00')}}
             with open(os.path.join(folder, 'nfit.hist.2026-08.json'), 'w') as fh:
                 json.dump(august, fh)
+            # With August in history the occurrence of 1 September has days before it, and is measured too.
+            september['2026-09'].setdefault('SeasonalEventSnapshots', {}).update(occurrence('2026-09-01', '2026-09-13T00:00:00'))
+            with open(os.path.join(folder, 'nfit.hist.2026-09.json'), 'w') as fh:
+                json.dump(september, fh)
             # The month before it, level: the daily values the August occurrence's baseline is read from.
             july = {'2026-07': {'Metadata': {'ProcessedStartDate': '2026-07-01', 'ProcessedEndDate': '2026-07-31', 'ProcessedDays': 31},
                                 'MonthlyWorkloadAnalysis': month_of(analysis, values, '2026-07', 31)}}
