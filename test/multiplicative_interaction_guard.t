@@ -10,6 +10,7 @@ sub determine_event_period {return (Time::Piece->strptime('2026-10-01','%Y-%m-%d
 sub _safe_dig {my $v=shift; for (@_) {return undef unless ref($v) eq 'HASH'; $v=$v->{$_};} return $v;}
 sub _resolve_layer_a_peak_from_snapshot {my ($r,$vm,$p)=@_; return {value=>$r->{HistoricPeak}{$vm}{$p},layer_a_source=>'legacy_historicpeak_fallback'};}
 sub _format_layer_a_source_summary {return 'synthetic';} sub _get_warning_for_vm_forecast {return '';}
+sub _profile_change {return undef;} sub _history_series_change {return undef;}
 
 # Production forecast orchestration and combination arithmetic are extracted.
 # Storage, calendar target and peak decoding are synthetic boundary stubs above.
@@ -17,7 +18,7 @@ my $path = $ENV{NFIT_PROFILE} // '../nfit-profile';
 open my $fh, '<', $path or die "$path: $!";
 my $source = do { local $/; <$fh> };
 my $code = '';
-for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable _event_window_changes _analysed_month _analysed_months_without_event _event_change_concerns _exclusion_change _occurrence_wholly_measured _exclusion_definitions_fingerprint _explicit_event_windows _stored_occurrence_start _event_date_changes _event_date_change_text _note_event_date_change _capacity_observation _capacity_series_basis
+for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable _event_window_changes _analysed_month _analysed_months_without_event _event_change_concerns _exclusion_change _occurrence_evidence_change _occurrence_wholly_measured _exclusion_definitions_fingerprint _explicit_event_windows _stored_occurrence_start _event_date_changes _event_date_change_text _note_event_date_change _capacity_observation _capacity_series_basis
                  _seasonal_forecast_target _event_windows_between _event_applies_to_vm _events_linked_as_alternatives
                  _compute_event_definition_fingerprint _participant_snapshots _occurrence_window _exclusion_days_for_vm _expand_date_range
                  _participant_minimum _combination_assessment _combination_record _occurrence_window_partial)) {

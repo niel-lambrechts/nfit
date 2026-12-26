@@ -53,8 +53,15 @@ IN_FULL = ('end one day earlier', 'exclusion removed')                    # also
 
 
 def configure(site, calendar):
-    dates, exclusion = calendar
+    dates, exclusion, *edits = calendar                                    # edits: (file, text to replace, or '' to add at its end, new text)
     site.calendar(dates)
+    for name, old, new in edits:
+        path = os.path.join(site.dir, name)
+        with open(path) as fh:
+            text = fh.read()
+        assert not old or text.count(old) == 1, old
+        with open(path, 'w') as fh:
+            fh.write(text.replace(old, new) if old else text + new)
     if exclusion:
         path = os.path.join(site.dir, 'etc', 'nfit.seasonality.cfg')
         with open(path) as fh:
@@ -84,6 +91,16 @@ def forecast(site, *flags):
 class EventEvidenceChangesTests(unittest.TestCase):
 
     CASES, IN_FULL = CASES, IN_FULL
+    REASON, TAG, UNRESOLVED = "the event's dates or exclusions changed after it was measured.", '[EVENT_DATES_CHANGED]', 'event dates changed'
+
+    @staticmethod
+    def load(when):
+        day = f'{when:%m-%d}'
+        return 3.6 if day == '03-25' else 1.2 if day in ('01-28', '01-29', '01-30', '02-25', '02-26', '02-27', '03-26', '03-27') else 0.4
+
+    @classmethod
+    def prepare(cls, name, site, before):
+        """Anything done to the measured history before the edit."""
 
     @classmethod
     def setUpClass(cls):
@@ -94,10 +111,8 @@ class EventEvidenceChangesTests(unittest.TestCase):
             fh.write('AAA,host,app1\nAAA,SerialNumber,SYNS001\nBBBL,04,VP,4\nBBBL,06,SMT,8\nBBBL,07,Capped,0\nBBBL,18,Pool,8\n')
             for sample in range(90 * 48):
                 when = datetime(2026, 1, 1) + timedelta(minutes=30 * sample)
-                day = f'{when:%m-%d}'
-                load = 3.6 if day == '03-25' else 1.2 if day in ('01-28', '01-29', '01-30', '02-25', '02-26', '02-27', '03-26', '03-27') else 0.4
                 key = f'T{sample + 1:05d}'
-                fh.write(f'ZZZZ,{key},{when:%H:%M:%S,%d-%b-%Y}\nLPAR,{key},{load},0,0,0,2\nPROC,{key},1\n')
+                fh.write(f'ZZZZ,{key},{when:%H:%M:%S,%d-%b-%Y}\nLPAR,{key},{cls.load(when)},0,0,0,2\nPROC,{key},1\n')
         site.run('./nfit-stage-nmon', '--srcdir', 'input')
         stage = os.path.join(site.dir, 'stage')
 
@@ -115,6 +130,7 @@ class EventEvidenceChangesTests(unittest.TestCase):
                 before, now = cls.CASES[name][:2]
                 work = Site(cls.tmp, stage)
                 shutil.copytree(os.path.join(sites[before].dir, 'history'), os.path.join(work.dir, 'history'))
+                cls.prepare(name, work, before)
                 configure(work, now)
                 run = {'edited': forecast(work)}
                 run['stored'] = cls.stored(work)
@@ -124,6 +140,7 @@ class EventEvidenceChangesTests(unittest.TestCase):
                     run['all'] = forecast(work, '--seasonal-scope', 'all')
                     work.measure('--force')
                     run['again'] = forecast(work)
+                    run['daily'] = cls.daily(work)
                 return run
 
             clean = {calendar: pool.submit(forecast, sites[calendar]) for calendar in {case[1] for case in cls.CASES.values()}}
@@ -131,6 +148,8 @@ class EventEvidenceChangesTests(unittest.TestCase):
             cls.runs = {name: job.result() for name, job in runs.items()}
             for name, case in cls.CASES.items():
                 cls.runs[name]['clean'] = clean[case[1]].result()
+                if name in cls.IN_FULL:
+                    cls.runs[name]['clean daily'] = cls.daily(sites[case[1]])
 
     @classmethod
     def tearDownClass(cls):
@@ -148,6 +167,17 @@ class EventEvidenceChangesTests(unittest.TestCase):
                         out[event].update(meta.get('eventDatesChanged') or {})
         return out
 
+    @staticmethod
+    def daily(site):
+        """The daily values history gives its readers, and what they measured: { month: (definition, series) }."""
+        out = {}
+        for path in sorted(glob.glob(os.path.join(site.dir, 'history', 'SYNS001', 'nfit.hist.2026-*.json'))):
+            with open(path) as fh:
+                for month, data in json.load(fh).items():
+                    lpar = data['MonthlyWorkloadAnalysis']['app1']
+                    out[month] = (lpar['DailyProfileSeriesDefinition']['G3-95W15'], lpar['DailyProfileSeries']['G3-95W15'])
+        return out
+
     def assert_as_clean(self, run, clean, event):
         self.assertEqual((event, 'plan') in run, (event, 'plan') in clean)
         self.assertIn((event, 'row'), run)
@@ -159,12 +189,12 @@ class EventEvidenceChangesTests(unittest.TestCase):
     def assert_withheld(self, run, event, month):
         row, plan = run[event, 'row'], run[event, 'plan']
         self.assertEqual((row['Cycle EC'], row['Cycle VP'], row['Target EC'], row['Target VP']), (row['Current EC'], row['Current VP'], '', ''))
-        self.assertIn('[EVENT_DATES_CHANGED]', row['Flags'])
-        self.assertTrue(row['Action'].startswith("Event window: Withheld: the event's dates or exclusions changed after it was measured."), row['Action'])
-        self.assertIn(f'Measure {month} again before changing the allocation', row['Action'])
+        self.assertIn(self.TAG, row['Flags'])
+        self.assertTrue(row['Action'].startswith(f'Event window: Withheld: {self.REASON}'), row['Action'])
+        self.assertRegex(row['Action'], f'Measure [0-9 and-]*{month} again before changing the allocation')
         self.assertEqual((plan['Action'], plan['Plan EC'], plan['Plan VP'], plan['Additional EC']), ('withheld', '', '', ''))
-        self.assertIn('event dates changed', plan['Unresolved'])
-        self.assertIn("the event's dates or exclusions changed after it was measured.", run['rationale'])
+        self.assertIn(self.UNRESOLVED, plan['Unresolved'])
+        self.assertIn(self.REASON, ' '.join(run['rationale'].split()))
 
     def test_the_plan_is_that_of_a_clean_history_or_is_withheld(self):
         for name, (_, _, withheld, month) in self.CASES.items():
@@ -205,6 +235,7 @@ class EventEvidenceChangesTests(unittest.TestCase):
             for event in MODELS:
                 with self.subTest(edit=name, event=event):
                     self.assert_as_clean(self.runs[name]['again'], self.runs[name]['clean'], event)
+            self.assertEqual(self.runs[name]['daily'], self.runs[name]['clean daily'], name)
 
 
 if __name__ == '__main__':

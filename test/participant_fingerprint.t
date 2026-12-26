@@ -32,7 +32,8 @@ my $load = sub
     close $fh;
     my $code = "package $package;\nuse Scalar::Util qw(looks_like_number);\nuse Time::Piece; use Time::Seconds; use JSON;\n"
              . "our (\$FLOAT_EPSILON, \$SEASONAL_ENGINE_VERSION, \$debug, \$verbose, \$seasonality_config) = (1e-9, 'test', 0, 0, undef);\n"
-             . "our \$STORED; sub _load_stored_bucket_fingerprint { return \$STORED; }\n";
+             . "our \$STORED; sub _load_stored_bucket_fingerprint { return \$STORED; }\n"
+             . "our \@profiles; sub _profile_definitions_fingerprint { return 'flags-1:now'; }\n";
     foreach my $name (@names)
     {
         $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $file\n";

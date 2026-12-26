@@ -29,8 +29,9 @@ my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse Time::Pie
          . "use File::Spec; use File::Basename qw(basename dirname);\n"
          . "our (\$FLOAT_EPSILON, \$SEASONAL_ENGINE_VERSION, \$debug, \$verbose, \$seasonality_config) = (1e-9, 'test', 0, 0, undef);\n"
          . "our \$STORED; sub _load_stored_bucket_fingerprint { return \$STORED; }\n"
+         . "our (\@profiles, \$PROFILES_CHANGED); sub _profile_definitions_fingerprint { return 'flags-1:now'; } sub _profiles_changed { return \@{ \$_[2] } ? \$PROFILES_CHANGED : undef; }\n"
          . "my %_observation_digest_cache;\n";      # the memo nfit-profile declares in the block around its sub
-foreach my $name (qw(_get_history_dir _safe_dig _snapshot_observations_usable _event_window_changes _analysed_month _analysed_months_without_event _exclusion_change _occurrence_wholly_measured _lpars_with_changed_exclusions _exclusion_definitions_fingerprint _exclusion_days_for_vm _expand_date_range _stored_occurrence_start _event_date_change_text _history_observation_digests _history_event_changes _resolve_upstream_dependency_fingerprint
+foreach my $name (qw(_get_history_dir _safe_dig _snapshot_observations_usable _event_window_changes _analysed_month _analysed_months_without_event _exclusion_change _occurrence_wholly_measured _lpars_with_changed_exclusions _lpars_to_measure _month_series_definitions _exclusion_definitions_fingerprint _exclusion_days_for_vm _expand_date_range _stored_occurrence_start _event_date_change_text _history_observation_digests _history_event_changes _resolve_upstream_dependency_fingerprint
                      _seasonal_target_overlaps _seasonal_forecast_target determine_event_period _explicit_event_windows _detect_concurrent_events_strict
                      _event_windows_between _events_linked_as_alternatives _get_recurring_monthly_period add_months days_in_month
                      _parse_day_of_week _compute_event_definition_fingerprint _compute_execution_context_fingerprint
@@ -135,6 +136,13 @@ $config->{fy}{interaction_policy} = 'combined';
     my $now = { %{ $config->{fy} }, exclude_dates => 'vmA:2025-03-26' };
     is_deeply(UUT::_history_event_changes($history, 'fy', $now, '2026-03-31'), { '2025-03' => { kind => 'exclusions', lpars => 1 } }, 'an exclusion of a measured day: one LPAR');
     is_deeply(UUT::_history_event_changes($history, 'fy', { %$now, exclude_dates => 'vmB:2025-03-26' }, '2026-03-31'), {}, 'of an LPAR without results there: none');
+    {
+        no warnings 'once';
+        local $UUT::PROFILES_CHANGED = { kind => 'profile', profiles => [ 'P' ], lpars => 1, known => 1 };
+        is_deeply([ sort keys %{ UUT::_history_event_changes($history, 'fy', $now, '2026-03-31') } ], [ '2025-03', '2025-03 profiles' ], 'a profile change beside it, by itself');
+        is_deeply(UUT::_history_event_changes($history, 'fy', { %$now, exclude_dates => '*:2025-03-25:2025-03-31' }, '2025-03-31'), {}, 'nothing to measure in an occurrence that is wholly excluded');
+        isnt($fp->(), $third, 'and the forecast consumes other evidence');
+    }
 }
 
 # --- The gate ---------------------------------------------------------------------------
@@ -160,6 +168,13 @@ is($unrecorded->{reprocess}, 1, 'a result stored before the value was kept: made
 like($unrecorded->{reason}, qr/observed history consumed not recorded with the stored result/, 'with the reason');
 my $none_stored = UUT::_compute_bucket_fingerprint($config->{fy}, $exec, 'multiplicative_seasonal', 'NONE', 'NONE', 'NONE');
 unlike(($gate->($none_stored, 'NONE')->{reason} // ''), qr/observed history consumed/, 'no history this run: no dependency verdict either way');
+
+# The profiles the stored result was made on (26 December 2026).
+is($gate->({ %$stored_fp, profile_definitions => 'flags-1:now' }, $current)->{reprocess}, 0, 'the same profiles: not made again');
+my $profiles = $gate->({ %$stored_fp, profile_definitions => 'flags-1:then' }, $current, 9999);
+is($profiles->{reprocess}, 1, 'other profile definitions: made again, even where the stored result has a longer window');
+like($profiles->{reason}, qr/profile definitions changed/, 'with the reason');
+is($gate->({ %$stored_fp, profile_definitions => '0' x 32 }, $current)->{reprocess}, 0, 'a value of the scheme before it says nothing of them');
 
 # The seasonal rules version (v10 D-047): a stored result made under earlier rules is made again, though every other
 # fingerprint matches. One with a longer window than this run can give is kept, and says which rules made it.

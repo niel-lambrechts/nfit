@@ -21,8 +21,8 @@ close $fh;
 my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number); use List::Util qw(sum0 max min); use JSON;\nuse Time::Piece; use Time::Seconds;\n"
          . "our (%SEASONAL_DATES_CHANGED, %EVENT_DATES_WITHHELD);\nour (\$STRUCTURAL_ENT_TOLERANCE, \$FLOAT_EPSILON, \$MIN_ENT_PER_VP) = (0.005, 1e-9, 0.05);\n";
 foreach my $name (qw(_event_window_changes _stored_occurrence_start _event_date_changes _analysed_month _analysed_months_without_event _event_change_concerns _exclusion_change _occurrence_wholly_measured
-                     _lpars_with_changed_exclusions _exclusion_definitions_fingerprint _exclusion_days_for_vm _expand_date_range _resolve_layer_a_peak_from_snapshot _event_date_change_text _note_event_date_change _event_dates_withheld
-                     _event_dates_withheld_rows _event_dates_request _event_dates_action_text _explicit_event_windows determine_event_period
+                     _lpars_with_changed_exclusions _lpars_to_measure _exclusion_definitions_fingerprint _exclusion_days_for_vm _expand_date_range _resolve_layer_a_peak_from_snapshot _event_date_change_text _note_event_date_change _event_dates_withheld
+                     _event_dates_withheld_rows _event_dates_request _event_changes_reason _event_changes_text _event_changes_marks _event_dates_action_text _explicit_event_windows determine_event_period
                      _get_recurring_monthly_period add_months days_in_month _safe_dig _snapshot_observations_usable
                      _capacity_plan_build _capacity_plan_pair _capacity_plan_pools _capacity_plan_step_limit))
 {
@@ -133,6 +133,7 @@ is($changes->($with->('2026-03-25:', '2026-03-26:'), undef, '2026-02-27'), '', '
     my $concerned = sub { my ($then, $now) = @_; return join(' ', UUT::_lpars_with_changed_exclusions($stated->($then), { exclude_dates => $now }, [ qw(app1 app2) ], '2026-03-25', '2026-03-27')) };
     is_deeply([ $concerned->('', $day), $concerned->($day, ''), $concerned->('', '*:2026-03-26'), $concerned->('', 'other:2026-03-25'), $concerned->($day, "$day, *:2026-04-27"), $concerned->($day, $day) ],
               [ 'app1', 'app1', 'app1 app2', '', '', '' ], 'the LPARs of the system it concerns: none for one that is not on it, nor for a future day');
+    is($concerned->('', 'app1:2026-03-25:2026-03-27, app2:2026-03-25:2026-03-26'), 'app2', 'one whose whole window is excluded now has nothing to measure in it');
     is(UUT::_event_date_change_text('sale', '2026-03', { kind => 'exclusions', lpars => 2 }),
        'sale in 2026-03 was measured with other excluded days than the event has now for 2 LPARs', 'the run says how many');
     is(UUT::_event_date_change_text('sale', '2026-03', { kind => 'exclusions', days => [ '2026-03-25' ], known => 1 }),

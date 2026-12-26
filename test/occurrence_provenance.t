@@ -29,7 +29,8 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT;\nuse JSON ();\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(sum sum0 min max);\nuse Time::Piece; use Time::Seconds;\nuse JSON::PP;\n"
          . "our (\$FLOAT_EPSILON, \$DEFAULT_PERCENTILE, \$MANDATORY_PEAK_PROFILE_FOR_HINT) = (1e-9, 95, 'P-99W1');\n"
-         . "our (\$OCCURRENCE_EVIDENCE_VERSION, \$OCCURRENCE_EVIDENCE_FROM) = (1, 0.90); our \$vms_config;\n";
+         . "our (\$OCCURRENCE_EVIDENCE_VERSION, \$OCCURRENCE_EVIDENCE_FROM) = (1, 0.90); our \$vms_config;\n"
+         . "sub _event_profile_definitions { return (profiles => { P => { percentile => 50 } }); }\n";
 for my $name (qw(_assemble_seasonal_snapshot clean_perc_label _safe_dig _occurrence_sampling_interval _annotate_occurrence_cadence
                  _occurrence_window_partial _expand_date_range _profile_definitions_fingerprint _fingerprint_site_terms _exclusion_definitions_fingerprint
                  _ceiling_kind _occurrence_ceiling_evidence _occurrence_needs_ceiling_evidence _reproduce_ceiling_evidence
@@ -70,8 +71,8 @@ my %occurrence = map { ($_->{vm} => $_) } @{ $snapshot->{results}{OccurrencePeak
 is(($snapshot->{results}{PeakValue} // $snapshot->{results}{HistoricPeak})->{split}{P}, 2.0, 'the stored value is the newest state\'s (as before)');
 # --- The definitions the observed values were measured on (CA-4) ------------------------------------
 is_deeply($snapshot->{definitions}, { profile_definitions => UUT::_profile_definitions_fingerprint([ { name => 'P', flags => '-p 50 -w 15' } ]),
-                                      exclusion_definitions => 'NONE', exclusions => '' },
-          'the snapshot states the profile and exclusion definitions, as the model records do');
+                                      exclusion_definitions => 'NONE', exclusions => '', profiles => { P => { percentile => 50 } } },
+          'the snapshot states the profile and exclusion definitions, as the model records do, and what each profile measured');
 like($snapshot->{definitions}{profile_definitions}, qr/^flags-1:[0-9a-f]{32}$/, 'in the current fingerprint scheme');
 is_deeply([ @{ $occurrence{split} }{qw(window_coverage measured_start measured_end states_in_window)} ], [ 'partial', '2026-09-27', '2026-09-30', 2 ],
           'a window across a configuration change: partial, with the segment measured and the states in it');
@@ -183,6 +184,7 @@ is_deeply($skipped, { 'the event is no longer configured' => 2 }, 'an event no l
         sub _capacity_observation { return (undef, undef); }
         sub _event_date_changes { return {}; }
         sub _exclusion_change { return undef; }
+        sub _profile_change { return undef; }
         sub _occurrence_window { return {}; }
         1;
     } or die $@;

@@ -266,19 +266,22 @@ class HistoryOperatingDaysTest(unittest.TestCase):
         ids = {m['MonthlyWorkloadAnalysis']['SYNTH_A']['DailyPeakSeriesDefinition']['G1-99W5'] for m in self.fresh_months.values()}
         self.assertEqual(len(ids), 1)
 
-    def test_a_definition_change_inside_a_month_is_kept_apart(self):
-        self.assertRegex(self.changed_log, r'2026-10: the definition of .*G3-95W15 \([0-9a-f]{16} -> [0-9a-f]{16}\) changed inside the month')
+    def test_a_month_measured_again_whole_takes_the_present_definition(self):
+        # Every stored day measured again: readers take the new series, and the stored one is kept apart (26 December 2026).
+        # (A new series that does not cover the stored days is itself kept apart: event_profile_changes.t.)
+        self.assertRegex(self.changed_log, r'2026-10: measured again as defined now: .*G3-95W15 \([0-9a-f]{16} -> [0-9a-f]{16}\)')
         before = self.fresh_months['2026-10']['MonthlyWorkloadAnalysis']['SYNTH_B']
         after = months(self.changed)['2026-10']
         vm = after['MonthlyWorkloadAnalysis']['SYNTH_B']
         old_id = before['DailyProfileSeriesDefinition']['G3-95W15']
-        self.assertEqual(vm['DailyProfileSeriesDefinition']['G3-95W15'], old_id, 'the stored series keeps its definition')
-        self.assertEqual(vm['DailyProfileSeries']['G3-95W15'], before['DailyProfileSeries']['G3-95W15'], 'and its values')
-        side = {i: b for i, b in vm['DailyProfileSeriesByDefinition'].items() if 'G3-95W15' in b}
-        self.assertEqual(len(side), 1)
-        new_id, block = next(iter(side.items()))
+        new_id = vm['DailyProfileSeriesDefinition']['G3-95W15']
         self.assertNotEqual(new_id, old_id)
-        self.assertEqual(sorted(block['G3-95W15']['DailyProfileSeries']), sorted(before['DailyProfileSeries']['G3-95W15']))
+        self.assertEqual(sorted(vm['DailyProfileSeries']['G3-95W15']), sorted(before['DailyProfileSeries']['G3-95W15']))
+        self.assertNotEqual(vm['DailyProfileSeries']['G3-95W15'], before['DailyProfileSeries']['G3-95W15'])
+        side = {i: b for i, b in vm['DailyProfileSeriesByDefinition'].items() if 'G3-95W15' in b}
+        self.assertEqual(list(side), [old_id])
+        self.assertEqual(side[old_id]['G3-95W15']['DailyProfileSeries'], before['DailyProfileSeries']['G3-95W15'], 'the stored values, unchanged')
+        self.assertEqual(side[old_id]['G3-95W15']['DailyCoverage'], before['DailyCoverage']['G3-95W15'])
         self.assertEqual(after['Metadata']['MeasurementDefinitions'][new_id]['percentile'], 94)
         self.assertIn(old_id, after['Metadata']['MeasurementDefinitions'])
         # The raw daily peak's definition did not change (only the percentile did): it stays one series.

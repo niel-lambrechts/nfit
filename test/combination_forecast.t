@@ -28,13 +28,15 @@ sub read_unified_history { return $HISTORY; }
 sub _resolve_layer_a_peak_from_snapshot { my ($r, $vm, $p) = @_; return { value => $r->{HistoricPeak}{$vm}{$p}, layer_a_source => 'synthetic' }; }
 sub _format_layer_a_source_summary { return 'synthetic'; }
 sub _get_warning_for_vm_forecast { return ''; }
+sub _profile_change { return undef; }             # the profiles are those measured (event_profile_changes.t has the others)
+sub _history_series_change { return undef; }
 
 my $SRC = $ENV{NFIT_PROFILE} // '../nfit-profile';
 open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $source = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable _event_window_changes _analysed_month _analysed_months_without_event _event_change_concerns _exclusion_change _occurrence_wholly_measured _exclusion_definitions_fingerprint _stored_occurrence_start _event_date_changes _event_date_change_text _note_event_date_change
+for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable _event_window_changes _analysed_month _analysed_months_without_event _event_change_concerns _exclusion_change _occurrence_evidence_change _occurrence_wholly_measured _exclusion_definitions_fingerprint _stored_occurrence_start _event_date_changes _event_date_change_text _note_event_date_change
                  _capacity_observation _capacity_series_basis _seasonal_forecast_target _event_windows_between _event_applies_to_vm
                  _events_linked_as_alternatives _compute_event_definition_fingerprint _participant_snapshots _occurrence_window
                  _exclusion_days_for_vm _expand_date_range _participant_minimum _combination_assessment _combination_record _occurrence_window_partial
