@@ -39,7 +39,7 @@ def load():
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             nodes += [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == '_build_occurrence_peak_lookup']
-    ns = {'pd': pd, 'defaultdict': defaultdict, 'ZONE1_NOT_READ': {}, 'ZONE2_MIN_SEMANTICS_VERSION': 2,
+    ns = {'ZONE1_EVENT_CALENDAR': {}, 'pd': pd, 'defaultdict': defaultdict, 'ZONE1_NOT_READ': {}, 'ZONE2_MIN_SEMANTICS_VERSION': 2,
           'OUTPUT_PROFILE_DEMAND': 'profile-requirement'}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), FORECAST, 'exec'), ns)
     return ns if '_build_occurrence_peak_lookup' in ns else None

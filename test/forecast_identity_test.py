@@ -43,7 +43,7 @@ def load():
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             nodes += [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == 'load_full_history_as_dataframe']
-    ns = {'pd': pd, 'np': np, 'defaultdict': defaultdict, 'datetime': datetime, 'os': os, 'json': json,
+    ns = {'ZONE1_EVENT_CALENDAR': {}, 'pd': pd, 'np': np, 'defaultdict': defaultdict, 'datetime': datetime, 'os': os, 'json': json,
           'glob': __import__('glob'), 'sys': __import__('sys'), 'ZONE1_NOT_READ': {}, 'ZONE2_MIN_SEMANTICS_VERSION': 2}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), FORECAST, 'exec'), ns)
     return ns if 'backfill_origin' in ns else None

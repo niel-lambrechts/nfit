@@ -46,7 +46,7 @@ def load():
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             nodes += [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name in methods]
-    ns = {'pd': pd, 'np': np, 'defaultdict': defaultdict, 'datetime': datetime, 'os': os, 'json': json, 'glob': __import__('glob'),
+    ns = {'ZONE1_EVENT_CALENDAR': {}, 'pd': pd, 'np': np, 'defaultdict': defaultdict, 'datetime': datetime, 'os': os, 'json': json, 'glob': __import__('glob'),
           'sys': __import__('sys'), 'ZONE1_NOT_READ': {}, 'ZONE2_MIN_SEMANTICS_VERSION': 2, 'OUTPUT_PROFILE_DEMAND': 'profile-requirement'}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), FORECAST, 'exec'), ns)
     return ns if 'censored_response' in ns else None

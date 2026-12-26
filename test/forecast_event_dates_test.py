@@ -11,6 +11,9 @@
 #                 refused by the run's own reader;
 #              5. the days nfit-profile and nfit-forecast read from one 'dates'
 #                 value are the same.
+#              6. results measured over dates the calendar no longer gives are not
+#                 read as observations, as in nfit-profile; what proves nothing
+#                 (no calendar, a future date, an unknown start) leaves them read.
 #            The functions are extracted with ast and run in isolation.
 # USAGE    : python3 test/forecast_event_dates_test.py
 #            (NFIT_FORECAST=<path> to test another copy)
@@ -36,10 +39,12 @@ def load():
         return None
     with open(FORECAST, encoding='utf-8') as fh:
         tree = ast.parse(fh.read())
-    names = {'_iso_day', 'explicit_event_windows', 'read_seasonality_file', 'next_occurrence_after'}
+    names = {'_iso_day', 'explicit_event_windows', 'read_seasonality_file', 'next_occurrence_after', '_zone2_number',
+             'zone1_dates_agree', 'zone1_observations_usable', 'zone1_observed_results'}
     nodes = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in names)
              or (isinstance(n, ast.ClassDef) and n.name == 'SeasonalityUtils')]
-    ns = {'date': date, 'timedelta': timedelta, 'calendar': calendar}
+    ns = {'date': date, 'timedelta': timedelta, 'calendar': calendar, 'ZONE1_EVENT_CALENDAR': {}, 'ZONE1_NOT_READ': {},
+          'ZONE1_OTHER_DATES': 'other dates', 'ZONE2_MIN_SEMANTICS_VERSION': 2}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), FORECAST, 'exec'), ns)
     return ns
 
@@ -95,6 +100,33 @@ class EventDatesTests(unittest.TestCase):
     def test_another_repeated_key_is_still_refused(self):
         with self.assertRaises(configparser.DuplicateOptionError):
             self.read('[sale]\npriority = 1\npriority = 2\n')
+
+    def test_results_measured_over_other_dates_are_not_read(self):
+        results = {'HistoricPeak': {'app1': {'P': 1.0}}}
+
+        def read(config, **snapshot):
+            NS['ZONE1_EVENT_CALENDAR'].clear()
+            NS['ZONE1_NOT_READ'].clear()
+            if config:
+                NS['ZONE1_EVENT_CALENDAR']['sale'] = config
+            whole = dict({'generatedOn': 'x', 'periodStartDate': '2026-03-25', 'periodEndDate': '2026-03-27', 'results': results}, **snapshot)
+            return NS['zone1_observed_results'](whole, 'sale') == whole['results']
+        self.addCleanup(NS['ZONE1_EVENT_CALENDAR'].clear)
+        dates = '2026-02-25:2026-02-27, 2026-03-25:2026-03-27'
+        self.assertTrue(read(None))                                                     # no calendar to compare with
+        self.assertTrue(read({'dates': dates}))
+        self.assertTrue(read({'dates': dates + ', 2026-04-27:2026-04-29'}))             # a date added for the future
+        self.assertFalse(read({'dates': dates.replace('03-25', '03-26')}))              # corrected
+        self.assertEqual(NS['ZONE1_NOT_READ'], {('sale', '2026-03-27'): 'other dates'})
+        self.assertFalse(read({'dates': '2026-02-25:2026-02-27'}))                      # taken off the calendar
+        self.assertTrue(read({'dates': '2026-02-25:2026-02-27'}, periodStartDate=None))     # its window is unknown
+        self.assertFalse(read({'dates': dates.replace('03-27', '03-28')}, periodStartDate=None))
+        peaks = {'OccurrencePeaks': [{'occurrence_start': '2026-03-25', 'occurrence_end': '2026-03-27'}]}
+        self.assertFalse(read({'dates': dates.replace('03-25', '03-26')}, periodStartDate=None, results=peaks))
+        month_end = {'period': 'monthly', 'day_of_period': '-1', 'duration_days': '7'}
+        self.assertTrue(read(month_end, periodEndDate='2026-03-31'))
+        self.assertFalse(read(dict(month_end, duration_days='5'), periodEndDate='2026-03-31'))
+        self.assertTrue(read({'period': 'weekly'}))
 
     @unittest.skipUnless(shutil.which('perl') and os.path.exists(PROFILE), 'perl and nfit-profile needed')
     def test_nfit_profile_reads_the_same_days(self):
