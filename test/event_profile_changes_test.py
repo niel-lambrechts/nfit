@@ -26,6 +26,8 @@ OTHER = (PROFILES, '[G1-99W5]\nnfit_flags = -p 99 ', '[G1-99W5]\nnfit_flags = -p
 BATCH = (PROFILES, '[B3-95W15]\nnfit_flags = -p 95 ', '[B3-95W15]\nnfit_flags = -p 50 ')
 TIER = ('etc/nfit.vms.cfg', '', '[app1]\ntier = G3\n')
 WEEKDAYS = (PROFILES, '[G3-95W15]\nnfit_flags = -p 95 -w 15 ', '[G3-95W15]\nnfit_flags = -p 95 -w 15 -online -no-weekends ')
+FILTER = (PROFILES, '[G3-95W15]\nnfit_flags = -p 95 -w 15 --filter-above-perc 20 ', '[G3-95W15]\nnfit_flags = -p 95 -w 15 --filter-above-perc 90 ')
+TWO_FILTERS = (PROFILES, '[G1-99W5]\nnfit_flags = -p 99 -w 5 --filter-above-perc 30 ', '[G1-99W5]\nnfit_flags = -p 99 -w 5 --filter-above-perc 35 ')
 
 
 @unittest.skipUnless(E.perl_ready(), 'perl with JSON and List::MoreUtils needed')
@@ -38,6 +40,9 @@ class EventProfileChangesTests(E.EventEvidenceChangesTests):
         'percentile, after a forecast': ((DATES, ''), (DATES, '', PLANNED), BOTH, '2026-03'),
         # Office hours on weekdays: the weekends, and the nights, are no part of the profile any more.
         'weekday hours': ((DATES, ''), (DATES, '', WEEKDAYS), BOTH, '2026-03'),
+        # An older record does not state the low-load filter.
+        'low-load filter, older records': ((DATES, ''), (DATES, '', FILTER), BOTH, '2026-03'),
+        'two filters, older records': ((DATES, ''), (DATES, '', FILTER, TWO_FILTERS), BOTH, '2026-03'),
         'another profile': ((DATES, ''), (DATES, '', OTHER), (), ''),
         'another profile, older records': ((DATES, ''), (DATES, '', OTHER), (), ''),
         # Without a configured tier O3-95W15 and B3-95W15 choose the planning profile: here the edit turns G3 into O3.
@@ -73,6 +78,17 @@ class EventProfileChangesTests(E.EventEvidenceChangesTests):
             self.assertRegex(run['log'], rf'sale in 2026-03 measured {profile} on another definition than now \(percentile 9[59], now 50\) for 1 LPAR\.')
             self.assertNotIn('G3-95W15 on another definition', run['log'])
             self.assertNotIn('measures changed after the event was measured.', ' '.join(run['rationale'].split()))
+
+    def assert_withheld(self, run, event, month):
+        # Two filters edited: which file the older record was made on cannot be established, and the row says so.
+        unknown = 'cannot be shown to have measured' in run['log']
+        self.REASON = 'the event cannot be shown to have been measured as its profile is defined now.' if unknown else type(self).REASON
+        super().assert_withheld(run, event, month)
+
+    def test_an_older_record_names_the_filter_only_where_it_is_established(self):
+        action = {name: self.runs[f'{name}, older records']['edited']['trend', 'row']['Action'] for name in ('low-load filter', 'two filters')}
+        self.assertIn('G3-95W15 is measured on another definition now (low-load filter 20, now 90) than in trend in 2026-01, 2026-02, 2026-03.', action['low-load filter'])
+        self.assertIn('G3-95W15 cannot be shown to have been measured as now in trend in 2026-01, 2026-02, 2026-03 (the low-load filter then is not recorded)', action['two filters'])
 
     def test_a_profile_that_chooses_the_planning_profile_is_named_as_such(self):
         run = self.runs['a profile that chooses the plan']

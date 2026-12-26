@@ -3,7 +3,8 @@
 # NAME     : test/event_profile_changes.t
 # PURPOSE  : What a profile measures changed after an event was measured on it (26 December 2026). Extracts the subs
 #            from ../nfit-profile (or $NFIT_PROFILE) and pins: what a profile measures, from its flags and from a stored
-#            daily series; what counts as a difference; which stored occurrences are not read, for records of each age;
+#            daily series; what counts as a difference; which stored occurrences are not read, for records of each age, with
+#            the profile file an older record was made on where its fingerprint proves it;
 #            what the run, the row and the plan say; and the daily series of a month measured again, which readers take
 #            only where it covers every stored day.
 # USAGE    : perl test/event_profile_changes.t   (or through dev/run-tests)
@@ -18,18 +19,19 @@ open my $fh, '<', $SRC or die "cannot read $SRC: $!\n";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(min max);\nuse Time::Piece;\nuse JSON;\n"
-         . "our (%PROFILE_MEASUREMENTS_NOW, \%SEASONAL_DATES_CHANGED, \%EVENT_DATES_WITHHELD, \@profiles, \$FINGERPRINT, \%OWN_HOURS);\n"
+         . "our (%PROFILE_MEASUREMENTS_NOW, \%SEASONAL_DATES_CHANGED, \%EVENT_DATES_WITHHELD, \@profiles, \@SITE, \%OWN_HOURS);\n"
          . "our (\$DEFAULT_AVG_METHOD, \$DEFAULT_DECAY_LEVEL, \$DEFAULT_NFIT_RUNQ_AVG_METHOD, \$MANDATORY_PEAK_PROFILE_FOR_HINT) = ('ema', 'medium', 'ema', 'P-99W1');\n"
          . "our (\$nfit_runq_avg_method_str, \$runq_perc_behavior_mode, \$PROFILE_HOURS_CLOCK_NAME, \$CURRENT_MGSYS) = ('ema', 'none', 'Africa/Johannesburg', 'SYN');\n"
          . "our \%DAILY_COVERAGE_RANK = (provisional => 1, 'complete-seeded' => 2, complete => 3);\n"
-         . "sub _profile_definitions_fingerprint { return \$FINGERPRINT; }\n"
+         . "sub _fingerprint_site_terms { return \@SITE; }\n"
          . "sub _profile_calendar_binding { return { default => {}, by_vm => { map { (\$_ => { online => 'cal-late' }) } keys \%OWN_HOURS } }; }\n"
          . "sub _calendar_of_vm { my (\$key, \$vm) = \@_; return (\$OWN_HOURS{\$vm // ''} && \$key =~ /^online/) ? 'cal-late' : \$key; }\n"
          . "my \%calendar = (none => [ [ [ 0, 1440 ] ], [ 0 .. 6 ] ], 'none+no-weekends' => [ [ [ 0, 1440 ] ], [ 1 .. 5 ] ], online => [ [ [ 480, 1020 ] ], [ 0 .. 6 ] ],\n"
+         . "                'online+no-weekends' => [ [ [ 480, 1020 ] ], [ 1 .. 5 ] ], 'batch+no-weekends' => [ [ [ 0, 360 ], [ 1080, 1440 ] ], [ 1 .. 5 ] ],\n"
          . "                batch => [ [ [ 0, 360 ], [ 1080, 1440 ] ], [ 0 .. 6 ] ], 'cal-late' => [ [ [ 720, 1200 ] ], [ 1 .. 5 ] ]);\n"
          . "sub _profile_calendar { my \$c = \$calendar{\$_[0]}; return { ranges => \$c->[0], days => { map { (\$_ => 1) } \@{ \$c->[1] } } }; }\n";
 foreach my $name (qw(_safe_dig build_transform_manifest _profile_measurement _measurement_calendar _measurement_fields _measurement_differences _profile_measurements_now
-                     _event_profile_definitions _daily_series_measurement _profile_change _daily_series_change _profiles_changed _month_series_definitions
+                     _event_profile_definitions _daily_series_measurement _profile_definitions_fingerprint _profiles_of_fingerprint _profile_change _daily_series_change _profiles_changed _month_series_definitions
                      _event_date_change_text _note_event_date_change _event_dates_withheld _event_dates_withheld_rows _event_dates_request _event_changes_reason _event_changes_text
                      _event_changes_marks _event_dates_action_text _divert_changed_definitions _merge_daily_with_coverage))
 {
@@ -38,12 +40,12 @@ foreach my $name (qw(_safe_dig build_transform_manifest _profile_measurement _me
 }
 eval "$code\n1;" or die "harness eval failed: $@\n";
 
+@UUT::SITE = ('@dates=operating-day-1');
 my $set = sub
 {
     my (%flags) = @_;
     @UUT::profiles = map { { name => $_, flags => $flags{$_} } } sort keys %flags;
     %UUT::PROFILE_MEASUREMENTS_NOW = ();
-    $UUT::FINGERPRINT = 'flags-1:' . join('|', map { "$_=$flags{$_}" } sort keys %flags);
 };
 my %flags = (G3 => '-p 95 -w 15 --filter-above-perc 20 --decay medium', O3 => '-p 95 -w 15 -online --filter-above-perc 20 --decay medium');
 
@@ -99,7 +101,7 @@ is($differs->('G3'), '', 'growth, run queue and clipping settings measure nothin
 # --- Records of each age ------------------------------------------------------------------------------
 {
     $set->(%flags);
-    my $then = $UUT::FINGERPRINT;
+    my $then = UUT::_profile_definitions_fingerprint(\@UUT::profiles);
     my $new = { definitions => { profile_definitions => $then, UUT::_event_profile_definitions([ 'app1' ]) } };
     my $old = { definitions => { profile_definitions => $then } };
     my $series = sub
@@ -122,7 +124,7 @@ is($differs->('G3'), '', 'growth, run queue and clipping settings measure nothin
     is($says->($new, $month->()), 'percentile 95, now 50', 'edited: a record that states its profiles');
     is($says->($new, $month->(), 'O3'), '', 'the profile not edited');
     is($says->($old, $month->()), 'percentile 95, now 50', 'an older record: the daily series written with it says so');
-    is($says->($old, $month->(main => 'b')), '', 'or says that the profile measured the same');
+    is($says->($old, $month->(main => 'b')), 'unknown', 'or that what it states is the same, which leaves the low-load filter: it states none');
     is($says->($old, $month->(apart => 'b')), 'unknown', 'a month measured on two definitions cannot say on which the event was');
     is($says->($old, $month->(migrated => 1)), 'unknown', 'nor one whose daily series was rewritten since');
     is($says->($old, {}), 'unknown', 'nor one without them');
@@ -136,6 +138,61 @@ is($differs->('G3'), '', 'growth, run queue and clipping settings measure nothin
     is(UUT::_daily_series_change($month->(main => 'b'), 'app1', 'G3'), undef, 'measured as now');
     is(UUT::_daily_series_change($month->(), 'app1', 'O3'), undef, 'without a definition: nothing to compare');
     is_deeply(UUT::_profiles_changed($old, UUT::_month_series_definitions($month->()), [ 'app1' ])->{profiles}, [ 'G3', 'O3' ], 'the run reads the same from what it keeps of a month');
+}
+
+# --- The file an older record was made on --------------------------------------------------------------
+{
+    my %three = (%flags, G1 => '-p 99 -w 5 --filter-above-perc 30 --decay medium');
+    # A month as a build before this one stored it: the fingerprint of the file, and what each daily series measured.
+    my $stored = sub
+    {
+        my (%file) = @_;
+        $set->(%file);
+        my (%ids, %registry);
+        foreach my $name (keys %file)
+        {
+            my ($p) = $file{$name} =~ /-p\s+([0-9.]+)/;
+            my ($w) = $file{$name} =~ /-w\s+(\d+)/;
+            my $class = ($file{$name} =~ /-(online|batch)/ ? $1 : 'none') . ($file{$name} =~ /-no-weekends/ ? '+no-weekends' : '');
+            my %calendar = UUT::_measurement_calendar($class);
+            $ids{$name} = "id-$name";
+            $registry{"id-$name"} = { percentile => 0 + $p, smoothing => { method => 'EMA', windowMinutes => 0 + $w, decay => 'medium' }, clock => 'utc',
+                                      calendar => { ranges => $calendar{ranges}, days => $calendar{days}, timeZone => 'Africa/Johannesburg' } };
+        }
+        return ({ definitions => { profile_definitions => UUT::_profile_definitions_fingerprint(\@UUT::profiles) } },
+                { Metadata => { MeasurementDefinitions => \%registry }, MonthlyWorkloadAnalysis => { app1 => { DailyProfileSeriesDefinition => \%ids } } });
+    };
+    my $after = sub
+    {
+        my ($now, @names) = @_;
+        my ($snapshot, $of_month) = $stored->(%three);
+        $set->(%$now);
+        return join('; ', map { my $c = UUT::_profile_change($snapshot, $of_month, 'app1', $_); !$c ? "$_ as now" : $c->{known} ? "$_ $c->{differences}" : "$_ unknown" . ($c->{unchecked} ? " ($c->{unchecked})" : '') } @names);
+    };
+    my $now = sub { my ($name, $from, $to) = @_; my %f = %three; $f{$name} =~ s/\Q$from\E/$to/ or die $from; return \%f };
+    is($after->({ %three }, qw(G1 G3 O3)), 'G1 as now; G3 as now; O3 as now', 'the same file');
+    is($after->($now->('G3', '--filter-above-perc 20', '--filter-above-perc 90'), qw(G1 G3 O3)), 'G1 as now; G3 low-load filter 20, now 90; O3 as now',
+       'a low-load filter, which the month does not state: the value before is the one that gives the fingerprint');
+    is($after->($now->('G3', ' --filter-above-perc 20', ''), qw(G3 O3)), 'G3 unknown (low-load filter); O3 unknown (low-load filter)', 'taken out: where it stood is not known');
+    is($after->($now->('G1', '-p 99', '-p 50'), qw(G1 G3 O3)), 'G1 percentile 99, now 50; G3 as now; O3 as now', 'another profile\'s percentile: the others are shown to be as they were');
+    is($after->($now->('G1', '-w 5', '-w 10'), qw(G1 G3)), 'G1 smoothing EMA 5 min medium, now EMA 10 min medium; G3 as now', 'its smoothing');
+    is($after->($now->('O3', ' -online', ''), qw(G3 O3)), 'G3 as now; O3 hours 08:00-17:00, now 00:00-24:00', 'its hours taken off: found where they stood');
+    is($after->($now->('G1', '-w 5', '-w 5 -online -no-weekends'), qw(G1 G3)), 'G1 hours 00:00-24:00, now 08:00-17:00, days Sun Mon Tue Wed Thu Fri Sat, now Mon Tue Wed Thu Fri; G3 as now', 'or put on');
+    is($after->({ %three, G4 => '-p 90 -w 15' }, qw(G1 G3 O3)), 'G1 as now; G3 as now; O3 as now', 'a profile added since');
+    my $two = $now->('G3', '--filter-above-perc 20', '--filter-above-perc 90');
+    $two->{G1} =~ s/--filter-above-perc 30/--filter-above-perc 35/;
+    is($after->($two, qw(G1 G3 O3)), 'G1 unknown (low-load filter); G3 unknown (low-load filter); O3 unknown (low-load filter)', 'two filters edited: nothing gives the fingerprint, and nothing is guessed');
+    $two->{G1} =~ s/-p 99/-p 97/;
+    is($after->($two, qw(G1 G3)), 'G1 percentile 99, now 97; G3 unknown (low-load filter)', 'what the month does state is still told');
+    is($after->($now->('G3', '--decay medium', '--decay medium --enable-growth-prediction'), 'G3'), 'G3 unknown (low-load filter)', 'a setting no record states, changed: not established');
+    {
+        my ($snapshot, $of_month) = $stored->(%three);
+        local @UUT::SITE = ('@dates=operating-day-1', '@timezone=Africa/Johannesburg');
+        $set->(%three);
+        is(UUT::_profile_change($snapshot, $of_month, 'app1', 'G3'), undef, 'the site\'s time zone configured since, and read as before');
+        my $c = UUT::_profile_change($snapshot, {}, 'app1', 'G3');
+        is($c, undef, 'also where the month states no daily series');
+    }
 }
 
 # --- What is said ---------------------------------------------------------------------------------------
@@ -155,6 +212,13 @@ is($differs->('G3'), '', 'growth, run queue and clipping settings measure nothin
     is_deeply($rows->('CONFIGURED_TIER'), {}, 'a tier is configured: another profile is not concerned');
     is(UUT::_event_changes_text(@{ $rows->('DEFAULT_PATTERN_G')->{app2}{changes} }), 'B3-95W15 is measured on another definition now (percentile 95, now 50) than in sale in 2026-02, '
         . 'and with no tier configured it helps to choose the planning profile', 'none is: O3 and B3 choose the planning profile');
+    my $unknown = { kind => 'profile', profiles => [ 'G3' ], known => 0, unchecked => 'low-load filter' };
+    is(UUT::_event_date_change_text('sale', '2026-03', $unknown), 'sale in 2026-03 cannot be shown to have measured G3 as now (the low-load filter then is not recorded)', 'what cannot be checked is named, and not said to have changed');
+    UUT::_note_event_date_change('sale', '2026-03', $unknown, 'app3', 'G3');
+    is(UUT::_event_dates_action_text({ changes => [ UUT::_event_dates_withheld('app3', 'G3') ] }), 'Event window: Withheld: the event cannot be shown to have been measured as its profile is defined now. '
+        . 'G3 cannot be shown to have been measured as now in sale in 2026-03 (the low-load filter then is not recorded). Measure 2026-03 again before changing the allocation.', 'in the row too');
+    like(UUT::_event_changes_text({ %$change, month => '2026-01', event => 'sale', daily => 1, incomplete => 1 }), qr/the daily values of 2026-01; 2026-01 was measured again without every reading of before: stage the whole month first$/,
+         'a month measured again from less data: what would help');
     my $moved = { kind => 'moved', text => 'x', month => '2026-03', configured => [ '2026-03-26', '2026-03-27' ] };
     is_deeply([ map { $_->{unresolved} } UUT::_event_changes_marks($moved, @changes) ], [ 'event dates changed', 'event profile changed' ], 'both, where both changed');
     is(UUT::_event_changes_reason($moved, @changes), 'the event\'s dates or exclusions, and what a profile measures, changed after it was measured', 'and the reason');
