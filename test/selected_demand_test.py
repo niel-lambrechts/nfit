@@ -116,6 +116,16 @@ class SelectedDemandTests(unittest.TestCase):
         cls.write_selection(sel, target=dict(cls.target, observed=True))
         cls.stale = cls.run_event('ad', 'stale')
 
+        # E4: an occurrence the source event was measured on is taken off its calendar after the selection was made,
+        # which cannot say whether it was read; then a selection that states it was not.
+        cls.write_selection(sel)
+        first = P.DATES.split(',')[0].strip()
+        with open(os.path.join(cls.root, 'etc', 'nfit.seasonality.cfg'), 'w') as fh:
+            fh.write(CONFIG.replace(P.DATES, P.DATES.split(',', 1)[1].strip()))
+        cls.taken_off = cls.run_event('ad', 'taken-off')
+        cls.write_selection(sel, not_read=['ev ' + first.split(':')[-1]])
+        cls.aware = cls.run_event('ad', 'aware')
+
     @classmethod
     def tearDownClass(cls):
         cls.fixture.tearDownClass()
@@ -172,7 +182,7 @@ class SelectedDemandTests(unittest.TestCase):
                 'quantity': 'profile-demand', 'candidates_stored_in': '2026-09', 'target_occurrence': dict(cls.target)}
 
     @classmethod
-    def write_selection(cls, selection, target=None):
+    def write_selection(cls, selection, target=None, not_read=None):
         """The block nfit-forecast writes: AdaptiveForecast.selection and selection_meta of the adaptive event."""
         meta = cls.record['_meta']
         path = os.path.join(cls.folder, 'nfit.hist.2026-09.json')
@@ -191,6 +201,8 @@ class SelectedDemandTests(unittest.TestCase):
                                'record_definitions': {'profile_definitions': meta['profile_definitions'],
                                                       'exclusion_definitions': meta['exclusion_definitions']},
                                'live_candidates_added': 0, 'generated_on': '2026-09-30T00:00:00'}}}
+        if not_read:
+            data['2026-09']['SeasonalEventSnapshots']['ad']['AdaptiveForecast']['selection_meta']['occurrences_not_read'] = not_read
         with open(path, 'w') as fh:
             json.dump(data, fh)
 
@@ -270,6 +282,20 @@ class SelectedDemandTests(unittest.TestCase):
                     self.assertEqual(self.stale['rows'][vm][column], self.predictive['rows'][vm][column], (vm, column))
             self.assertTrue(self.stale['rows'][vm]['Demand Source'].startswith('Source model only: its target occurrence'), vm)
         self.assertEqual(self.stale['snapshot']['context']['selection']['status'], 'withheld')
+
+    # -- E4 --------------------------------------------------------------------------------
+    def test_a_selection_that_may_rest_on_an_occurrence_taken_off_the_calendar_is_withheld(self):
+        for vm in self.lpars:
+            row, planning = self.taken_off['rows'][vm], self.taken_off['trace'][vm]['planningProfile']
+            source = self.taken_off['snapshot']['members'][vm]['profiles'][planning]['demandSource']['source']
+            if source != 'selection':                       # vmS: the source model's own forecast, made without the occurrence
+                self.assertNotIn('[EVENT_DATES_CHANGED]', row['Flags'], vm)
+                continue
+            self.assertIn('[EVENT_DATES_CHANGED]', row['Flags'], vm)
+            self.assertIn('Make the selected forecast again with nfit-forecast before changing the allocation', row['Action'], vm)
+            self.assertEqual((row['Cycle EC'], row['Cycle VP']), (row['Current EC'], row['Current VP']), vm)
+            self.assertNotIn('[EVENT_DATES_CHANGED]', self.aware['rows'][vm]['Flags'], vm)
+            self.assertNotIn('Withheld', self.aware['rows'][vm]['Action'], vm)
 
     # -- E5 --------------------------------------------------------------------------------
     def test_nothing_is_stored_and_the_proposal_is_the_adaptive_events(self):

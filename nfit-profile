@@ -794,6 +794,10 @@ my %RUNQ_TRACE;
 # Stored event snapshots a seasonal model left out because their results cannot be read as
 # observations: "event month" => reason. Reported with the stored forecast.
 my %SEASONAL_UNVERIFIED_SNAPSHOTS;
+# Stored occurrences whose dates the event's calendar no longer gives (_event_window_changes): "event month" => text, for
+# the stored forecast; and those that must be measured again, by LPAR and profile, whose recommendation is withheld.
+my %SEASONAL_DATES_CHANGED;
+my %EVENT_DATES_WITHHELD;
 my %SEASONAL_PARTIAL_WINDOWS;          # occurrence (event, month) -> LPAR-profiles left out: window measured in part (D-041)
 # What the multiplicative model divided each past occurrence by, for the stored record:
 # (denominator => text, occurrencePairs => LPAR-profile occurrences looked at, occurrencePairsWithoutIt => those left out).
@@ -2954,6 +2958,15 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         print {$LOG_FH} "                     Capacity Plan, an event increase for such a node is its own workload's\n";
         print {$LOG_FH} "                     forecast and is marked [STANDBY_POLICY_CONFIRM]: confirm which applies for\n";
         print {$LOG_FH} "                     the event. nFit does not arrange or verify takeover capacity.\n";
+        print {$LOG_FH} "\n";
+        print {$LOG_FH} "  Event dates        The event's calendar no longer gives the dates one of its stored occurrences was\n";
+        print {$LOG_FH} "  changed            measured over. The occurrence is kept in history and not read as evidence.\n";
+        print {$LOG_FH} "                     Where the dates given instead have still to be measured, recommendations that\n";
+        print {$LOG_FH} "                     would rest on them are withheld: [EVENT_DATES_CHANGED] in the event's CSV,\n";
+        print {$LOG_FH} "                     whose Cycle EC and Cycle VP keep the installed allocation, and Action withheld\n";
+        print {$LOG_FH} "                     in the event's capacity plan. The estimate shown beside it is provisional.\n";
+        print {$LOG_FH} "                     An occurrence taken off the calendar withholds nothing. A date added for the\n";
+        print {$LOG_FH} "                     future, or the same dates in another order, changes nothing.\n";
         print {$LOG_FH} "\n";
         print {$LOG_FH} "  Sustained workload Observed on a PowerHA node when its PhysC stays at 0.20 cores or more for\n";
         print {$LOG_FH} "  observed           two hours or longer without a break, on at least two days: 15-minute medians,\n";
@@ -13631,10 +13644,18 @@ sub calculate_multiplicative_forecast {
     my $unified_history = read_unified_history($system_cache_dir);
     my @event_history_initial;
     my ($most_recent_peak_snapshot, $most_recent_peak_end_obj);
+    # Occurrences whose dates the calendar no longer gives, by event: none is read as an observation.
+    %EVENT_DATES_WITHHELD = ();
+    my %date_changes = ($event_name => _event_date_changes($unified_history, $event_name, $event_config, $analysis_end_obj));
 
     # Find all historical snapshots for this specific event from the unified history.
     foreach my $month_key (sort { $b cmp $a } keys %$unified_history) {
         my $month_data = $unified_history->{$month_key};
+        my $date_change = $date_changes{$event_name}{$month_key};
+        if ($date_change && $date_change->{kind} eq 'removed') {
+            _note_event_date_change($event_name, $month_key, $date_change);
+            next;
+        }
         if (exists $month_data->{SeasonalEventSnapshots}{$event_name}) {
             my $snapshot = $month_data->{SeasonalEventSnapshots}{$event_name};
             $snapshot->{_month_key} = $month_key;
@@ -14001,6 +14022,7 @@ sub calculate_multiplicative_forecast {
         my @snapshots = ($name eq $event_name) ? @event_history_final : _participant_snapshots($unified_history, $name, $analysis_end_obj);
         $_->{_window} = _occurrence_window($_, $participant, $definition_fp) foreach (@snapshots);
         next if ($name eq $event_name);
+        $date_changes{$name} = _event_date_changes($unified_history, $name, $participant, $analysis_end_obj);
         $participant_snapshots{$name} = \@snapshots;
         $participant_baseline_at{$name} = $baseline_at_factory->($full_seasonality_config->{$name} // $participant)
             if ($like_for_like_cref && ref($baseline_at_factory) eq 'CODE');
@@ -14014,6 +14036,7 @@ sub calculate_multiplicative_forecast {
         my %vm_historic_capacity;
         my (%vm_occurrences, %vm_excluded);    # each participant's eligible occurrences, and those its exclusions leave out
         my %vm_exclusion_unverified;           # and those withheld because their window cannot be checked against them
+        my %vm_partner_moved;                  # profile => changed occurrences of the other participants: [ event, month, change ]
 
         # Gather historical data for all active events for this VM.
         foreach my $active_event_cfg (@active_events) {
@@ -14044,6 +14067,18 @@ sub calculate_multiplicative_forecast {
                         unless ($usable)
                         {
                             $SEASONAL_UNVERIFIED_SNAPSHOTS{"$active_event_name $hist_month"} = $why_not;
+                            next;
+                        }
+                        # Measured over dates the calendar no longer gives: not an observation of the event. Where the
+                        # window it gives instead has still to be measured, the LPAR's recommendation is withheld, unless
+                        # the event's exclusions would leave that window out for this LPAR anyway.
+                        if (my $date_change = $date_changes{$active_event_name}{$hist_month})
+                        {
+                            my $missing = ($date_change->{kind} eq 'moved'
+                                && defined _safe_dig(_resolve_layer_a_peak_from_snapshot($hist_results, $vm_name, $p_name, 1, $active_event_name, $hist_month, 'profile'), 'value')
+                                && !(grep { $excluded_days->{$_} } _expand_date_range(@{ $date_change->{configured} }))) ? 1 : 0;
+                            _note_event_date_change($active_event_name, $hist_month, $date_change, ($missing && $is_primary) ? ($vm_name, $p_name) : ());
+                            push @{ $vm_partner_moved{$p_name} }, [ $active_event_name, $hist_month, $date_change ] if ($missing && !$is_primary);
                             next;
                         }
                         # An occurrence with a day the event's exclusions now leave out for this LPAR is left out whole:
@@ -14218,6 +14253,8 @@ sub calculate_multiplicative_forecast {
             my $final_multiplier = 1.0;
             if ($is_scenario)
             {
+                # The scenario rests on the other participants' occurrences too: one to be measured again withholds it.
+                _note_event_date_change(@$_, $vm_name, $p_name) foreach (@{ $vm_partner_moved{$p_name} // [] });
                 # The product of each participant's ratio over its separate occurrences (decision 6), with the
                 # whole uplift dampened by the smallest factor configured among them (decision 2, the existing rule).
                 foreach my $name (@vm_participants)
@@ -19896,9 +19933,11 @@ sub _pool_reduction_seasonal
         foreach my $pool (@{ $plan->{pools} })
         {
             next unless (ref($pool) eq 'HASH' && looks_like_number($pool->{pool} // '') && looks_like_number($pool->{requirement} // ''));
+            # With what the provisional estimates of its withheld LPARs would add.
+            my $requirement = 0 + sprintf('%.2f', $pool->{requirement} + ($pool->{provisionalAddition} // 0));
             push @{ $out{ $pool->{pool} + 0 } }, { event => $name, snapshot => $reference->{Snapshot},
                 occurrence => (ref($plan->{occurrence}) eq 'HASH' ? { %{ $plan->{occurrence} } } : undef),
-                requirement => $pool->{requirement} + 0, units => _pool_whole_units($pool->{requirement}) };
+                requirement => $requirement, units => _pool_whole_units($requirement) };
         }
     }
     return \%out;
@@ -23578,6 +23617,8 @@ sub _write_standard_csv_report {
                       grep { ref($_) eq 'HASH' && ref($_->{Roles}) eq 'HASH' } @{ (ref($ha_evidence) eq 'ARRAY') ? $ha_evidence : [] };
     my %csv_min_pool = map { ($_->{PoolId} + 0 => $_->{RequiredMaxCycle}) }
                        grep { ref($_) eq 'HASH' && looks_like_number($_->{PoolId} // '') } @{ (ref($csv_pools) eq 'ARRAY') ? $csv_pools : [] };
+    my %dates_withheld = ($is_multiplicative_run_flag || $is_predictive_peak_run_flag)
+        ? %{ _event_dates_withheld_rows($assimilation_map_ref, { map { ($_->[0] => (ref($_->[2]) eq 'HASH') ? $_->[2]{'Planning Profile'} : undef) } @pending_csv_rows }) } : ();
     foreach my $pending (@pending_csv_rows)
     {
         my ($row_vm, $row, $planner_cells) = @$pending;
@@ -23624,6 +23665,17 @@ sub _write_standard_csv_report {
         {
             $planner_cells->{'NFIT - Action'} .= ' ' . _short_history_text($presence->{since}, $presence->{daysHere});
             $analysed_action = $planner_cells->{'NFIT - Action'};
+        }
+        # An event whose dates changed after they were measured (26 December 2026): the row keeps the installed
+        # allocation and says what has to be measured. The estimate stays in the profile columns, as a diagnosis.
+        if (my $withheld = $dates_withheld{$row_vm})
+        {
+            my $installed = sub { my ($name) = @_; my $v = $row->[ $column{$name} ]; return (defined $v && looks_like_number($v)) ? $v : ''; };
+            @{$planner_cells}{('NFIT - ENT', 'NFIT - VCPU')} = map { $installed->($_) } ('Current - ENT', 'Current - VCPU');
+            $analysed_action = $planner_cells->{'NFIT - Action'} = _event_dates_action_text($withheld);
+            unshift @{ $structural_tags->{$row_vm} }, '[EVENT_DATES_CHANGED]';
+            $proposals->{$row_vm}{eventDatesChanged} = [ map { { %$_ } } @{ $withheld->{changes} } ]
+                if (ref($proposals) eq 'HASH' && ref($proposals->{$row_vm}) eq 'HASH');
         }
         # The row's own action and comments, before the notes that depend on the other LPARs of its pool.
         my $own_action = (ref($planner_cells) eq 'HASH') ? $planner_cells->{'NFIT - Action'} : undef;
@@ -23685,6 +23737,7 @@ sub _write_standard_csv_report {
                 $target_ent //= (defined $column{$planning} && looks_like_number($row->[ $column{$planning} ] // '')) ? $row->[ $column{$planning} ] : undef;
                 $target_vp //= (defined $column{"${planning}_rVCPU"} && looks_like_number($row->[ $column{"${planning}_rVCPU"} ] // '')) ? $row->[ $column{"${planning}_rVCPU"} ] : undef;
             }
+            ($target_ent, $target_vp) = (undef, undef) if ($dates_withheld{$row_vm});      # not established
             $planner_cells->{'Target EC'} = (defined $target_ent && looks_like_number($target_ent)) ? sprintf('%.2f', $target_ent) : '';
             $planner_cells->{'Target VP'} = (defined $target_vp && looks_like_number($target_vp)) ? $target_vp + 0 : '';
         }
@@ -25165,7 +25218,7 @@ sub _plan_lpar_records
                     BELOW_PROTECTED_LEVEL => 'below its protected level', STANDBY_FIXED_NOT_APPLIED => 'fixed standby entitlement not applied',
                     STANDBY_FIXED_RAISED => 'fixed standby entitlement raised to the minimum for its VP width',
                     STANDBY_SHARE_NOT_APPLIED => 'standby share not applied', STANDBY_WORKLOAD_MISMATCH => 'configured as standby, workload observed',
-                    STANDBY_POLICY_CONFIRM => 'confirm the standby policy', ON_TWO_FRAMES => 'sampled on two frames',
+                    STANDBY_POLICY_CONFIRM => 'confirm the standby policy', EVENT_DATES_CHANGED => 'withheld: the event\'s dates changed after they were measured', ON_TWO_FRAMES => 'sampled on two frames',
                     STANDBY_VPS_UNKNOWN => 'VPs of its primary not known: takeover width not verified');
     my @records;
     foreach my $vm (sort keys %$members)
@@ -28252,9 +28305,14 @@ sub determine_seasonal_analysis_path {
 
     # Read the unified history to count available snapshots for this event.
     my $unified_history = read_unified_history($system_cache_dir);
+    # An occurrence taken off the event's calendar is no history of it.
+    my $as_of_obj = (defined $anchor_bucket && $anchor_bucket =~ /^\d{4}-\d{2}$/)
+        ? Time::Piece->strptime("$anchor_bucket-01", '%Y-%m-%d')->add_months(1) - ONE_DAY : gmtime();
+    my $date_changes = _event_date_changes($unified_history, $event_name, $event_config, $as_of_obj);
 
     my $history_count = 0;
     foreach my $month_key (keys %$unified_history) {
+        next if ($date_changes->{$month_key} && $date_changes->{$month_key}{kind} eq 'removed');
         # Blind the history count to the anchor bucket: partitions written by
         # later staging batches must not influence the analysis path decision
         # for an earlier batch window.  Without this guard, re-processing an
@@ -28751,6 +28809,167 @@ sub _exclusion_days_for_vm
 }
 
 # ==============================================================================
+# SUBROUTINE: _event_window_changes
+# PURPOSE:    The stored occurrences of one event whose measured dates its calendar no longer gives (26 December 2026).
+#             A stored occurrence agrees where the event still lists its window (dates), or its recurrence still gives it
+#             for that month (monthly). A changed definition alone proves nothing: a date added for the future, or the
+#             same dates in another order, leaves every occurrence in agreement. One that does not agree is
+#               moved    a window the calendar gives instead, complete by the as-of day, has not been measured: the one
+#                        history would store for that month, or for the month a window meeting the stored days ends in.
+#                        The month must be measured again before the event's forecast can be acted on;
+#               removed  no such window: the occurrence was taken off the calendar, or its replacement has been measured.
+#                        A history made on the calendar as it is now would not hold it, so nothing is missing.
+#             Neither is read as an observation. An occurrence stored without its start is compared on its end, and only
+#             'moved' can be shown: where the calendar gives no other window its own is unknown, and it is kept.
+#             Weekly, daily and undated events have no single window to compare. Pure.
+# ARGUMENTS:  1. event configuration  2. { month => [ start (or undef), end ] } (YYYY-MM-DD)  3. as-of day (YYYY-MM-DD)
+# RETURNS:    { month => { kind, measured => [ start, end ], configured => [ start, end ] or undef } }
+# ==============================================================================
+sub _event_window_changes
+{
+    my ($event_config, $stored, $as_of) = @_;
+    my %changes;
+    return \%changes unless (ref($event_config) eq 'HASH' && ref($stored) eq 'HASH');
+    my $dated = (defined $event_config->{dates} && $event_config->{dates} =~ /\S/) ? 1 : 0;
+    return \%changes unless ($dated || lc($event_config->{period} // '') eq 'monthly');
+    my @windows = $dated ? map { [ $_->[0]->ymd, $_->[1]->ymd ] } _explicit_event_windows($event_config) : ();
+    unless ($dated)
+    {
+        foreach my $month (sort keys %$stored)
+        {
+            my ($first, $last) = determine_event_period($event_config, Time::Piece->strptime("$month-01", '%Y-%m-%d'));
+            push @windows, [ $first->ymd, $last->ymd ] if ($first && $last);
+        }
+    }
+    # The window history stores for a month: the first one listed that ends in it.
+    my %stored_as;
+    foreach my $window (@windows)
+    {
+        $stored_as{ substr($window->[1], 0, 7) } //= $window;
+    }
+    my $agrees = sub
+    {
+        my ($occurrence, $window) = @_;
+        return ($occurrence->[1] eq $window->[1] && (!defined $occurrence->[0] || $occurrence->[0] eq $window->[0])) ? 1 : 0;
+    };
+    foreach my $month (sort keys %$stored)
+    {
+        my $occurrence = $stored->{$month};
+        next if (grep { $agrees->($occurrence, $_) } @windows);
+        my ($start, $end) = ($occurrence->[0] // $occurrence->[1], $occurrence->[1]);
+        my ($missing) = grep
+        {
+            my $ends_in = substr($_->[1], 0, 7);
+            $_->[1] le $as_of && ($ends_in eq $month || ($_->[0] le $end && $_->[1] ge $start))
+                && !($stored->{$ends_in} && $agrees->($stored->{$ends_in}, $_));
+        } map { $stored_as{$_} } ($stored_as{$month} ? $month : (), grep { $_ ne $month } sort keys %stored_as);
+        # Without its start the window measured is not known: a date taken off the calendar proves nothing about it.
+        next if (!$missing && !defined $occurrence->[0]);
+        $changes{$month} = { kind => ($missing ? 'moved' : 'removed'), measured => [ @$occurrence ], configured => ($missing ? [ @$missing ] : undef) };
+    }
+    return \%changes;
+}
+
+# The start of a stored occurrence: the one stored with it, else the one start its own occurrence peaks record for its
+# end; undef where neither states it. Pure.
+sub _stored_occurrence_start
+{
+    my ($snapshot) = @_;
+    return $snapshot->{periodStartDate} if (($snapshot->{periodStartDate} // '') =~ /^\d{4}-\d{2}-\d{2}$/);
+    my $peaks = _safe_dig($snapshot, 'results', 'OccurrencePeaks');
+    my %starts = map { ($_->{occurrence_start} => 1) }
+                 grep { ref($_) eq 'HASH' && ($_->{occurrence_start} // '') =~ /^\d{4}-\d{2}-\d{2}$/ && ($_->{occurrence_end} // '') eq $snapshot->{periodEndDate} }
+                 (ref($peaks) eq 'ARRAY') ? @$peaks : ();
+    return (scalar(keys %starts) == 1) ? (keys %starts)[0] : undef;
+}
+
+# _event_window_changes over the occurrences of one event in a loaded history that end by the as-of day. Only results
+# that are read as observations are compared: an old record without the generator's stamp is not evidence either way.
+sub _event_date_changes
+{
+    my ($unified_history, $event_name, $event_config, $as_of_obj) = @_;
+    my %stored;
+    foreach my $month (grep { /^\d{4}-\d{2}$/ } keys %{ $unified_history // {} })
+    {
+        my $snapshot = _safe_dig($unified_history, $month, 'SeasonalEventSnapshots', $event_name);
+        next unless ((_snapshot_observations_usable($snapshot))[0] && ($snapshot->{periodEndDate} // '') =~ /^\d{4}-\d{2}-\d{2}$/);
+        $stored{$month} = [ _stored_occurrence_start($snapshot), $snapshot->{periodEndDate} ] if ($snapshot->{periodEndDate} le $as_of_obj->ymd);
+    }
+    return _event_window_changes($event_config, \%stored, $as_of_obj->ymd);
+}
+
+# One changed occurrence in words. Pure.
+sub _event_date_change_text
+{
+    my ($event_name, $month, $change) = @_;
+    my $days = sub { my ($w) = @_; return !defined $w->[0] ? "a window ending $w->[1]" : ($w->[0] eq $w->[1]) ? $w->[0] : "$w->[0] to $w->[1]" };
+    return "$event_name in $month was measured over " . $days->($change->{measured}) . '; its dates are now '
+        . ($change->{configured} ? $days->($change->{configured}) : 'without that occurrence');
+}
+
+# Notes a changed occurrence for the stored forecast and, where it must be measured again, withholds the
+# recommendation of the LPAR's profile that would rest on it.
+sub _note_event_date_change
+{
+    my ($event_name, $month, $change, $vm, $profile) = @_;
+    my $text = _event_date_change_text($event_name, $month, $change);
+    $SEASONAL_DATES_CHANGED{"$event_name $month"} = $text;
+    $EVENT_DATES_WITHHELD{$vm}{$profile}{"$event_name $month"} =
+        { event => $event_name, month => $month, measured => $change->{measured}, configured => $change->{configured}, text => $text }
+        if (defined $vm && defined $profile);
+}
+
+# The changed occurrences an LPAR's recommendation on a profile is withheld for, in order; () where there is none.
+sub _event_dates_withheld
+{
+    my ($vm, $profile) = @_;
+    my $entries = _safe_dig(\%EVENT_DATES_WITHHELD, $vm // '', $profile // '');
+    return (ref($entries) eq 'HASH') ? map { $entries->{$_} } sort keys %$entries : ();
+}
+
+# The LPARs of a seasonal report whose recommendation is withheld: each on its planning profile, and the partners of a
+# VIOS group with it, because the group is sized together.
+# ARGUMENTS: 1. the assimilation map  2. { LPAR => planning profile }
+# RETURNS:   { LPAR => { changes => [ ... ], with => the group member concerned, where it is another } }
+sub _event_dates_withheld_rows
+{
+    my ($map_ref, $profile_of) = @_;
+    my %rows;
+    foreach my $vm (sort keys %{ $profile_of // {} })
+    {
+        my @changes = _event_dates_withheld($vm, $profile_of->{$vm});
+        $rows{$vm} = { changes => \@changes } if (@changes);
+    }
+    foreach my $vm (sort keys %rows)
+    {
+        my $role = _safe_dig($map_ref, $vm, 'CoreResults', 'RoleResult');
+        next unless (ref($role) eq 'HASH' && ref($role->{Partners}) eq 'ARRAY');
+        $rows{$_} //= { changes => $rows{$vm}{changes}, with => $vm } foreach (grep { exists $profile_of->{$_} } @{ $role->{Partners} });
+    }
+    return \%rows;
+}
+
+# What the changed occurrences of a withheld recommendation ask for. Pure.
+sub _event_dates_request
+{
+    my @changes = @_;
+    my %months = map { (substr($_->{configured}[1], 0, 7) => 1) } grep { $_->{configured} } @changes;
+    my @ask = %months ? 'measure ' . join(' and ', sort keys %months) . ' again' : ();
+    push @ask, 'make the selected forecast again with nfit-forecast' if (grep { !$_->{configured} } @changes);
+    return ucfirst(join(' and ', @ask));
+}
+
+# What a withheld recommendation says in the event's CSV. Pure.
+sub _event_dates_action_text
+{
+    my ($withheld) = @_;
+    my @changes = @{ $withheld->{changes} };
+    return 'Event window: Withheld' . (defined $withheld->{with} ? ", as its VIOS group is sized with $withheld->{with}" : '')
+        . ': the event\'s dates changed after they were measured. ' . join('; ', map { $_->{text} } @changes) . '. '
+        . _event_dates_request(@changes) . ' before changing the allocation.';
+}
+
+# ==============================================================================
 # SUBROUTINE: _occurrence_window
 # PURPOSE:    The window of a stored occurrence and whether it is established (v10 D-023 group 2, obstacle 1): from
 #             the start date stored with it where it has one, else the one start its own occurrence peaks record for
@@ -29102,9 +29321,16 @@ sub _get_historical_peak_data {
 
     my $unified_history = read_unified_history($system_cache_dir);
     my @event_history;
+    # Occurrences whose dates the calendar no longer gives: none is read as an observation (_event_window_changes).
+    %EVENT_DATES_WITHHELD = ();
+    my $date_changes = _event_date_changes($unified_history, $event_name, $event_config, $cutoff_obj // gmtime());
     # Extract all historical snapshots for the specified event.
     foreach my $month_key (sort keys %$unified_history) {
         my $month_data = $unified_history->{$month_key};
+        if ($date_changes->{$month_key} && $date_changes->{$month_key}{kind} eq 'removed') {
+            _note_event_date_change($event_name, $month_key, $date_changes->{$month_key});
+            next;
+        }
         if (exists $month_data->{SeasonalEventSnapshots}{$event_name}) {
             my $snapshot = $month_data->{SeasonalEventSnapshots}{$event_name};
             $snapshot->{_month_key} = $month_key; # Add date context
@@ -29139,7 +29365,10 @@ sub _get_historical_peak_data {
             next;
         }
         my $hist_results = $event->{results};
-        my $residual_results = $event->{results}{'PeakResidual'} || {};
+        # Measured over other dates than the calendar gives now: its values are not read, and the LPARs it holds values
+        # for are withheld until it is measured again. The projection is still for the occurrence after it.
+        my $moved = $date_changes->{ $event->{_month_key} };
+        my $residual_results = $moved ? {} : ($event->{results}{'PeakResidual'} || {});
         # The last occurrence the series are fitted to. The projection is one occurrence beyond it, so
         # this date, and not the end of the analysis window, says which occurrence the forecast is for.
         $SEASONAL_LAST_TRAINED_END{$event_name} = $event->{periodEndDate}
@@ -29178,6 +29407,13 @@ sub _get_historical_peak_data {
         # Phase 1 rule: predictive_peak prefers latent truth.
         for my $vm (sort keys %vm_profile_union) {
             for my $profile (sort keys %{$vm_profile_union{$vm}}) {
+                if ($moved)
+                {
+                    my $excluded_days = _exclusion_days_for_vm($event_config, $vm);
+                    _note_event_date_change($event_name, $event->{_month_key}, $moved,
+                        (grep { $excluded_days->{$_} } _expand_date_range(@{ $moved->{configured} })) ? () : ($vm, $profile));
+                    next;
+                }
                 # A window measured only in part (a configuration change inside it) is not the event's value (D-041).
                 if (_occurrence_window_partial($hist_results, $vm, $profile))
                 {
@@ -30586,6 +30822,7 @@ sub _store_model_forecast_to_history {
                 if ((!looks_like_number($version) || $version < 2) && ref($event_snapshot->{results}) eq 'HASH');
         }
         $model_data{'_meta'}{observationsNotUsed} = { %SEASONAL_UNVERIFIED_SNAPSHOTS } if %SEASONAL_UNVERIFIED_SNAPSHOTS;
+        $model_data{'_meta'}{eventDatesChanged} = { %SEASONAL_DATES_CHANGED } if %SEASONAL_DATES_CHANGED;
         $model_data{'_meta'}{partialWindowsNotUsed} = { %SEASONAL_PARTIAL_WINDOWS } if %SEASONAL_PARTIAL_WINDOWS;
         printf STDERR "  [NOTE] %d LPAR-profile occurrence(s) left out of the seasonal forecast: a configuration change inside the event window, so the stored value covers only part of it\n",
             sum0(values %SEASONAL_PARTIAL_WINDOWS) if %SEASONAL_PARTIAL_WINDOWS;
@@ -30603,6 +30840,7 @@ sub _store_model_forecast_to_history {
         # results.PeakValue (recency decay), where later runs read it as an observation. What a run
         # observed is now kept in its own record (observed), and results belong to the history generator.
         %SEASONAL_UNVERIFIED_SNAPSHOTS = ();
+        %SEASONAL_DATES_CHANGED = ();
         %SEASONAL_PARTIAL_WINDOWS = ();
 
         # Update metadata timestamp
@@ -38565,7 +38803,8 @@ sub _capacity_plan_member_figures
     my $combined = _safe_dig($m, 'capacityPlan', 'combinedEvents');
     my %f = (CycleEnt => ($role ? $role->{entitlement} : $cc->{entitlement}), CycleVP => ($role ? $role->{VPs} : $cc->{VPs}),
              Ent => ($role ? $role->{targetEntitlement} : $p->{entitlement}), VP => ($role ? $role->{targetVPs} : $p->{recommendedVPs}),
-             Combined => (ref($combined) eq 'ARRAY' ? [ @$combined ] : []));
+             Combined => (ref($combined) eq 'ARRAY' ? [ @$combined ] : []),
+             Withheld => ((_safe_dig($m, 'capacityPlan', 'action') // '') eq 'withheld' ? 1 : 0));
     $f{$_} = (looks_like_number($f{$_} // '') ? $f{$_} + 0 : undef) for qw(CycleEnt CycleVP Ent VP);
     return \%f;
 }
@@ -38618,9 +38857,17 @@ sub _capacity_plan_build
                    installedVP => (looks_like_number($p->{installedVPs} // '') ? int($p->{installedVPs}) : undef),
                    pair => $pair, role => ($role ? 'VIOS pair with ' . join(', ', @{ $role->{partners} // [] }) : ''),
                    overlaps => [], unresolved => [], combinedEvents => [ @{ $ctx->{combined}{$vm} // [] } ]);
-        $row{action} = !$pair ? 'no event figure' : ($pair->{AddEnt} > $tol || $pair->{AddVP} > 0) ? 'increase' : 'retain';
+        # The event's dates changed after they were measured: no plan is made for the LPAR. Its estimate is kept as
+        # provisional, and like any member without a plan it counts in its pool with what it has.
+        my $withheld = $ctx->{datesWithheld}{$vm};
+        if ($withheld)
+        {
+            @row{qw(withheld provisional pair)} = ($withheld, $pair, undef);
+            $pair = undef;
+        }
+        $row{action} = $withheld ? 'withheld' : !$pair ? 'no event figure' : ($pair->{AddEnt} > $tol || $pair->{AddVP} > 0) ? 'increase' : 'retain';
         $row{history} = { %{ $ctx->{history}{$vm} } } if (ref(_safe_dig($ctx, 'history', $vm)) eq 'HASH');
-        push @{ $row{unresolved} }, 'no event figure' unless ($pair);
+        push @{ $row{unresolved} }, ($withheld ? 'event dates changed' : 'no event figure') unless ($pair);
         # A specific evidence concern on the planning profile (an implausible or blocked run queue): the increase is
         # kept in full and marked for confirmation before the event, never replaced by a smaller figure.
         if ($row{action} eq 'increase' && defined $ctx->{evidence}{$vm})
@@ -38682,12 +38929,13 @@ sub _capacity_plan_build
                 $entry{combined} = JSON::false;
                 my $ref = $ctx->{references}{ $o->{event} } // {};
                 my $theirs = (($ref->{Status} // '') eq 'matching') ? _capacity_plan_member_figures($ref->{Record}, $vm) : undef;
-                if ($theirs && defined $theirs->{Ent})
+                if ($theirs && defined $theirs->{Ent} && !$theirs->{Withheld})
                 {
                     $entry{reference} = { entitlement => $theirs->{Ent}, VPs => $theirs->{VP}, snapshot => $ref->{Snapshot},
                                           combinedThisEvent => ((grep { $_ eq $ctx->{event} } @{ $theirs->{Combined} }) ? JSON::true : JSON::false) };
                 }
                 $entry{referenceStatus} = $entry{reference} ? 'its saved plan on the same data'
+                    : ($theirs && $theirs->{Withheld}) ? 'its saved plan is withheld: its dates changed after they were measured'
                     : (($ref->{Status} // 'absent') eq 'other') ? 'its saved plans are of other data or profile settings; not used'
                     : 'no saved plan of that event on the same data';
                 push @{ $row{unresolved} }, 'overlapping event' unless (grep { $_ eq 'overlapping event' } @{ $row{unresolved} });
@@ -38716,7 +38964,8 @@ sub _capacity_plan_build
         foreach my $vm (grep { $row_of{$_} } @$cluster)
         {
             my @peers = map { my $r = $row_of{$_};
-                ($r && $r->{pair}) ? sprintf('%s (%.2f / %d)', $_, $r->{pair}{Ent}, $r->{pair}{VP}) : "$_ (not in this analysis)" }
+                ($r && $r->{pair}) ? sprintf('%s (%.2f / %d)', $_, $r->{pair}{Ent}, $r->{pair}{VP})
+                    : ($r && $r->{withheld}) ? "$_ (withheld)" : "$_ (not in this analysis)" }
                 grep { $_ ne $vm } @$cluster;
             $row_of{$vm}{roleLimitation} = 'PowerHA roles are not assessed for events: confirm this node can take over the event allocation of '
                 . join(', ', @peers);
@@ -38741,7 +38990,7 @@ sub _capacity_plan_build
         my $ent = $r->{pair} ? $r->{pair}{Ent} : $r->{installedEnt};
         my $w = _safe_dig($ctx, 'windowPlan', 'Members', $r->{vm});
         my $relied = 0;
-        if (ref($w) eq 'HASH' && $w->{allowanceWithheld} && looks_like_number($w->{borrowingReliedOn} // '') && defined $ent)
+        if (!$r->{withheld} && ref($w) eq 'HASH' && $w->{allowanceWithheld} && looks_like_number($w->{borrowingReliedOn} // '') && defined $ent)
         {
             # The event demand above the guarantee the event-window plan counted, less what this plan guarantees.
             my $above = $w->{entitlement} + $w->{borrowingReliedOn} - $ent;
@@ -38753,6 +39002,13 @@ sub _capacity_plan_build
     }
     my $pools = _capacity_plan_pools(\@pool_members);
     my %pool_of = map { ($_->{PoolId} => $_) } @$pools;
+    # What the provisional estimates of withheld LPARs would add to their pool: for the pool-reduction check, which
+    # must not read a withheld requirement as spare capacity.
+    foreach my $r (grep { $_->{withheld} && $_->{provisional} && looks_like_number($_->{pool} // '') && $pool_of{ $_->{pool} + 0 } } @rows)
+    {
+        my $more = $r->{provisional}{Ent} - ($r->{installedEnt} // 0);
+        $pool_of{ $r->{pool} + 0 }{Provisional} = 0 + sprintf('%.2f', ($pool_of{ $r->{pool} + 0 }{Provisional} // 0) + $more) if ($more > 0);
+    }
     foreach my $r (@rows)
     {
         my $pool = (looks_like_number($r->{pool} // '') && $r->{pool} != 0) ? $pool_of{ $r->{pool} + 0 } : undef;
@@ -38877,6 +39133,29 @@ sub _capacity_plan_lines
     elsif (@{ $plan->{Pools} })
     {
         push @lines, '  Pool changes needed first: none; every user-defined pool holds the planned entitlements.';
+    }
+
+    # Withheld recommendations come before the increases: what has to be measured, and for which LPARs.
+    my (%withheld, @withheld_order);
+    foreach my $r (grep { $_->{withheld} } @{ $plan->{Rows} })
+    {
+        my $text = join('; ', map { $_->{text} } @{ $r->{withheld}{changes} });
+        push @withheld_order, $text unless ($withheld{$text});
+        push @{ $withheld{$text} }, $r;
+    }
+    if (@withheld_order)
+    {
+        my $count = scalar(map { @{ $withheld{$_} } } @withheld_order);
+        push @lines, sprintf('  Withheld (%d LPAR%s): the event\'s dates changed after they were measured.', $count, ($count == 1 ? '' : 's'));
+        foreach my $text (@withheld_order)
+        {
+            push @lines, _rationale_wrap("$text. " . _event_dates_request(@{ $withheld{$text}[0]{withheld}{changes} })
+                                         . ' before changing the allocation.', '    ', '      ');
+            push @lines, _rationale_wrap('Concerned: ' . join(', ', map { $_->{provisional}
+                ? sprintf('%s (provisional estimate %s)', $_->{vm}, $pair_text->($_->{provisional}{EventEnt}, $_->{provisional}{EventVP})) : $_->{vm} } @{ $withheld{$text} }) . '.', '      ', '        ');
+        }
+        push @lines, _rationale_wrap('Until then the occurrence is not read, the provisional estimates rest on the other evidence, and the '
+            . 'pool checks count these LPARs with what they have.', '    ', '    ');
     }
 
     my @increase = grep { $_->{action} eq 'increase' } @{ $plan->{Rows} };
@@ -39063,6 +39342,7 @@ sub _write_capacity_plan_csv
     foreach my $r (@{ $plan->{Rows} })
     {
         my $pr = $r->{pair} // {};
+        my $event = $r->{pair} // $r->{provisional} // {};          # the estimate; provisional where the plan is withheld
         my $overlap = join('; ', map {
             my $reference = $_->{reference} ? sprintf('%s %.2f, %s', $_->{event}, $_->{reference}{entitlement}, $_->{referenceStatus})
                                             : ($_->{referenceStatus} // '');
@@ -39076,11 +39356,12 @@ sub _write_capacity_plan_csv
             ? sprintf('normal recommendation (%s) of %.2f / %s is below the event requirement', $ctx->{normalModel}, $r->{normalConflict}{entitlement}, $r->{normalConflict}{VPs} // '?') : '';
         my @cells = ($ctx->{event}, $ctx->{start}, $ctx->{end}, "$ctx->{start} 00:00", $ctx->{timeBasis}{Basis}, $r->{vm}, $r->{role},
                      ($r->{pool} // ''), $num->($r->{installedEnt}, '%.2f'), ($r->{installedVP} // ''),
-                     $num->($pr->{EventEnt}, '%.2f'), ($pr->{EventVP} // ''), $num->($pr->{Ent}, '%.2f'), ($pr->{VP} // ''),
+                     $num->($event->{EventEnt}, '%.2f'), ($event->{EventVP} // ''), $num->($pr->{Ent}, '%.2f'), ($pr->{VP} // ''),
                      $num->($pr->{AddEnt}, '%.2f'), ($pr->{AddVP} // ''), $num->($pr->{PlatformEnt}, '%.2f'), ($r->{adjustment} // ''),
                      ($r->{step} ? (sprintf('%.2f', $r->{step}{Ent}), $r->{step}{VP}, $r->{step}{Limit}) : ('', '', '')),
                      ($r->{poolPrerequisite} // ''), $overlap, ($r->{roleLimitation} // ''), $conflict,
-                     (defined $r->{confirm} ? "confirm before the event: $r->{confirm}" : ''), $r->{action},
+                     ($r->{withheld} ? _event_dates_action_text($r->{withheld}) =~ s/^Event window: //r
+                      : defined $r->{confirm} ? "confirm before the event: $r->{confirm}" : ''), $r->{action},
                      join('; ', @{ $r->{unresolved} }), ($r->{history} ? _capacity_plan_history_text($r->{history}) : ''));
         print {$fh} join(',', map { quote_csv($_) } @cells), "\n";
     }
@@ -39136,7 +39417,9 @@ sub _capacity_plan_for_run
                timeBasis => _capacity_plan_time_basis($cache_dir),
                calendar => _capacity_plan_calendar($event_name, $occurrence->{start}, $occurrence->{end}, $seasonality_config),
                normalModel => $normal_plan_model, windowPlan => $window_plan,
-               clusters => [ grep { ref($_) eq 'ARRAY' } @{ (ref($vms_config) eq 'HASH') ? ($vms_config->{clusters} // []) : [] } ]);
+               clusters => [ grep { ref($_) eq 'ARRAY' } @{ (ref($vms_config) eq 'HASH') ? ($vms_config->{clusters} // []) : [] } ],
+               datesWithheld => _event_dates_withheld_rows($map_ref, { map { ($_ => _safe_dig($proposals, $_, 'role', 'profile') // _safe_dig($proposals, $_, 'planningProfile')) }
+                                                                       grep { ref(_safe_dig($proposals, $_)) eq 'HASH' } @vm_order }));
     $ctx{normal} = _capacity_plan_reference($cache_dir, $normal_plan_model);
     # A short history on this frame (B15; review of 2 December): the LPARs first sampled well after the frame's data
     # begins, with the usable occurrences of the event behind the forecast where the model records them (the
@@ -39223,6 +39506,9 @@ sub _capacity_plan_for_run
             (defined $r->{poolPrerequisite} ? (poolPrerequisite => $r->{poolPrerequisite}) : ()),
             (defined $r->{roleLimitation} ? (roleLimitation => $r->{roleLimitation}) : ()),
             (defined $r->{confirm} ? (confirmBeforeEvent => $r->{confirm}) : ()),
+            ($r->{withheld} ? (eventDatesChanged => [ map { { event => $_->{event}, month => $_->{month}, measured => [ @{ $_->{measured} } ],
+                                                              configured => ($_->{configured} ? [ @{ $_->{configured} } ] : undef) } } @{ $r->{withheld}{changes} } ],
+                               ($r->{provisional} ? (provisionalRequirement => { entitlement => $r->{provisional}{EventEnt}, VPs => $r->{provisional}{EventVP} }) : ())) : ()),
             ($r->{normalConflict} ? (normalPlanConflict => { %{ $r->{normalConflict} } }) : ()),
             ($r->{history} ? (history => { firstSampled => $r->{history}{since}, calendarDays => $r->{history}{calendarDays},
                                            (defined $r->{history}{usableOccurrences} ? (usableOccurrences => $r->{history}{usableOccurrences}) : ()) }) : ()),
@@ -39236,6 +39522,7 @@ sub _capacity_plan_for_run
         requiredBy => "$ctx{start} 00:00", timeBasis => $ctx{timeBasis}{Basis},
         pools => [ map { { pool => $_->{PoolId}, maximum => $_->{Ceiling}, planned => $_->{Planned}, reliedOn => $_->{Relied},
                            platformMinimum => $_->{Platform}, requirement => $_->{Requirement}, verdict => $_->{Verdict},
+                           (defined $_->{Provisional} ? (provisionalAddition => $_->{Provisional}) : ()),
                            requiredMaximum => $_->{RequiredMax}, members => [ @{ $_->{Members} } ] } } @{ $plan->{Pools} } ],
         overlaps => [ map { { %$_ } } @{ $ctx{calendar}{Overlaps} } ], alternatives => [ @{ $ctx{calendar}{Alternatives} } ],
         normalPlan => \%normal,
@@ -45512,7 +45799,7 @@ sub _should_reprocess_bucket {
 # RETURNS:    hashref as above; {} where the directory holds no month file
 # ==============================================================================
 {
-    my %_observation_digest_cache;      # path => { stamp => 'size:mtime', events => { event => { key => md5 } } }
+    my %_observation_digest_cache;      # path => { stamp => 'size:mtime', events => { event => { key => md5 } }, windows => { event => { month => [ start, end ] } } }
 
     sub _history_observation_digests
     {
@@ -45532,7 +45819,7 @@ sub _should_reprocess_bucket {
             my $cached = $_observation_digest_cache{$path};
             if (!$cached || $cached->{stamp} ne $stamp)
             {
-                my %events;
+                my (%events, %windows);
                 my $data = eval
                 {
                     open(my $fh, '<:encoding(utf8)', $path) or die "$!\n";
@@ -45549,8 +45836,10 @@ sub _should_reprocess_bucket {
                     next unless (ref($snap) eq 'HASH' && defined $snap->{periodEndDate} && ref($snap->{results}) eq 'HASH');
                     my %observed = map { ($_ => $snap->{$_}) } grep { exists $snap->{$_} } qw(periodStartDate periodEndDate results definitions);
                     $events{$event}{"$snap->{periodEndDate}|$month"} = Digest::MD5::md5_hex($encoder->encode(\%observed));
+                    $windows{$event}{$month} = [ _stored_occurrence_start($snap), $snap->{periodEndDate} ]
+                        if ((_snapshot_observations_usable($snap))[0] && $snap->{periodEndDate} =~ /^\d{4}-\d{2}-\d{2}$/);
                 }
-                $cached = $_observation_digest_cache{$path} = { stamp => $stamp, events => \%events };
+                $cached = $_observation_digest_cache{$path} = { stamp => $stamp, events => \%events, windows => \%windows };
             }
             foreach my $event (keys %{ $cached->{events} })
             {
@@ -45558,6 +45847,20 @@ sub _should_reprocess_bucket {
             }
         }
         return \%out;
+    }
+
+    # The windows of one event's stored observations that end by a day: { month => [ start (or undef), end ] }.
+    sub _history_occurrence_windows
+    {
+        my ($history_dir, $event_name, $as_of) = @_;
+        _history_observation_digests($history_dir);              # reads what has changed
+        my %windows;
+        foreach my $path (grep { index($_, File::Spec->catfile($history_dir, 'nfit.hist.')) == 0 } keys %_observation_digest_cache)
+        {
+            my $of_event = $_observation_digest_cache{$path}{windows}{$event_name} // {};
+            $windows{$_} = $of_event->{$_} for grep { $of_event->{$_}[1] le $as_of } keys %$of_event;
+        }
+        return \%windows;
     }
 }
 
@@ -45605,6 +45908,11 @@ sub _resolve_upstream_dependency_fingerprint {
             next if ($end gt $as_of);
             push @parts, "$event|$key|$digests->{$event}{$key}";
         }
+        # An occurrence whose dates the calendar no longer gives is not read: the forecast consumes other evidence. A
+        # result made while it was still read, or since it was measured again, is told apart.
+        my $changes = _event_window_changes(($event eq $event_name) ? $event_cfg : (ref($config) eq 'HASH' ? $config->{$event} : undef),
+                                            _history_occurrence_windows($history_dir, $event, $as_of), $as_of);
+        push @parts, 'dates changed|' . _event_date_change_text($event, $_, $changes->{$_}) foreach (sort keys %$changes);
     }
     return 'deps-1:' . (@parts ? Digest::MD5::md5_hex(join("\n", @parts)) : 'verified-empty');
 }
@@ -45832,6 +46140,17 @@ sub _execute_automatic_seasonal_discovery {
         # occurrences by anchor month (YYYY-MM) and execute either:
         #   - latest bucket only (default)
         #   - all buckets (chronological) when --seasonal-scope all
+
+        if (($event_cfg->{model} // '') =~ /^(?:multiplicative_seasonal|predictive_peak)$/)
+        {
+            my $as_of = $canonical_reference_date->ymd;
+            my $changes = _event_window_changes($event_cfg, _history_occurrence_windows(_get_history_dir($current_cache_path), $event_name, $as_of), $as_of);
+            printf STDERR "    [WARN] %s%s. %s\n", (defined $args_href->{system_identifier} ? "$args_href->{system_identifier}: " : ''),
+                _event_date_change_text($event_name, $_, $changes->{$_}), ($changes->{$_}{kind} eq 'moved')
+                    ? 'Measure that month again: until then it is not read, and recommendations that would rest on it are withheld'
+                    : 'It is no longer read as an occurrence of the event; its record is kept'
+                foreach (sort keys %$changes);
+        }
 
         my @bucket_keys_to_run;
         my $buckets_href = {};
@@ -48716,6 +49035,35 @@ sub _execute_predictive_peak {
         else
         {
             print STDERR "  ↳  Selected forecast not used: $selection_plan->{reason}\n";
+        }
+    }
+
+    # An adaptive run's selection was made by nfit-forecast, perhaps before the calendar changed. A changed occurrence of
+    # the events its candidates come from withholds the LPAR profiles it holds values for: one to be measured again
+    # always, one taken off the calendar until a selection states that it did not read it.
+    if (%ADAPTIVE_RUN)
+    {
+        my $history = read_unified_history($current_cache_path);
+        my %events = map { ($_ => 1) } grep { $_ ne '' && ref($seasonality_config->{$_}) eq 'HASH' }
+            ($effective_event_name, $ADAPTIVE_RUN{source}, map { s/^\s+|\s+$//gr } split(/,/, $seasonality_config->{ $ADAPTIVE_RUN{event} }{candidate_sources} // ''));
+        my %not_read = map { ($_ => 1) } @{ _safe_dig($selection_plan, 'meta', 'occurrences_not_read') // [] };
+        foreach my $source (sort keys %events)
+        {
+            my $changes = _event_date_changes($history, $source, $seasonality_config->{$source}, $args_href->{effective_end_date});
+            foreach my $month (sort keys %$changes)
+            {
+                next if ($changes->{$month}{kind} eq 'removed' && $not_read{"$source $changes->{$month}{measured}[1]"});
+                my $results = _safe_dig($history, $month, 'SeasonalEventSnapshots', $source, 'results');
+                foreach my $vm_name (@vm_order)
+                {
+                    foreach my $name (map { $_->{name} } @$profiles_aref)
+                    {
+                        next unless (ref(_safe_dig($selection_plan, 'used', $vm_name)) eq 'HASH' && defined $selection_plan->{used}{$vm_name}{$name});
+                        next unless (defined _safe_dig(_resolve_layer_a_peak_from_snapshot($results, $vm_name, $name, 1, $source, $month, 'profile'), 'value'));
+                        _note_event_date_change($source, $month, $changes->{$month}, $vm_name, $name);
+                    }
+                }
+            }
         }
     }
 

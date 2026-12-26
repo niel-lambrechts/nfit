@@ -19,7 +19,7 @@ use warnings;
 use Test::More;
 use Time::Piece; use Time::Seconds; use File::Spec; use Scalar::Util qw(looks_like_number); use List::Util qw(sum0 min max); use JSON::PP;
 our $FLOAT_EPSILON = 1e-9;
-our (@profiles, %seasonal_debug_info, %outlier_warnings, $HISTORY, %SEASONAL_UNVERIFIED_SNAPSHOTS, %SEASONAL_PARTIAL_WINDOWS, %SEASONAL_MULTIPLIER_BASIS,
+our (@profiles, %seasonal_debug_info, %outlier_warnings, $HISTORY, %SEASONAL_UNVERIFIED_SNAPSHOTS, %SEASONAL_DATES_CHANGED, %EVENT_DATES_WITHHELD, %SEASONAL_PARTIAL_WINDOWS, %SEASONAL_MULTIPLIER_BASIS,
      $MANDATORY_PEAK_PROFILE_FOR_HINT, $DEFAULT_PERCENTILE, $verbose, $debug);
 @profiles = ({ name => 'P' });
 ($MANDATORY_PEAK_PROFILE_FOR_HINT, $DEFAULT_PERCENTILE, $verbose, $debug) = ('P-99W1', 95, 0, 0);
@@ -34,7 +34,7 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $source = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable
+for my $name (qw(calculate_multiplicative_forecast _detect_concurrent_events_strict calculate_recency_weighted_average _snapshot_observations_usable _event_window_changes _stored_occurrence_start _event_date_changes _event_date_change_text _note_event_date_change
                  _capacity_observation _capacity_series_basis _seasonal_forecast_target _event_windows_between _event_applies_to_vm
                  _events_linked_as_alternatives _compute_event_definition_fingerprint _participant_snapshots _occurrence_window
                  _exclusion_days_for_vm _expand_date_range _participant_minimum _combination_assessment _combination_record _occurrence_window_partial
