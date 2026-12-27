@@ -28336,64 +28336,30 @@ sub determine_seasonal_analysis_path {
     return $event_name unless ($model_to_run eq 'multiplicative_seasonal' || $model_to_run eq 'predictive_peak');
 
     # min_historical_periods is the canonical key.
-    # What counts as "one period" is intentionally aligned with the event's own period:
-    #
-    #   period = weekly or daily  → one period = one individual occurrence (the
-    #                               bucket_occurrence_count stored in each monthly
-    #                               partition's _meta.AnalysisContext is summed).
-    #
-    #   period = monthly, dates=, or unspecified (annual) → one period = one monthly
-    #                               history partition (the original behaviour).
-    #
+    # One period is one measured occurrence. History holds one per event and month, so a month counts once where the
+    # history generator measured the event in it (_measured_event_months). A stored forecast is no evidence: a month
+    # that holds only one counts for nothing. Weekly and daily events are not measured in this version: they count 0.
     # min_historical_years is retained as a backward-compatible alias.
     my $min_history_required = $event_config->{min_historical_periods}
                             // $event_config->{min_historical_years}
                             // 1;
 
-    my $event_period = lc($event_config->{period} // '');
-    my $count_occurrences = ($event_period eq 'weekly' || $event_period eq 'daily');
-
-    # Read the unified history to count available snapshots for this event.
+    # Read the unified history to count the measured occurrences of this event.
     my $unified_history = read_unified_history($system_cache_dir);
     # An occurrence taken off the event's calendar is no history of it.
     my $as_of_obj = (defined $anchor_bucket && $anchor_bucket =~ /^\d{4}-\d{2}$/)
         ? Time::Piece->strptime("$anchor_bucket-01", '%Y-%m-%d')->add_months(1) - ONE_DAY : gmtime();
     my $date_changes = _event_date_changes($unified_history, $event_name, $event_config, $as_of_obj);
 
-    my $history_count = 0;
-    foreach my $month_key (keys %$unified_history) {
-        next if ($date_changes->{$month_key} && $date_changes->{$month_key}{kind} eq 'removed');
-        # Blind the history count to the anchor bucket: partitions written by
-        # later staging batches must not influence the analysis path decision
-        # for an earlier batch window.  Without this guard, re-processing an
-        # early batch reads the full accumulated history and incorrectly reports
-        # sufficient history for events that were cold-start at that point in time.
-        next if (defined $anchor_bucket && $month_key gt $anchor_bucket);
-
-        my $month_data = $unified_history->{$month_key};
-        next unless exists $month_data->{SeasonalEventSnapshots}{$event_name};
-
-        if ($count_occurrences) {
-            # Sum the individual occurrences recorded per monthly bucket.
-            # bucket_occurrence_count is written by _store_model_forecast_to_history
-            # into _meta.AnalysisContext; fall back to 1 if absent (legacy history).
-            my $occ = $month_data->{SeasonalEventSnapshots}{$event_name}
-                                   {ModelForecasts}
-                                   {$model_to_run}
-                                   {_meta}
-                                   {AnalysisContext}
-                                   {bucket_occurrence_count}
-                    // 1;
-            $history_count += $occ;
-        } else {
-            $history_count++;
-        }
-    }
-
-    my $period_label = $count_occurrences ? 'occurrence(s)' : 'monthly partition(s)';
+    # Blind the count to the anchor bucket: partitions written by later staging batches must not influence the
+    # analysis path decision for an earlier batch window. An occurrence that must be measured again still counts here:
+    # it was measured, and the model withholds the recommendations that would rest on it.
+    my $history_count = grep { !($date_changes->{$_} && $date_changes->{$_}{kind} eq 'removed') }
+                        _measured_event_months($unified_history, $event_name, $as_of_obj->strftime('%Y-%m'));
+    my $period_label = 'measured occurrence(s)';
 
     if ($history_count >= $min_history_required) {
-        print STDERR "  [INFO] Historical snapshots for event '$event_name': $history_count $period_label (>= min. $min_history_required)\n";
+        print STDERR "  [INFO] History for event '$event_name': $history_count $period_label (>= min. $min_history_required)\n";
         return $event_name;
     } else {
         my $fallback_event_name = $event_config->{fallback_event} // '';
@@ -28404,10 +28370,11 @@ sub determine_seasonal_analysis_path {
             print STDERR "  Φ Seasonal Analysis [Event selection]: fallback event '$fallback_event_name' selected\n";
             return $fallback_event_name;
         } else {
-            # Automatic bootstrap: history-dependent models proceed with baseline-only forecast
-            # This is not an error condition - it's the expected first-run behaviour for new events
-            print STDERR "  [INFO] Bootstrap run: proceeding with baseline-only forecast (multiplier = 1.0)\n";
-            print STDERR "         Subsequent runs will use accumulated historical multipliers.\n";
+            # No fallback: the models go on with what was measured. With nothing measured there is only the ordinary
+            # baseline, which says nothing of the event: the first runs of a new event, before its history exists.
+            print STDERR $history_count
+                ? "  [INFO] No fallback event: proceeding with the $history_count $period_label in history\n"
+                : "  [INFO] No fallback event: only the ordinary baseline can be estimated (multiplier = 1.0)\n";
 
             # Signal bootstrap state via internal flag (checked by calculate_multiplicative_forecast)
             $event_config->{_bootstrap_active} = 1;
@@ -28415,6 +28382,30 @@ sub determine_seasonal_analysis_path {
             return $event_name;
         }
     }
+}
+
+# ==============================================================================
+# SUBROUTINE: _measured_event_months
+# PURPOSE:    The months in which history holds a measured occurrence of an event: results the history generator
+#             wrote, with a value for at least one LPAR and profile. A month that holds only a stored forecast of the
+#             event is left out: a forecast is no measurement. Pure.
+# ARGS:       $unified_history (hash ref), $event_name (string), $last_month (YYYY-MM: later months are not read).
+# RETURNS:    The months (YYYY-MM), in order.
+# ==============================================================================
+sub _measured_event_months
+{
+    my ($unified_history, $event_name, $last_month) = @_;
+    my @measured;
+    foreach my $month (sort grep { /^\d{4}-\d{2}$/ } keys %{ $unified_history // {} })
+    {
+        next if (defined $last_month && $month gt $last_month);
+        my $snapshot = _safe_dig($unified_history, $month, 'SeasonalEventSnapshots', $event_name);
+        next unless ((_snapshot_observations_usable($snapshot))[0]);
+        my $results = $snapshot->{results};
+        push @measured, $month if ((ref($results->{OccurrencePeaks}) eq 'ARRAY' && @{ $results->{OccurrencePeaks} })
+            || grep { ref($_) eq 'HASH' && %$_ } map { values %{ (ref($results->{$_}) eq 'HASH') ? $results->{$_} : {} } } qw(HistoricPeak PeakValue));
+    }
+    return @measured;
 }
 
 # ==============================================================================
