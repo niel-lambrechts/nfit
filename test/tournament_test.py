@@ -99,7 +99,9 @@ def perl(origin, semantics=V2, names=None, basis=None, profiles='flags-1:p1', ex
         meta['forecast_target_basis'] = basis
     if semantics:
         meta['semantics'] = dict(semantics)
-    return dict({'_meta': meta}, **{vm: {'forecast': dict(f)} for vm, f in lpars.items()})
+    # As the current nfit-profile writes it: each figure with the statement that measured occurrences support it.
+    return dict({'_meta': meta}, **{vm: {'forecast': dict(f), 'components': {p: {'event_evidence': 1, 'measured_occurrences': 3} for p in f}}
+                                    for vm, f in lpars.items()})
 
 
 def occurrence(start, end, values, clipped=None, stamped=True, form='occurrence'):
@@ -245,6 +247,50 @@ class ParticipationTests(unittest.TestCase):
         self.assertEqual(reasons.get('holt', {}), {})                             # withheld before any pair was read: the model's reason applies
         self.assertEqual(reasons['predictive_peak'], {})                          # every pair admitted
         self.assertNotIn('pairReasons', t)
+
+    def test_a_figure_without_event_evidence_is_neither_scored_nor_selected_and_the_others_stay(self):
+        # 27 December 2026. vmA rests on measured occurrences, vmB on the ordinary baseline: as the current writer states
+        # it, and as an earlier one left it, where only the traces of a measured occurrence tell (zone2_decoder_test).
+        ahead = dict(names='2026-10-02', basis=AHEAD)
+        level = {'seasonal_multiplier': 1.0}
+        forms = {
+            ('predictive_peak', 'current'): ({'predicted_peak': 1.9, 'event_evidence': 1}, None, {'event_evidence': 0}),
+            ('predictive_peak', 'earlier'): ({'predicted_peak': 1.9}, None, None),
+            ('multiplicative_seasonal', 'current'): (dict(level, event_evidence=1), {'observations': {'raw': 3}}, dict(level, event_evidence=0)),
+            ('multiplicative_seasonal', 'earlier'): (level, {'observations': {'raw': 3}}, level)}
+        for (model, writer), (supported, capacity, without) in forms.items():
+            rec = perl('2026-09-12', vmA={P1: 1.9}, vmB={P1: 1.1}, **ahead)
+            rec['vmA']['components'] = {P1: supported}
+            if capacity:
+                rec['vmA']['peakCapacity'] = {P1: capacity}
+            if without is None:
+                rec['vmB'].pop('components')
+            else:
+                rec['vmB']['components'] = {P1: without}
+            why = T['ZONE2_NO_EVIDENCE'] if writer == 'current' else T['ZONE2_UNVERIFIED']
+            records = self.raw['2026-09']['SeasonalEventSnapshots']['ev']['ModelForecasts']
+            records.clear()
+            records[model] = rec
+            reasons = {}
+            scored = T['tournament_candidates'](self.raw, '2026-09', 'ad', 'ev', pair_reasons=reasons)
+            pool = T['tournament_live_pool'](self.raw, 'ad', 'ev')
+            self.assertEqual(scored['admitted'][model], {'vmA': {P1: 1.9}}, (model, writer))
+            self.assertEqual(reasons[model], {('vmB', P1): why})
+            for table in (scored, pool):
+                row = table['models'][model]
+                self.assertEqual((row['status'], row['pairs'], row['pairsWithheld']), ('participates', 1, {why: 1}), (model, writer))
+            self.assertIn('1 pair(s) withheld: %s' % why, T['format_tournament_participation']([scored]))
+            self.assertIn('1 pair(s) withheld: %s' % why, T['format_tournament_live_pool'](pool))
+            self.assertEqual(pool['pool']['vmA'][P1][model], 1.9)
+            self.assertNotIn('vmB', pool['pool'])                                    # no other candidate of its own: nothing to select
+            self.assertIn('event_multiplier', pool['pool']['vmA'][P1])               # and the independent candidates are as before
+            # Alone in the record, it leaves the model without a candidate, for that reason.
+            rec.pop('vmA')
+            reasons = {}
+            scored = T['tournament_candidates'](self.raw, '2026-09', 'ad', 'ev', pair_reasons=reasons)
+            self.assertEqual((scored['models'][model]['status'], scored['models'][model]['reason']), ('withheld', why))
+            self.assertEqual(reasons[model], {('vmB', P1): why})
+            self.assertEqual(T['tournament_live_pool'](self.raw, 'ad', 'ev')['models'][model]['reason'], why)
 
     def test_records_of_a_second_event_compete_only_on_the_same_definitions(self):
         snaps = self.raw['2026-09']['SeasonalEventSnapshots']

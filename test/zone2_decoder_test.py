@@ -84,7 +84,7 @@ def record(semantics=V2, **lpars):
 LPAR = {'forecast': {'G3-95W15': 1.5, 'G2-98W10': '1.75', 'O1-99W5': None, 'bad': 'n/a'},
         'sized': {'G3-95W15': 2.0, 'P-99W1': 2.4},
         'baseline': {'G3-95W15': 1.2},
-        'components': {'G3-95W15': {'seasonal_multiplier': 1.25}},
+        'components': {'G3-95W15': {'seasonal_multiplier': 1.25, 'event_evidence': 1}, 'G2-98W10': {'event_evidence': 1}},
         'observed': {'G3-95W15': 1.4},
         'peakCapacity': {'G3-95W15': {'value': 2.9, 'source': 'occurrence_peaks', 'observations': {'raw': 3}},
                          'G2-98W10': {'unavailable': 'mixed occurrence and legacy observations', 'observations': {'raw': 1, 'legacy': 1}}}}
@@ -112,19 +112,19 @@ class Zone2DecoderTests(unittest.TestCase):
             self.assertFalse(eligible, expected)
             self.assertIn(expected.strip(), reason)
             if isinstance(rec, dict):
-                self.assertEqual(D['zone2_record_forecasts'](rec), {}, expected)                 # nothing is read from it
-                self.assertIsNone(D['zone2_forecast_value'](rec, 'vmA', 'G3-95W15'), expected)
+                self.assertEqual(D['zone2_record_forecasts'](rec, 'predictive_peak'), {}, expected)                 # nothing is read from it
+                self.assertIsNone(D['zone2_forecast_value'](rec, 'predictive_peak', 'vmA', 'G3-95W15'), expected)
 
     # -- 2. what is read ------------------------------------------------------------------
     def test_the_forecast_block_is_read_and_no_other_quantity(self):
         rec = record(vmA=LPAR, vmB={'sized': {'G3-95W15': 9.0}}, vmC='text')
-        self.assertEqual(D['zone2_record_forecasts'](rec), {'vmA': {'G3-95W15': 1.5, 'G2-98W10': 1.75}})
-        self.assertEqual(D['zone2_forecast_value'](rec, 'vmA', 'G3-95W15'), 1.5)
-        self.assertIsNone(D['zone2_forecast_value'](rec, 'vmA', 'P-99W1'))                       # only sized: no forecast
-        self.assertIsNone(D['zone2_forecast_value'](rec, 'vmB', 'G3-95W15'))
-        self.assertIsNone(D['zone2_forecast_value'](rec, '_meta', 'semantics'))
+        self.assertEqual(D['zone2_record_forecasts'](rec, 'predictive_peak'), {'vmA': {'G3-95W15': 1.5, 'G2-98W10': 1.75}})
+        self.assertEqual(D['zone2_forecast_value'](rec, 'predictive_peak', 'vmA', 'G3-95W15'), 1.5)
+        self.assertIsNone(D['zone2_forecast_value'](rec, 'predictive_peak', 'vmA', 'P-99W1'))                       # only sized: no forecast
+        self.assertIsNone(D['zone2_forecast_value'](rec, 'predictive_peak', 'vmB', 'G3-95W15'))
+        self.assertIsNone(D['zone2_forecast_value'](rec, 'predictive_peak', '_meta', 'semantics'))
         for name in D['ZONE2_NOT_PROFILES']:                                                     # a block name is never a profile
-            self.assertIsNone(D['zone2_forecast_value'](rec, 'vmA', name), name)
+            self.assertIsNone(D['zone2_forecast_value'](rec, 'predictive_peak', 'vmA', name), name)
         # The peak-capacity estimate has its own accessor and its own shape.
         self.assertEqual(D['zone2_peak_capacity'](rec, 'vmA', 'G3-95W15')['value'], 2.9)
         self.assertNotIn('value', D['zone2_peak_capacity'](rec, 'vmA', 'G2-98W10'))
@@ -205,19 +205,69 @@ class Zone2DecoderTests(unittest.TestCase):
 @unittest.skipUnless(D, 'nfit-forecast source unavailable')
 class EventEvidenceTests(unittest.TestCase):
 
-    # -- a figure no measured occurrence supports is no forecast (27 December 2026) -------------------
-    def test_a_figure_without_event_evidence_is_not_read_as_a_forecast(self):
-        stated = lambda evidence: {'seasonal_multiplier': 1.4 if evidence else 1.0, 'event_evidence': evidence, 'measured_occurrences': 2 * evidence}
-        record = {'_meta': {'semantics': {'version': 2, 'forecast': 'profile-demand'}},
-                  'app1': {'forecast': {'G3-95W15': 2.0, 'O3-95W15': 1.0}, 'components': {'G3-95W15': stated(1), 'O3-95W15': stated(0)}},
-                  'app2': {'forecast': {'G3-95W15': 0.9}, 'components': {'G3-95W15': stated(0)}},
-                  # From before the statement: a multiplier of exactly 1 is that of a run that found no occurrence.
-                  'app3': {'forecast': {'G3-95W15': 0.9, 'O3-95W15': 0.9}, 'components': {'G3-95W15': {'seasonal_multiplier': 1.0},
-                                                                                           'O3-95W15': {'seasonal_multiplier': 1.0002}}},
-                  'app4': {'forecast': {'G3-95W15': 0.7}}}                           # states nothing: read as it is
-        self.assertEqual(D['zone2_record_forecasts'](record), {'app1': {'G3-95W15': 2.0}, 'app3': {'O3-95W15': 0.9}, 'app4': {'G3-95W15': 0.7}})
-        value = lambda vm, profile: D['zone2_forecast_value'](record, vm, profile)
-        self.assertEqual((value('app1', 'G3-95W15'), value('app1', 'O3-95W15'), value('app2', 'G3-95W15'), value('app3', 'G3-95W15')), (2.0, None, None, None))
+    # -- a figure measured occurrences are not shown to support is no forecast (27 December 2026) ------
+    MULTIPLICATIVE, PREDICTIVE = 'multiplicative_seasonal', 'predictive_peak'
+    CAPACITY = {'value': 1.0, 'source': 'occurrence_peaks', 'observations': {'raw': 3}}
+
+    def left_out(self, model, components=None, capacity=None, scope=None):
+        """Why one figure is left out, or None: a record with one LPAR and profile."""
+        block = {'forecast': {'G3-95W15': 1.0}, 'baseline': {'G3-95W15': 1.0}}
+        if components is not None:
+            block['components'] = {'G3-95W15': components}
+        if capacity is not None:
+            block['peakCapacity'] = {'G3-95W15': capacity}
+        rec = record(dict(V2, forecastScope=scope) if scope else V2, vmA=block)
+        reason = D['zone2_pair_left_out'](rec, model, 'vmA', 'G3-95W15')
+        # Every reader answers alike.
+        self.assertEqual(D['zone2_forecast_value'](rec, model, 'vmA', 'G3-95W15'), None if reason else 1.0)
+        self.assertEqual(D['zone2_record_forecasts'](rec, model), {} if reason else {'vmA': {'G3-95W15': 1.0}})
+        self.assertEqual(D['zone2_eligible_forecasts']({model: rec})[model], {} if reason else {'vmA': {'G3-95W15': 1.0}})
+        self.assertEqual(D['zone2_record_left_out'](rec, model), {('vmA', 'G3-95W15'): reason} if reason else {})
+        return reason
+
+    def test_the_statement_of_the_record_decides_where_there_is_one(self):
+        for model in (self.MULTIPLICATIVE, self.PREDICTIVE):
+            for multiplier in (1.0, 1.4):                                                        # the ratio of a level workload is 1
+                self.assertIsNone(self.left_out(model, {'seasonal_multiplier': multiplier, 'event_evidence': 1, 'measured_occurrences': 3}))
+            self.assertEqual(self.left_out(model, {'event_evidence': 0, 'measured_occurrences': 3}, self.CAPACITY), D['ZONE2_NO_EVIDENCE'])
+
+    def test_an_older_multiplicative_figure_needs_a_sign_of_a_measured_occurrence(self):
+        m, unverified = self.MULTIPLICATIVE, D['ZONE2_UNVERIFIED']
+        self.assertIsNone(self.left_out(m, {'seasonal_multiplier': 1.0002}))
+        self.assertIsNone(self.left_out(m, {'seasonal_multiplier': 1.0}, self.CAPACITY))                    # measured, and level
+        self.assertIsNone(self.left_out(m, {'seasonal_multiplier': 1}, {'unavailable': 'mixed occurrence and legacy observations',
+                                                                        'observations': {'raw': 1, 'legacy': 1}}))
+        self.assertIsNone(self.left_out(m, {'seasonal_multiplier': 1.0}, {'value': 1.5, 'source': 'occurrence_peaks'}))   # before the counts were kept
+        self.assertIsNone(self.left_out(m, {'seasonal_multiplier': 1.0, 'combination': {'outcome': 'B'}}))
+        self.assertEqual(self.left_out(m, {'seasonal_multiplier': 1.0}), unverified)
+        self.assertEqual(self.left_out(m, {'seasonal_multiplier': 1.0}, {'unavailable': 'no stored occurrence', 'observations': {}}), unverified)
+        self.assertEqual(self.left_out(m), unverified)
+        self.assertIn('run nfit-profile --seasonal', unverified)                                   # and how to settle it
+
+    def test_an_older_predictive_figure_needs_its_projection(self):
+        p, unverified = self.PREDICTIVE, D['ZONE2_UNVERIFIED']
+        self.assertIsNone(self.left_out(p, {'predicted_peak': 1.0, 'final_source': 'TrueBaseline'}))
+        for components in (None, {}, {'predicted_peak': None, 'predicted_residual': 0.1}):
+            self.assertEqual(self.left_out(p, components), unverified)
+
+    def test_an_older_aggregate_is_read_only_where_no_occurrence_can_have_lacked_evidence(self):
+        scope, unverified = 'median of 4 occurrences', D['ZONE2_UNVERIFIED']
+        read = lambda low, high, multiplier: self.left_out(self.MULTIPLICATIVE, {'seasonal_multiplier': multiplier,
+                                                           'synthesis': {'min_observed': low, 'max_observed': high}}, self.CAPACITY, scope)
+        self.assertIsNone(read(1.2, 1.6, 1.4))
+        self.assertIsNone(read(0.7, 0.9, 0.8))
+        self.assertIsNone(read(1.0, 1.0, 1.0))
+        self.assertEqual(read(1.0, 5.6, 5.5), unverified)                                          # one may be a run without evidence
+        self.assertEqual(read(0.8, 5.6, 1.4), unverified)
+        self.assertEqual(self.left_out(self.MULTIPLICATIVE, {'seasonal_multiplier': 1.4}, self.CAPACITY, scope), unverified)
+
+    def test_each_pair_is_judged_by_itself_and_other_models_are_not(self):
+        rec = record(vmA={'forecast': {'G3-95W15': 1.0, 'O3-95W15': 1.3}, 'components': {'G3-95W15': {'seasonal_multiplier': 1.0},
+                                                                                         'O3-95W15': {'seasonal_multiplier': 1.3}}},
+                     vmB={'forecast': {'G3-95W15': 1.0}, 'components': {'G3-95W15': {'seasonal_multiplier': 1.0}}, 'peakCapacity': {'G3-95W15': self.CAPACITY}})
+        self.assertEqual(D['zone2_record_forecasts'](rec, self.MULTIPLICATIVE), {'vmA': {'O3-95W15': 1.3}, 'vmB': {'G3-95W15': 1.0}})
+        self.assertEqual(list(D['zone2_record_left_out'](rec, self.MULTIPLICATIVE)), [('vmA', 'G3-95W15')])
+        self.assertIsNone(self.left_out('recency_decay'))                                          # its evidence is the staged data
 
 
 @unittest.skipUnless(D and M.perl_ready(), 'nfit-forecast source or perl with JSON unavailable')
@@ -245,7 +295,7 @@ class WrittenRecordTests(unittest.TestCase):
             if not supported:
                 self.assertEqual(decoded, {})                                       # kept in the record, read as no forecast
                 self.assertTrue(all(found[model][vm]['forecast'] for vm in lpars))
-                self.assertTrue(all(D['zone2_forecast_value'](found[model], vm, p) is None for vm in lpars for p in found[model][vm]['forecast']))
+                self.assertTrue(all(D['zone2_forecast_value'](found[model], model, vm, p) is None for vm in lpars for p in found[model][vm]['forecast']))
                 continue
             for vm in lpars:
                 written = found[model][vm]['forecast']
