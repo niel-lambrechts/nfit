@@ -9,6 +9,7 @@
 #              1. weekly and daily events, which history does not measure, and a
 #                 new event before its history exists: withheld, in the CSV, the
 #                 capacity plan, the rationale, the log and the saved decision;
+#                 a repeat that finds nothing changed says it again in the log;
 #              2. forecasts stored earlier are no evidence, also those of a build
 #                 that did not say so: they are made again and withheld;
 #              3. one LPAR without evidence, the other keeps its plan;
@@ -130,7 +131,8 @@ class EventNoEvidenceTests(unittest.TestCase):
             one = fresh()
             configure(one, schedule, extra)
             one.measure()
-            return seasonal(one), seasonal(one, '--seasonal-scope', 'all', '--force'), stored(one, '2026-02')
+            return (seasonal(one), seasonal(one, '--seasonal-scope', 'all', '--force'), stored(one, '2026-02'),
+                    seasonal(one, '--seasonal-scope', 'all'))                               # the last: a repeat, nothing changed
 
         def fallback(model, measured=True):
             one = fresh()
@@ -222,6 +224,7 @@ class EventNoEvidenceTests(unittest.TestCase):
             for lpar in LPARS:
                 self.assert_withheld(new['earlier build'], event, '2026-03', lpar, f'{event} has no usable measured occurrence on ')
         self.assertEqual([k for k in new['repeat'] if isinstance(k, tuple)], [])
+        self.assertNotIn('still withheld', new['repeat']['log'])                              # said for the event as a whole
 
     def test_measured_the_event_gets_the_plan_of_a_history_that_had_it_from_the_start(self):
         new, clean_runs = self.need('new', 'clean')
@@ -237,6 +240,22 @@ class EventNoEvidenceTests(unittest.TestCase):
         for lpar in LPARS:
             self.assert_withheld(clean[1], 'trend', '2026-01', lpar, r'trend has 1 measured occurrence on [OG]3-95W15; its forecast needs 2\. ')
             self.assert_planned(clean[1], 'sale', '2026-01', lpar)                       # one is enough for a multiplier
+
+    def test_a_repeat_says_again_what_the_stored_results_withhold(self):
+        clean, one_lpar = self.need('clean', 'one_lpar')
+        for runs in (clean, one_lpar):
+            self.assertEqual([k for k in runs[3] if isinstance(k, tuple)], [])                # unchanged: no report is written
+            self.assertEqual(runs[3]['log'].count('unchanged since last analysis'), 6)
+        still = lambda run: [line.strip() for line in run['log'].splitlines() if 'still withheld' in line]
+        # January's trend has one occurrence of the two it needs; the other months and the other event have their evidence.
+        found = still(clean[3])
+        self.assertEqual(len(found), 1, found)
+        self.assertRegex(found[0], r'^\[WARN\] SYNS001: 2026-01: still withheld for 2 LPARs: trend has 1 measured occurrence on [OG]3-95W15; its forecast needs 2$')
+        # One of the two LPARs: counted, not named.
+        found = still(one_lpar[3])
+        self.assertEqual(sum('still withheld for 1 LPAR: sale has no occurrence on' in line for line in found), 3, found)
+        self.assertEqual(sum('still withheld for 1 LPAR: trend has no usable measured occurrence on' in line for line in found), 3, found)
+        self.assertNotIn('app2', ' '.join(found))
 
     def test_one_lpar_without_evidence_leaves_the_other_its_plan(self):
         one_lpar, clean_runs = self.need('one_lpar', 'clean')
@@ -276,7 +295,7 @@ class EventNoEvidenceTests(unittest.TestCase):
                 self.assertTrue(own['Target EC'] and own['Action'])
 
     def test_several_dates_in_a_month_plan_for_the_next_one_after_the_data(self):
-        (latest, everything, february), clean = self.need('several', 'clean')
+        (latest, everything, february, _), clean = self.need('several', 'clean')
         for event in MODELS:
             for run, months in ((latest, ('2026-03',)), (everything, MONTHS)):
                 for month in months:
