@@ -65,6 +65,16 @@ class ObservedHistoryTests(unittest.TestCase):
         self.assertEqual((meta['last_trained_occurrence_end'], meta['forecast_target_start'], meta['forecast_target_date']),
                          ('2026-08-01', '2026-09-01', '2026-09-01'))
         self.assertEqual(meta['forecast_target_basis'], 'next occurrence after the last occurrence trained on')
+        # An occurrence the data covers is not ahead: there is no capacity plan for it, and the report says what to measure.
+        output = os.path.join(self.as_of[None].root, 'output')
+        self.assertEqual([p for p in os.listdir(output) if '.capacity-plan.' in p and 'recency' in p], [])
+        logs = ''
+        for name in os.listdir(output):
+            if name.endswith('.log'):
+                with open(os.path.join(output, name)) as fh:
+                    logs += ' '.join(fh.read().split())
+        self.assertIn('Not produced: the forecast is for the occurrence starting 2026-09-01, which the data already covers and history has '
+                      'not measured: measure 2026-09 first.', logs)
         # The multiplier is applied to the baseline as of the end of the data: the occurrence after it.
         meta = records['multiplicative_seasonal']['_meta']
         self.assertEqual((meta['forecast_target_start'], meta['forecast_target_date'], meta['forecast_target_basis']),

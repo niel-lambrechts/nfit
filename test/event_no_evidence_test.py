@@ -14,7 +14,9 @@
 #              3. one LPAR without evidence, the other keeps its plan;
 #              4. a measured fallback event is used, an unmeasured one is not;
 #              5. measured, the plan is that of a history that had the event from
-#                 the start.
+#                 the start;
+#              6. several dates in a month: the plan names the next occurrence
+#                 after the data of its run, for the latest and for all months.
 # USAGE    : python3 test/event_no_evidence_test.py
 # ==============================================================================
 import csv
@@ -25,11 +27,12 @@ import shutil
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from event_date_changes_test import MODELS, Site, perl_ready
 
 ONE_A_MONTH = 'dates = 2026-01-28, 2026-02-25, 2026-03-25, 2026-04-29\nduration_days = 1\n'
+WEDNESDAYS = 'dates = %s\nduration_days = 1\n' % ', '.join(str(date(2026, 1, 7) + timedelta(7 * week)) for week in range(21))
 WEEKLY = 'period = weekly\nday_of_week = wed\nduration_days = 1\n'
 DAILY = 'period = daily\n'
 EXCLUDED = 'exclude_dates = %s\n' % ', '.join(f'app2:{day}:{day}' for day in ('2026-01-28', '2026-02-25', '2026-03-25'))
@@ -127,7 +130,7 @@ class EventNoEvidenceTests(unittest.TestCase):
             one = fresh()
             configure(one, schedule, extra)
             one.measure()
-            return seasonal(one), seasonal(one, '--seasonal-scope', 'all', '--force')
+            return seasonal(one), seasonal(one, '--seasonal-scope', 'all', '--force'), stored(one, '2026-02')
 
         def fallback(model, measured=True):
             one = fresh()
@@ -140,7 +143,7 @@ class EventNoEvidenceTests(unittest.TestCase):
         # Each scenario is run once, when a test first asks for it: together where every test runs, alone for a single one.
         cls.pool, cls.jobs = ThreadPoolExecutor(4), {}
         cls.scenarios = {'weekly': (recurring, WEEKLY), 'daily': (recurring, DAILY), 'new': (new_event,), 'clean': (listed, ONE_A_MONTH),
-                         'one_lpar': (listed, ONE_A_MONTH, EXCLUDED),
+                         'several': (listed, WEDNESDAYS), 'one_lpar': (listed, ONE_A_MONTH, EXCLUDED),
                          'with_fallback': (fallback, 'multiplicative_seasonal'),
                          'fallback_unmeasured': (fallback, 'multiplicative_seasonal', False), 'fallback_recency': (fallback, 'recency_decay')}
 
@@ -271,6 +274,23 @@ class EventNoEvidenceTests(unittest.TestCase):
                 own = run['base', '2026-03', 'row'][lpar]
                 self.assertEqual(own['Flags'], '')
                 self.assertTrue(own['Target EC'] and own['Action'])
+
+    def test_several_dates_in_a_month_plan_for_the_next_one_after_the_data(self):
+        (latest, everything, february), clean = self.need('several', 'clean')
+        for event in MODELS:
+            for run, months in ((latest, ('2026-03',)), (everything, MONTHS)):
+                for month in months:
+                    following = {'2026-01': '2026-02-04', '2026-02': '2026-03-04', '2026-03': '2026-04-01'}[month]
+                    line = run[event, month, 'capacity-plan']['app1']
+                    self.assertEqual((line['Occurrence Start'], line['Occurrence End'], line['Required By']), (following, following, f'{following} 00:00'))
+        # The record of February's run: trained on what had been measured by its end, for the occurrence that was next then.
+        meta = february['2026-02']['SeasonalEventSnapshots']['trend']['ModelForecasts']['predictive_peak']['_meta']
+        self.assertEqual((meta['last_trained_occurrence_end'], meta['AnalysisContext']['analysis_end'][:10], meta['forecast_target_start']),
+                         ('2026-02-04', '2026-02-25', '2026-03-04'))
+        # One occurrence a month: the next month's, as before.
+        for run, month, following in ((clean[0], '2026-03', '2026-04-29'), (clean[1], '2026-02', '2026-03-25')):
+            for event in MODELS:
+                self.assertEqual(run[event, month, 'capacity-plan']['app1']['Occurrence Start'], following)
 
 
 if __name__ == '__main__':
