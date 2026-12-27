@@ -51,6 +51,7 @@ class EventWindowViosTests(unittest.TestCase):
         with open(os.path.join(root, 'etc', 'nfit.seasonality.cfg'), 'w') as fh:
             fh.write(E.EVENT % ('predictive_peak', '2026-09-01:2026-09-01', 1, 1, 1))
         cls.fixture.run_profile(root, '--update-history', '--min-history-days', '1', '--pool-history', '--force')
+        E.measured_before(root, peak=1.0)                          # a recommendation needs measured occurrences of the event
         cls.fixture.run_profile(root, '--apply-seasonality', 'ev')
         with open([p for p in glob.glob(os.path.join(root, 'output', '*.ev.*.csv')) if '.capacity-plan.' not in p][0]) as fh:
             rows = {row['VM']: row for row in csv.DictReader(fh)}

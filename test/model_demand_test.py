@@ -37,6 +37,7 @@ MARKER = {'version': 2, 'forecast': 'profile-demand', 'sized': 'sized-result', '
 PROFILE = 'G3-95W15'
 LPARS = ('vmA', 'vmB', 'vmS')
 DATES = '2026-08-01:2026-08-01, 2026-09-01:2026-09-01, 2026-09-12:2026-09-12'
+PREDICTIVE = {'prior': True, 'peak': 1.0}                                    # two level past occurrences: a trend needs two
 MULTIPLICATIVE = {'days': 12, 'baseline': 8, 'prior': True, 'peak': 1.2}       # past occurrences 20% above their baseline
 
 
@@ -50,7 +51,7 @@ class ModelDemandTests(unittest.TestCase):
         cls.harness.fixture.roots = []
         cls.scratch = tempfile.mkdtemp(prefix='model-demand-')
         cls.runs = {}
-        for model, kw, when in (('predictive_peak', {}, '2026-09-01:2026-09-01'), ('recency_decay', {}, '2026-09-01:2026-09-01'),
+        for model, kw, when in (('predictive_peak', PREDICTIVE, '2026-08-01:2026-08-01, 2026-09-01:2026-09-01'), ('recency_decay', {}, '2026-09-01:2026-09-01'),
                                 ('multiplicative_seasonal', MULTIPLICATIVE, DATES)):
             for name, flags in (('protected', []), ('unprotected', ['--no-cut-protection']),
                                 ('engineInput', ['--no-cut-protection', '--research-engine-seasonal-input'])):

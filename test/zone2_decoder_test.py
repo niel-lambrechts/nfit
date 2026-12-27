@@ -202,6 +202,24 @@ class Zone2DecoderTests(unittest.TestCase):
         compile(SOURCE, FORECAST, 'exec')
 
 
+@unittest.skipUnless(D, 'nfit-forecast source unavailable')
+class EventEvidenceTests(unittest.TestCase):
+
+    # -- a figure no measured occurrence supports is no forecast (27 December 2026) -------------------
+    def test_a_figure_without_event_evidence_is_not_read_as_a_forecast(self):
+        stated = lambda evidence: {'seasonal_multiplier': 1.4 if evidence else 1.0, 'event_evidence': evidence, 'measured_occurrences': 2 * evidence}
+        record = {'_meta': {'semantics': {'version': 2, 'forecast': 'profile-demand'}},
+                  'app1': {'forecast': {'G3-95W15': 2.0, 'O3-95W15': 1.0}, 'components': {'G3-95W15': stated(1), 'O3-95W15': stated(0)}},
+                  'app2': {'forecast': {'G3-95W15': 0.9}, 'components': {'G3-95W15': stated(0)}},
+                  # From before the statement: a multiplier of exactly 1 is that of a run that found no occurrence.
+                  'app3': {'forecast': {'G3-95W15': 0.9, 'O3-95W15': 0.9}, 'components': {'G3-95W15': {'seasonal_multiplier': 1.0},
+                                                                                           'O3-95W15': {'seasonal_multiplier': 1.0002}}},
+                  'app4': {'forecast': {'G3-95W15': 0.7}}}                           # states nothing: read as it is
+        self.assertEqual(D['zone2_record_forecasts'](record), {'app1': {'G3-95W15': 2.0}, 'app3': {'O3-95W15': 0.9}, 'app4': {'G3-95W15': 0.7}})
+        value = lambda vm, profile: D['zone2_forecast_value'](record, vm, profile)
+        self.assertEqual((value('app1', 'G3-95W15'), value('app1', 'O3-95W15'), value('app2', 'G3-95W15'), value('app3', 'G3-95W15')), (2.0, None, None, None))
+
+
 @unittest.skipUnless(D and M.perl_ready(), 'nfit-forecast source or perl with JSON unavailable')
 class WrittenRecordTests(unittest.TestCase):
 
@@ -211,8 +229,9 @@ class WrittenRecordTests(unittest.TestCase):
         harness.fixture = M.MemberExposureTests
         harness.fixture.roots = []
         self.addCleanup(harness.fixture.tearDownClass)
-        for model in ('predictive_peak', 'recency_decay'):
-            harness.seasonal('2026-09-01:2026-09-01', history=True, model=model)
+        # The last run has one occurrence measured, and a trend needs two: its figures are ordinary baselines.
+        for model, supported in (('predictive_peak', True), ('recency_decay', True), ('predictive_peak', False)):
+            harness.seasonal('2026-09-01:2026-09-01', history=True, model=model, prior=(supported and model == 'predictive_peak'))
             found = None
             for path in sorted(glob.glob(os.path.join(harness.fixture.roots[-1], 'history', M.SERIAL, 'nfit.hist.*.json'))):
                 with open(path) as fh:
@@ -223,6 +242,11 @@ class WrittenRecordTests(unittest.TestCase):
             decoded = D['zone2_eligible_forecasts'](found)[model]
             lpars = [vm for vm in found[model] if not vm.startswith('_')]
             self.assertGreaterEqual(len(lpars), 3)
+            if not supported:
+                self.assertEqual(decoded, {})                                       # kept in the record, read as no forecast
+                self.assertTrue(all(found[model][vm]['forecast'] for vm in lpars))
+                self.assertTrue(all(D['zone2_forecast_value'](found[model], vm, p) is None for vm in lpars for p in found[model][vm]['forecast']))
+                continue
             for vm in lpars:
                 written = found[model][vm]['forecast']
                 self.assertEqual(decoded[vm], {k: float(v) for k, v in written.items()}, (model, vm))

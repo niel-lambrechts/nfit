@@ -65,14 +65,15 @@ class HistoryIntegrationCheckTests(unittest.TestCase):
         history = os.path.join(work, 'case', 'history', M.SERIAL, 'nfit.hist.%s.json' % M.MONTH)
         with open(history, 'rb') as fh:
             kept = fh.read()
+        # Recency decay: a model that needs no measured occurrence of the event, which this history does not hold.
         cfg = os.path.join(scratch, 'seasonality.cfg')
         with open(cfg, 'w') as fh:
             fh.write('[Global]\nmin_history_days = 1\nseasonal_lookback_days = 1\n'
-                     '[ev]\nmodel = predictive_peak\npriority = 10\ndates = 2026-09-01:2026-09-01\nbaseline_period_days = 1\nmin_historical_peaks = 1\n')
+                     '[ev]\nmodel = recency_decay\npriority = 10\ndates = 2026-09-01:2026-09-01\nbaseline_period_days = 1\nmin_historical_peaks = 1\n')
         tool = [sys.executable, os.path.join(REPO, 'dev', 'seasonal-protection-compare'), '--work', work, '--out', out, '--seasonality', cfg]
         listing = subprocess.run(tool, capture_output=True, text=True, timeout=60)
         self.assertEqual(listing.returncode, 2)
-        self.assertRegex(listing.stdout, r'ev\s+predictive_peak')
+        self.assertRegex(listing.stdout, r'ev\s+recency_decay')
         run = subprocess.run(tool + ['--event', 'ev'], capture_output=True, text=True, timeout=160)
         self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[-1500:])
         with open(os.path.join(out, 'seasonal-protection-ev.json')) as fh:

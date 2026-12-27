@@ -105,6 +105,25 @@ class CapacityPlanTests(unittest.TestCase):
         cls.b = cls.run_event('ad')
         cls.normal_after = cls.digest(normal_dir)
 
+        # C: the same selection, but no measured value of the event for vmB in history: a selected forecast needs one too.
+        kept = {}
+        for path in glob.glob(os.path.join(cls.folder, 'nfit.hist.*.json')):
+            with open(path) as fh:
+                kept[path] = fh.read()
+            data = json.loads(kept[path])
+            for month in data.values():
+                results = ((month.get('SeasonalEventSnapshots') or {}).get('ev') or {}).get('results') or {}
+                for name in ('HistoricPeak', 'PeakValue', 'HistoricBaseline'):
+                    (results.get(name) or {}).pop('vmB', None)
+                if 'OccurrencePeaks' in results:
+                    results['OccurrencePeaks'] = [entry for entry in results['OccurrencePeaks'] if entry['vm'] != 'vmB']
+            with open(path, 'w') as fh:
+                json.dump(data, fh)
+        cls.c = cls.run_event('ad')
+        for path, text in kept.items():
+            with open(path, 'w') as fh:
+                fh.write(text)
+
     @classmethod
     def tearDownClass(cls):
         cls.fixture.tearDownClass()
@@ -196,6 +215,15 @@ class CapacityPlanTests(unittest.TestCase):
         return h.hexdigest()
 
     # -- figures ---------------------------------------------------------------------------
+    def test_a_selected_forecast_of_an_unmeasured_lpar_is_withheld_and_the_others_stand(self):
+        row, plan = self.c['rows']['vmB'], self.c['plan']['vmB']
+        self.assertEqual((row['Flags'], row['Cycle EC'], row['Target EC']), ('[EVENT_NO_EVIDENCE]', row['Current EC'], ''))
+        self.assertIn('ev has no usable measured occurrence on G3-95W15', row['Action'])
+        self.assertEqual((plan['Action'], plan['Plan EC']), ('withheld', ''))
+        for vm in ('vmA', 'vmS', 'vmX'):
+            self.assertEqual([self.c['plan'][vm][k] for k in ('Event EC', 'Event VP', 'Plan EC', 'Plan VP', 'Action')],
+                             [self.b['plan'][vm][k] for k in ('Event EC', 'Event VP', 'Plan EC', 'Plan VP', 'Action')], vm)
+
     def test_one_row_per_lpar_with_the_published_figures(self):
         for run in (self.a, self.b):
             self.assertEqual(set(run['plan']), set(run['rows']))
