@@ -226,7 +226,9 @@ class PlanLayoutTest(unittest.TestCase):
         # Without -v: a reduction with no objection, a cut with no pool competition and an LPAR with nothing observed near a
         # width are counted. What was not evaluated is never among them: it keeps its line.
         exposure, protection, width = (rp.section(self.log, t) for t in ('Entitlement Cut Exposure', 'Cut Protection', 'VP Width Evidence'))
-        self.assertIn('  No objection from the pool evidence: 3 reductions (each is listed in a verbose rationale, nfit-profile -v).', exposure)
+        # viosB is capped: the pool has no say in it, and its published figures are no reduction (its partner is larger).
+        self.assertNotIn('viosB', exposure)
+        self.assertIn('  No objection from the pool evidence: 2 reductions (each is listed in a verbose rationale, nfit-profile -v).', exposure)
         self.assertNotIn(': reduce entitlement from', exposure)
         self.assertIn('2 saw no contested minute in the period, so nothing limits them (each is listed in a verbose rationale, nfit-profile -v).', ' '.join(protection.split()))
         self.assertNotIn('no contested minute observed (', protection)
@@ -242,7 +244,7 @@ class PlanLayoutTest(unittest.TestCase):
         self.assertNotIn('    app (4 VPs', width)
         # With -v every block is written, and no figure differs.
         exposure_v, protection_v, width_v = (rp.section(self.log_v, t) for t in ('Entitlement Cut Exposure', 'Cut Protection', 'VP Width Evidence'))
-        self.assertEqual(len(re.findall(r'(?m)^  \S+: reduce entitlement from [\d.]+ to [\d.]+ processing units \(', exposure_v)), 3)
+        self.assertEqual(len(re.findall(r'(?m)^  \S+: reduce entitlement from [\d.]+ to [\d.]+ processing units \(', exposure_v)), 2)
         self.assertNotIn('each is listed in a verbose rationale', exposure_v)
         self.assertEqual(protection_v.count('no contested minute observed ('), 2)
         self.assertIn('    app (4 VPs', width_v)

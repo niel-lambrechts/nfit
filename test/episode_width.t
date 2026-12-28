@@ -22,6 +22,9 @@ close $fh;
 my $code = '';
 for my $name (qw(_episode_class _episode_class_of_population _calendar_shift_tails _calendar_operating_day _episode_new _episode_add _episode_expected _episode_result _episode_above
                  _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for _cpu_credible_limit
+                 _capped_work_tracker _capped_work_add _capped_work_result _capped_readings_above _capped_evidence_gap _capped_reduction _capped_work_record _capped_exposure_count _count_text
+                 _capped_level_text _capped_action_sentences _capped_action _ceil_to_granule _entitlement_granule _capped_work_for _capped_work_bound _capped_work_target _structural_shown_value
+                 _exposure_population_label
                  _profile_local_epoch _profile_utc_offset_at _episode_population _calendar_of_vm _profile_calendar_binding _profile_calendar _calendars_standard _calendar_build))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
@@ -29,6 +32,7 @@ for my $name (qw(_episode_class _episode_class_of_population _calendar_shift_tai
 }
 my ($rule)  = $src =~ /^(our %EPISODE_RULE = \(.*?\);)/ms or die "EPISODE_RULE not found\n";
 my ($width) = $src =~ /^(our %WIDTH_EVIDENCE_RULE = \(.*?\);)/ms or die "WIDTH_EVIDENCE_RULE not found\n";
+my ($capped_rule) = $src =~ /^(our %CAPPED_WORK_RULE = \(.*?\);)/ms or die "CAPPED_WORK_RULE not found\n";
 my ($cpu_rule) = $src =~ /^(my %CPU_LIMIT_RULE = \(.*?\);)/ms or die "CPU_LIMIT_RULE not found\n";
 
 my $harness = qq{
@@ -38,7 +42,10 @@ use Scalar::Util qw(looks_like_number);
 use JSON::PP;
 $rule
 $width
+$capped_rule
 $cpu_rule
+our (\%CAPPED_WORK, \@profiles, \$round_arg, \$roundup_arg);
+our (\$DEFAULT_ROUND_INCREMENT, \$STRUCTURAL_ENT_TOLERANCE, \$FLOAT_EPSILON) = (0.05, 0.005, 1e-9);
 our (\%EPISODE_WIDTH, \%PEAK_RECURRENCE, \$SYSTEM_CPU_CADENCE, \$DATA_CACHE_FILE, \$STATES);
 our \%P_PEAK_RULE = (version => 'p-peak-1', tier => 1, precision => 4);
 our (\$PROFILE_LOCAL_TZ, \%PROFILE_OFFSET_BY_HOUR);    # no site time zone: the staged clock (QA-1)

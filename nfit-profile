@@ -249,6 +249,18 @@ our %JOINT_CHECK_RULE = (version => 'joint-check-1', maxReadings => 5000);
 # review of 9 December). Key Terminology: Peak used for sizing (P).
 our %P_PEAK_RULE = (version => 'p-peak-2', tier => 1, precision => 4);
 our %EPISODE_RULE = (version => 'episode-width-4', minutes => 15, minutesByTier => { 1 => 5, 2 => 10, 4 => 30 }, days => 2, floorCores => 1.0, maxCadenceSeconds => 60);
+# Two protections read recurring served work, and they must stay apart (28 December 2026):
+#   VP width (uncapped LPARs, %EPISODE_RULE): the level becomes a whole VP count. A level at or below one core never
+#     needs a second VP, so readings at or below floorCores are not followed. That saves time and loses nothing there.
+#   Entitlement (capped LPARs, %CAPPED_WORK_RULE): the entitlement is the most a capped LPAR can consume. It cannot borrow
+#     what a reduction takes away, whatever the pool has free. The level is a fraction of a core, and most of these
+#     LPARs are small: floorCores must never apply, nor a rounding to whole cores or VPs. With it, a capped LPAR of one core
+#     had no protection at all.
+# Both share the episode length of the tier, the days, the current configuration state and the evidence needed. The capped
+# rule only limits a reduction: never above the installed entitlement, so it asks for no increase. Of the readings as
+# measured: no smoothing, no percentile. binsPerCore: the readings are counted in steps of the published figure (0.01),
+# so the count above any published entitlement is exact.
+our %CAPPED_WORK_RULE = (version => 'capped-work-1', floorCores => 0, binsPerCore => 100);
 our %WIDTH_EVIDENCE_RULE = (version => 'width-evidence-1', bin => 0.05, near => 0.90, reference => 0.70, minCores => 0.25, minMinutes => 30, minDays => 2,
                             shareRise => 0.10, minStateDays => 28, minCoverage => 0.90);
 # One VP of burst capacity (v10, 10 December 2026; design: ChatGPT "Configuration Alignment and One VP of Burst Capacity").
@@ -946,6 +958,9 @@ my %POOL_REDUCTION_EVIDENCE;
 my %EPISODE_WIDTH;                   # LPAR => calendar class => recurring served work of the current state (see %EPISODE_RULE)
 my %PEAK_RECURRENCE;                 # LPAR => calendar class => { result (coverage), best { operating day => level } } (P peak, %P_PEAK_RULE)
 my $episode_witness_suspended = 0;   # 1 while a profile is sized without the witness (the reference of its entitlement)
+my %CAPPED_WORK;                     # capped LPAR => what it consumed in its current state (see %CAPPED_WORK_RULE, _capped_work_result)
+my ($capped_work_sizing, $capped_work_suspended) = (0, 0);   # whether the sizing applies it; 1 while a profile is sized without it
+my $CAPPED_WORK_EVENT_KEY = '';      # for which cache and analysis end an event run gathered it
 my %WIDTH_TRACKERS;                  # LPAR => profile => evidence tracker carrying the width accumulator (uncapped and capped)
 my $WIDTH_EVIDENCE_UNAVAILABLE;      # why the evidence pass did not run for this system, where it did not
 my %JOINT_CHECK_RECORD;              # the joint check of this analysis (B7): rule, evidence per pool, results, protected-level outcomes
@@ -2693,6 +2708,17 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         print {$LOG_FH} "                     would then borrow more than the tier's share of the room above it, that cut\n";
         print {$LOG_FH} "                     is kept back and the lower target is shown as conditional: whether the pool\n";
         print {$LOG_FH} "                     can supply the borrowing is not established. A policy boundary, provisional.\n";
+        print {$LOG_FH} "                     Capped LPAR: the entitlement is the most it can use and nothing can be borrowed\n";
+        print {$LOG_FH} "                     instead, so the level protects the entitlement itself: a reduction stops at it,\n";
+        print {$LOG_FH} "                     rounded up to the entitlement increment, at any size and never above the installed\n";
+        print {$LOG_FH} "                     entitlement. The higher of the profile's hours and all hours counts.\n";
+        print {$LOG_FH} "\n";
+        print {$LOG_FH} "  Capped reduction   A reduction of a capped LPAR compared with the CPU it consumed, minute by minute,\n";
+        print {$LOG_FH} "  exposure           in its current configuration. No exposure: no minute was above the proposed\n";
+        print {$LOG_FH} "                     entitlement. Exposure: some were, too brief or on too few days for the protection\n";
+        print {$LOG_FH} "                     of recurring served work. Insufficient evidence: fewer than $WIDTH_EVIDENCE_RULE{minStateDays} days in the\n";
+        print {$LOG_FH} "                     configuration, too few readings, or readings coarser than one minute; not a clean\n";
+        print {$LOG_FH} "                     result. Spare pool capacity clears none of them: a capped LPAR cannot use it.\n";
         print {$LOG_FH} "\n";
         print {$LOG_FH} "  Low runnable       PLANNER NOTE [High PhysC / Low runnable density]: the Credible Measured\n";
         print {$LOG_FH} "                     Peak was consumed\n";
@@ -2906,6 +2932,7 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         print {$LOG_FH} "                     its primary (standby_vps) keeps the installed entitlement on those VPs.\n";
         print {$LOG_FH} "                     A figure a stated policy sets below the level (a fixed\n";
         print {$LOG_FH} "                     standby entitlement) is kept and marked [BELOW_PROTECTED_LEVEL].\n";
+        print {$LOG_FH} "                     For a capped LPAR the level is its recurring served work, whatever its pool did.\n";
         print {$LOG_FH} "\n";
         print {$LOG_FH} "  Shared processor   The shared processor capacity the frame reports (phys_cpus_pool of its\n";
         print {$LOG_FH} "  capacity           default-pool LPARs, used only when they agree). Not the frame's installed or\n";
@@ -3469,6 +3496,8 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
     # Recurring served work (see %EPISODE_RULE): gathered before sizing so that the witness is one of the lower bounds
     # of each profile's VP target. Standard runs only; an event window is sized on its own demand.
     %EPISODE_WIDTH = ();
+    %CAPPED_WORK = ();
+    ($capped_work_sizing, $CAPPED_WORK_EVENT_KEY) = ($apply_seasonality_event ? 0 : 1, '');
     if (!$apply_seasonality_event && $effective_start_date_obj && $effective_end_date_obj)
     {
         _step('Recurring served work');
@@ -3480,6 +3509,7 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         _task(defined $episode_seconds
             ? sprintf('PhysC of %d LPAR(s) in %d calendar(s): %d s', scalar(grep { $_ ne '' } keys %EPISODE_WIDTH), scalar(@episode_classes), $episode_seconds)
             : 'not assessed (' . ((ref($EPISODE_WIDTH{''}) eq 'HASH') ? 'the samples are not at one-minute intervals' : 'no samples or no shared uncapped LPAR') . ')');
+        _task(sprintf('PhysC of %d capped LPAR(s), against their entitlement', scalar(keys %CAPPED_WORK))) if (%CAPPED_WORK);
     }
 
     _phase("Applying modifiers and generating rationale");
@@ -3826,6 +3856,23 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
                     ($adjusted_physc, $debug_info_ref) = $size_profile->(0);
                     $debug_info_ref->{'EpisodeReference'} = \%reference if (ref($debug_info_ref) eq 'HASH' && defined $reference{TargetEnt});
                 }
+                # A capped LPAR with recurring served work: the same sizing without that bound gives the figure of the profile
+                # alone. The sizing with it is made again, so that every recorded figure belongs to the sizing that stands.
+                if (ref($debug_info_ref) eq 'HASH' && ref($debug_info_ref->{'CappedWork'}) eq 'HASH' && defined $debug_info_ref->{'CappedWork'}{bound})
+                {
+                    delete $WIDTH_FLOOR{$vm_name}{$profile_name} if ($WIDTH_FLOOR{$vm_name});
+                    $capped_work_suspended = 1;
+                    my ($alone) = $size_profile->(0);
+                    $capped_work_suspended = 0;
+                    my $alone_vp = $vm_map_ref->{CoreResults}{Profile_rVCPU}{$profile_name};
+                    delete $WIDTH_FLOOR{$vm_name}{$profile_name} if ($WIDTH_FLOOR{$vm_name});
+                    ($adjusted_physc, $debug_info_ref) = $size_profile->(0);
+                    my ($before, $after) = map { _structural_shown_value($_) } ($alone, $adjusted_physc);
+                    my $cw = $debug_info_ref->{'CappedWork'};
+                    $cw->{entitlement} = $after;
+                    $cw->{withoutProtection} = { entitlement => $before, VPs => (looks_like_number($alone_vp // '') ? $alone_vp + 0 : undef) };
+                    $cw->{limited} = (defined $before && defined $after && $after > $before + $STRUCTURAL_ENT_TOLERANCE) ? JSON::true : JSON::false;
+                }
                 ($contested_floor_value, $contested_floor_context) = (undef, undef);
                 if (ref($debug_info_ref) eq 'HASH' && ref($debug_info_ref->{'ContestedLevelFloor'}) eq 'HASH')
                 {
@@ -4122,10 +4169,12 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
             if (defined $pool_exposure_flag && !$pool_exposure_flag)
             {
                 $exposure_summary = { Status => 'disabled' };
+                _log_capped_exposure($open_log_files{$system_identifier}, $assimilation_map_ref, \@vm_order, 'pool competition was not checked (--no-pool-exposure)');
             }
             elsif (!$candidate_test && !_pool_exposure_wanted($current_cache_path))
             {
                 $exposure_summary = { Status => 'unavailable', Reason => _pool_exposure_reason($current_cache_path) };
+                _log_capped_exposure($open_log_files{$system_identifier}, $assimilation_map_ref, \@vm_order, $exposure_summary->{Reason});
             }
             elsif ($effective_start_date_obj && $effective_end_date_obj)
             {
@@ -5363,6 +5412,16 @@ sub log_profile_rationale
                 : $gate eq 'applied (exemption off)' ? 'applies: --no-uplift-exemption'
                 : $gate =~ /^withheld/ ? 'not applied (research switch)' : '';
             printf {$fh} "      Pool-borrowing rule                             : %s\n", $gate_text if ($gate_text ne '');
+        }
+        if (ref($calc_debug_info_ref->{'CappedWork'}) eq 'HASH')
+        {
+            my $cw = $calc_debug_info_ref->{'CappedWork'};
+            my $installed = _structural_shown_value($cfg->{entitlement}) // 0;
+            printf {$fh} "  - Recurring Served Work of a Capped LPAR             : %s\n", _capped_work_text($cw);
+            printf {$fh} "      Effect                                          : %s\n", !defined $cw->{bound} ? 'none: a reduction is not checked against recurring work'
+                : $cw->{limited} ? sprintf('entitlement not below %.2f (without it %.2f); a capped LPAR cannot borrow, so nothing replaces entitlement below this level', $cw->{entitlement}, $cw->{withoutProtection}{entitlement})
+                : sprintf('none: the recommended entitlement is not below %.2f%s', $cw->{bound}, ($cw->{bound} >= $installed - $STRUCTURAL_ENT_TOLERANCE ? ', the installed entitlement' : ''))
+                if (($cw->{status} // '') ne 'assessed' || defined $cw->{level});
         }
         if (defined $calc_debug_info_ref->{'GuaranteeConvergencePlannerVisible'}
             && $calc_debug_info_ref->{'GuaranteeConvergencePlannerVisible'} eq 'Yes'
@@ -9731,12 +9790,15 @@ sub _episode_needs
 }
 
 # The pass. Fills %EPISODE_WIDTH for every uncapped shared LPAR wanted, in its current configuration state within the
-# analysis window. Returns the seconds it took, or undef where it did not run (with the reason kept for the rationale).
+# analysis window, and %CAPPED_WORK for every capped one (at any cadence: the readings above an entitlement are counted
+# even where no episode can be measured). $capped_only: an event run, which needs the capped LPARs alone. Returns the
+# seconds it took, or undef where no uncapped LPAR was followed (with the reason kept for the rationale).
 sub _episode_evidence_before_sizing
 {
-    my ($cache_dir, $start_obj, $end_obj, $vms_aref, $needs, $peak_classes_aref) = @_;
+    my ($cache_dir, $start_obj, $end_obj, $vms_aref, $needs, $peak_classes_aref, $capped_only) = @_;
     %EPISODE_WIDTH = ();
     %PEAK_RECURRENCE = ();
+    %CAPPED_WORK = ();
     my $data_path = File::Spec->catfile($cache_dir, $DATA_CACHE_FILE);
     $needs = {} unless (ref($needs) eq 'HASH');
     # The calendars of the candidate peaks of P (%P_PEAK_RULE), followed on operating days without a core floor.
@@ -9744,11 +9806,8 @@ sub _episode_evidence_before_sizing
     my %classes = map { ($_ => 1) } (keys %$needs, @peak_classes);
     my $classes_aref = [ sort keys %classes ];
     return undef unless (-f $data_path && @$classes_aref);
-    if (!defined $SYSTEM_CPU_CADENCE || $SYSTEM_CPU_CADENCE > $EPISODE_RULE{maxCadenceSeconds})
-    {
-        $EPISODE_WIDTH{''} = { status => 'cadence', cadence => $SYSTEM_CPU_CADENCE };
-        return undef;
-    }
+    my $coarse = (!defined $SYSTEM_CPU_CADENCE || $SYSTEM_CPU_CADENCE > $EPISODE_RULE{maxCadenceSeconds}) ? 1 : 0;
+    $EPISODE_WIDTH{''} = { status => 'cadence', cadence => $SYSTEM_CPU_CADENCE } if ($coarse);
     require Time::Local;
     my $started = time();
     my $window_from = int(($start_obj->epoch - ($start_obj->epoch % 86400)) / 60);
@@ -9761,10 +9820,19 @@ sub _episode_evidence_before_sizing
             grep { ref($_) eq 'HASH' && defined $_->{start_epoch} && defined $_->{end_epoch} && int($_->{start_epoch} / 60) <= $window_to } @{ $states->{$vm} // [] };
         my $state = $spans[-1] or next;
         my $meta = $state->{metadata} // {};
-        next if (defined $meta->{capped} && "$meta->{capped}" eq '1');
+        my $capped = (defined $meta->{capped} && "$meta->{capped}" eq '1') ? 1 : 0;
+        next if (!$capped && ($coarse || $capped_only));
         my $from = max($window_from, int($state->{start_epoch} / 60));
         my $to   = min($window_to, int($state->{end_epoch} / 60));
         next if ($to < $from);
+        if ($capped)
+        {
+            # The cadence is in minutes; an episode is a run of one-minute readings.
+            my $by_minute = (defined $SYSTEM_CPU_CADENCE && $SYSTEM_CPU_CADENCE <= $EPISODE_RULE{maxCadenceSeconds} / 60) ? 1 : 0;
+            $follow{$vm} = _capped_work_tracker($vm, $needs, !$by_minute);
+            @{ $follow{$vm} }{qw(from to pending cpuLimit firstDay)} = ($from, $to, undef, _cpu_credible_limit($states->{$vm}), int($from / 1440) - 1);
+            next;
+        }
         # Each class on the LPAR's own calendar (an online or batch calendar of its own, v10 step 1b).
         my %calendar = map { ($_ => _calendar_of_vm(_episode_population($_), $vm)) } @$classes_aref;
         $follow{$vm} = { from => $from, to => $to, pending => undef, cpuLimit => _cpu_credible_limit($states->{$vm}),
@@ -9776,6 +9844,7 @@ sub _episode_evidence_before_sizing
                          tails => { map { ($_ => _calendar_shift_tails($calendar{$_})) } @peak_classes } };
     }
     return undef unless (%follow);
+    my $uncapped_followed = grep { !$_->{capped} } values %follow;
     my %day_of;
     my $floor = $EPISODE_RULE{floorCores};
     # One reading of an LPAR-minute. Every reading its calendar admits counts towards the coverage of the class; only a
@@ -9784,6 +9853,7 @@ sub _episode_evidence_before_sizing
     my $commit = sub
     {
         my ($t, $minute, $value) = @_;
+        return _capped_work_add($t, $minute, $value) if ($t->{capped});
         my $day = int($minute / 1440);
         my $slot = (($day + 4) % 7) * 1440 + $minute % 1440;
         foreach my $class (@$classes_aref)
@@ -9848,6 +9918,11 @@ sub _episode_evidence_before_sizing
         my $t = $follow{$vm};
         $commit->($t, @{ $t->{pending} }) if ($t->{pending});
         my $state_days = int(($t->{to} - $t->{from} + 1) / 1440 + 0.5);
+        if ($t->{capped})
+        {
+            $CAPPED_WORK{$vm} = _capped_work_result($t, $state_days);
+            next;
+        }
         foreach my $class (@$classes_aref)
         {
             my $sampled = $t->{sampled}{$class};
@@ -9862,7 +9937,385 @@ sub _episode_evidence_before_sizing
             }
         }
     }
-    return time() - $started;
+    return $uncapped_followed ? time() - $started : undef;
+}
+
+# Recurring served work of a capped LPAR, against its entitlement (%CAPPED_WORK_RULE; read there why this is not the VP
+# width rule with another name). What the pass follows: the calendars and episode lengths of the profiles, and always
+# all hours, because the entitlement limits a capped LPAR at every hour.
+sub _capped_work_tracker
+{
+    my ($vm, $needs, $coarse) = @_;
+    my (%lengths, %calendar);
+    my @all = uniq(map { @$_ } values %{ $needs // {} });
+    $lengths{$_} = [ @{ $needs->{$_} } ] foreach (keys %{ $needs // {} });
+    $lengths{ _episode_class('') } = [ @all ? @all : ($EPISODE_RULE{minutes}) ];
+    $calendar{$_} = _calendar_of_vm(_episode_population($_), $vm) foreach (keys %lengths);
+    return { capped => 1, coarse => ($coarse ? 1 : 0), calendar => \%calendar, bits => { map { ($_ => _profile_calendar($calendar{$_})->{bits}) } keys %calendar },
+             sampled => { map { ($_ => 0) } keys %calendar }, readings => 0, bins => {},
+             # The floor of the rule, not that of the VP width: every reading above zero is followed, at full precision.
+             acc => { map { my $class = $_; ($class => { map { ($_ => { %{ _episode_new($_) }, floor => $CAPPED_WORK_RULE{floorCores} }) } @{ $lengths{$class} } }) } keys %lengths } };
+}
+
+# One reading of a capped LPAR ($minute: from the epoch, on the clock of the profile hours).
+sub _capped_work_add
+{
+    my ($t, $minute, $value) = @_;
+    my $day = int($minute / 1440);
+    # The published figure the reading fits under: 1.950 counts at 1.95, 1.951 at 1.96. Above 1.95 are the steps after it.
+    my $scaled = $value * $CAPPED_WORK_RULE{binsPerCore};
+    my $bin = int($scaled);
+    $bin++ if ($scaled - $bin > 1e-6);
+    my $seen = $t->{bins}{$bin} //= [ 0, '' ];
+    $seen->[0]++;
+    vec($seen->[1], $day - $t->{firstDay}, 1) = 1 if ($day >= $t->{firstDay});
+    $t->{readings}++;
+    # The level is that of the second-best day. A reading at or below the level already held on two days cannot raise it,
+    # so from the next day on it is left out: the missing minute ends the run, as a reading below the floor does.
+    if ($day != ($t->{day} // -1))
+    {
+        $t->{day} = $day;
+        foreach my $acc (map { values %$_ } values %{ $t->{acc} })
+        {
+            my @daily = sort { $b <=> $a } values %{ $acc->{best} };
+            $acc->{floor} = $daily[ $EPISODE_RULE{days} - 1 ] if (@daily >= $EPISODE_RULE{days});
+        }
+    }
+    my $slot = (($day + 4) % 7) * 1440 + $minute % 1440;
+    foreach my $class (keys %{ $t->{bits} })
+    {
+        next unless (vec($t->{bits}{$class}, $slot, 1));
+        $t->{sampled}{$class}++;
+        next if ($t->{coarse});
+        foreach my $acc (values %{ $t->{acc}{$class} })
+        {
+            _episode_add($acc, $minute, $day, $value) if ($value > $acc->{floor});
+        }
+    }
+    return;
+}
+
+# What the pass found for one capped LPAR:
+#   { stateDays, cadence (minutes; undef: not known), coarse, readings, coverage (of all hours), highest,
+#     classes => { calendar class => { episode minutes => as _episode_result } },
+#     above => [ [ step, readings at or above it, days ], ... ] (ascending; read by _capped_readings_above) }
+sub _capped_work_result
+{
+    my ($t, $state_days) = @_;
+    my $cadence = (defined $SYSTEM_CPU_CADENCE && $SYSTEM_CPU_CADENCE > 0) ? $SYSTEM_CPU_CADENCE + 0 : undef;
+    my %out = (rule => $CAPPED_WORK_RULE{version}, stateDays => $state_days + 0, coarse => $t->{coarse}, readings => $t->{readings},
+               cadence => $cadence, classes => {}, above => []);
+    my ($from, $to) = map { int(_profile_local_epoch($_ * 60) / 60) } @{$t}{qw(from to)};
+    foreach my $class (keys %{ $t->{acc} })
+    {
+        my $expected = _episode_expected($t->{calendar}{$class}, $from, $to);
+        $expected /= $cadence if (defined $cadence && $cadence > 1);
+        foreach my $minutes (keys %{ $t->{acc}{$class} })
+        {
+            my $result = _episode_result($t->{acc}{$class}{$minutes}, $expected, $state_days, $t->{sampled}{$class});
+            # The whole VP count and the counts above whole VPs belong to the VP width rule; the days are not all followed.
+            delete @{$result}{qw(vps above qualifyingDays)};
+            $result->{floorCores} = $CAPPED_WORK_RULE{floorCores} + 0;
+            $result->{status} = 'coarseSampling' if ($t->{coarse} && $result->{status} ne 'noSamples');
+            $out{classes}{$class}{$minutes} = $result;
+            $out{coverage} = $result->{coverage} if ($class eq _episode_class(''));
+        }
+    }
+    my ($readings, $days) = (0, '');
+    foreach my $bin (sort { $b <=> $a } keys %{ $t->{bins} })
+    {
+        $readings += $t->{bins}{$bin}[0];
+        $days |= $t->{bins}{$bin}[1];
+        unshift @{ $out{above} }, [ $bin + 0, $readings, unpack('%32b*', $days) + 0 ];
+    }
+    $out{highest} = @{ $out{above} } ? $out{above}[-1][0] / $CAPPED_WORK_RULE{binsPerCore} : undef;
+    return \%out;
+}
+
+# How often a capped LPAR consumed more than an entitlement: (readings, days). Exact for a published entitlement (0.01),
+# from the readings themselves; the whole-core counts of the VP width rule cannot answer it.
+sub _capped_readings_above
+{
+    my ($above, $entitlement) = @_;
+    return (undef, undef) unless (ref($above) eq 'ARRAY' && looks_like_number($entitlement // ''));
+    my $step = int($entitlement * $CAPPED_WORK_RULE{binsPerCore} + 0.5);
+    foreach my $row (@$above)
+    {
+        return ($row->[1], $row->[2]) if ($row->[0] > $step);
+    }
+    return (0, 0);
+}
+
+# Why the evidence does not settle how a capped LPAR used its entitlement, or undef where it does.
+sub _capped_evidence_gap
+{
+    my ($evidence) = @_;
+    return 'no CPU readings of its current configuration' unless (ref($evidence) eq 'HASH' && $evidence->{readings});
+    return defined $evidence->{cadence} ? sprintf('%s-minute readings, one-minute readings needed', 0 + sprintf('%.1f', $evidence->{cadence}))
+        : 'the interval of its readings is not known' if ($evidence->{coarse});
+    return sprintf('%d day%s in its current configuration, %d needed', $evidence->{stateDays}, ($evidence->{stateDays} == 1 ? '' : 's'), $WIDTH_EVIDENCE_RULE{minStateDays})
+        if ($evidence->{stateDays} < $WIDTH_EVIDENCE_RULE{minStateDays});
+    return sprintf('%.0f%% of its minutes sampled, %.0f%% needed', 100 * ($evidence->{coverage} // 0), 100 * $WIDTH_EVIDENCE_RULE{minCoverage})
+        if (($evidence->{coverage} // 0) < $WIDTH_EVIDENCE_RULE{minCoverage} - 1e-9);
+    return undef;
+}
+
+# The recurring served work of a capped LPAR for one profile: in the profile's hours and in all hours, whichever is the
+# higher, as the VP width rule reads it (the entitlement limits it at every hour). As _episode_result, with hours; undef
+# where the pass did not follow the LPAR.
+sub _capped_work_for
+{
+    my ($vm, $profile_name) = @_;
+    return undef unless (defined $vm && ref($CAPPED_WORK{$vm}) eq 'HASH');
+    my ($profile) = grep { ref($_) eq 'HASH' && ($_->{name} // '') eq ($profile_name // '') } @profiles;
+    my $minutes = _episode_minutes_for(_episode_tier_of_profile($profile_name));
+    my ($own_class, $all_class) = (_episode_class($profile ? $profile->{flags} : ''), _episode_class(''));
+    my $by_class = $CAPPED_WORK{$vm}{classes};
+    my ($own, $all) = map { (ref($by_class->{$_}) eq 'HASH') ? $by_class->{$_}{$minutes} : undef } ($own_class, $all_class);
+    my $level = sub { my ($w) = @_; return (ref($w) eq 'HASH' && ($w->{status} // '') eq 'assessed') ? $w->{level} : undef; };
+    my $use_all = (ref($own) ne 'HASH' || (defined $level->($all) && (!defined $level->($own) || $level->($all) >= $level->($own)))) ? 1 : 0;
+    my $w = $use_all ? $all : $own;
+    return undef unless (ref($w) eq 'HASH');
+    return { %$w, hours => (($use_all || $own_class eq $all_class) ? 'all hours' : _exposure_population_label(_episode_population($own_class), $vm)) };
+}
+
+# The increment a recommended entitlement is stated in (nfit's -r or -u, else the default).
+sub _entitlement_granule
+{
+    foreach my $v ($round_arg, $roundup_arg, $DEFAULT_ROUND_INCREMENT)
+    {
+        return $v + 0 if (defined $v && looks_like_number($v) && $v > 0);
+    }
+    return 0.05;
+}
+
+# The entitlement a reduction of a capped LPAR may not go below: its recurring served work, rounded up to the increment of
+# an entitlement, and never above what is installed. (bound, witness); the bound is undef where no level was held or the
+# evidence is not enough.
+sub _capped_work_bound
+{
+    my ($vm, $profile_name, $installed) = @_;
+    my $w = _capped_work_for($vm, $profile_name);
+    return (undef, $w) unless ($w && ($w->{status} // '') eq 'assessed' && defined $w->{level} && looks_like_number($installed // '') && $installed > 0);
+    my $bound = _ceil_to_granule($w->{level}, _entitlement_granule());
+    return ((($bound > $installed) ? $installed + 0 : $bound), $w);
+}
+
+# The same for a saved plan: figures as numbers, the entitlement figures only where the rule had a level to apply.
+sub _capped_work_record
+{
+    my ($w) = @_;
+    $w = { status => 'noSamples' } unless (ref($w) eq 'HASH');
+    return { rule => $CAPPED_WORK_RULE{version}, map { ($_ => ((!ref($w->{$_}) && looks_like_number($w->{$_})) ? $w->{$_} + 0 : $w->{$_})) }
+             grep { $_ ne 'rule' && defined $w->{$_} } keys %$w };
+}
+
+# The target of a profile that lowers no cap below recurring work: the profile's own figure, or that level where it is
+# higher. A profile's figure from the sizing of a standard run already is that; an event estimate is not.
+sub _capped_work_target
+{
+    my ($vm, $profile_name, $entitlement, $installed) = @_;
+    return $entitlement unless (defined $entitlement && looks_like_number($entitlement) && defined $installed && looks_like_number($installed)
+                                && $entitlement < $installed - $STRUCTURAL_ENT_TOLERANCE);
+    my ($bound) = _capped_work_bound($vm, $profile_name, $installed);
+    return (defined $bound && $bound > $entitlement + $FLOAT_EPSILON) ? $bound : $entitlement;
+}
+
+# The recurring served work of a capped LPAR in the planner's words.
+sub _capped_work_text
+{
+    my ($w) = @_;
+    return 'not assessed: no CPU readings of the current configuration' unless (ref($w) eq 'HASH');
+    my $basis = sprintf('%s of the current configuration: %d day%s, %.0f%% of the minutes sampled', $w->{hours} // 'profile hours',
+                        $w->{stateDays} // 0, (($w->{stateDays} // 0) == 1 ? '' : 's'), 100 * ($w->{coverage} // 0));
+    my $status = $w->{status} // '';
+    return sprintf('not assessed: the readings are not at one-minute intervals (%s)', $basis) if ($status eq 'coarseSampling');
+    return sprintf('not assessed: too little evidence (%s; %d days and %.0f%% needed)', $basis, $WIDTH_EVIDENCE_RULE{minStateDays}, 100 * $WIDTH_EVIDENCE_RULE{minCoverage})
+        if ($status eq 'insufficientCoverage');
+    return 'not assessed: no samples in the profile hours of the current configuration' if ($status ne 'assessed');
+    return sprintf('no level was held for %d consecutive minutes on at least %d days (%s)', $w->{minutes}, $w->{days}, $basis) unless (defined $w->{level});
+    return sprintf('%s cores held for %d consecutive minutes on at least %d days (%s)', _capped_level_text($w->{level}), $w->{minutes}, $w->{days}, $basis);
+}
+
+# A measured level: two decimals, or as many as tell it from the published figure below it.
+sub _capped_level_text
+{
+    my ($level) = @_;
+    my $short = sprintf('%.2f', $level);
+    return (abs($level - $short) < 0.0005) ? $short : sprintf('%.3f', $level);
+}
+
+# What the resolved recommendation of a capped LPAR does to the most it can consume. Pure. In: installed, cycle and target
+# entitlement as published, evidence (%CAPPED_WORK of the LPAR, or undef), work (the cappedWork record of the profile, or
+# undef), role (a VIOS or PowerHA policy sets the figures). The pool is not asked: it cannot lend a capped LPAR anything.
+#   status  notReduced | noExposure | exposure | insufficientEvidence (never a clean result)
+#   gap     what the evidence lacks, also where exposure was seen in the readings there are
+#   exposure { cycle | target => { entitlement, readings, days } }
+sub _capped_reduction
+{
+    my ($in) = @_;
+    my ($installed, $cycle, $target) = map { _structural_shown_value($in->{$_}) } qw(installed cycle target);
+    my $evidence = (ref($in->{evidence}) eq 'HASH') ? $in->{evidence} : undef;
+    my %r = (rule => $CAPPED_WORK_RULE{version}, installed => $installed, ((ref($in->{work}) eq 'HASH') ? (work => _capped_work_record($in->{work})) : ()),
+             ($in->{role} ? (role => 1) : ()));
+    my %lower = map { ($_->[0] => $_->[1]) } grep { defined $_->[1] && defined $installed && $_->[1] < $installed - $STRUCTURAL_ENT_TOLERANCE }
+                ([ cycle => $cycle ], [ target => $target ]);
+    return { %r, status => 'notReduced' } unless (%lower);
+    my $gap = _capped_evidence_gap($evidence);
+    my $seen = 0;
+    foreach my $which (sort keys %lower)
+    {
+        my ($readings, $days) = $evidence ? _capped_readings_above($evidence->{above}, $lower{$which}) : (undef, undef);
+        $r{exposure}{$which} = { entitlement => $lower{$which}, readings => $readings, days => $days };
+        $seen = 1 if ($readings);
+    }
+    return { %r, status => ($seen ? 'exposure' : defined $gap ? 'insufficientEvidence' : 'noExposure'), (defined $gap ? (gap => $gap) : ()),
+             readings => ($evidence ? $evidence->{readings} : 0), cadenceMinutes => ($evidence ? $evidence->{cadence} : undef),
+             highest => ($evidence ? $evidence->{highest} : undef) };
+}
+
+# "8 minutes on 1 day", or "12 5-minute readings on 3 days".
+sub _capped_exposure_count
+{
+    my ($r, $which) = @_;
+    my $e = $r->{exposure}{$which};
+    my $n = _count_text($e->{readings} // 0);
+    my $one = (($e->{readings} // 0) == 1) ? 1 : 0;
+    my $cadence = $r->{cadenceMinutes};
+    my $what = (defined $cadence && $cadence <= 1) ? ($one ? 'minute' : 'minutes')
+             : (defined $cadence ? sprintf('%s-minute ', 0 + sprintf('%.1f', $cadence)) : '') . ($one ? 'reading' : 'readings');
+    return sprintf('%s %s on %d day%s', $n, $what, $e->{days} // 0, (($e->{days} // 0) == 1 ? '' : 's'));
+}
+
+# 43200 as 43,200.
+sub _count_text
+{
+    my $t = sprintf('%d', $_[0] // 0);
+    1 while ($t =~ s/^(\d+)(\d{3})/$1,$2/);
+    return $t;
+}
+
+# The sentences of the Action for a capped LPAR: (before it: what its recurring work did to the reduction; after it: what
+# still consumed more, and what was not assessed). $role: the published figures follow a VIOS or PowerHA policy.
+sub _capped_action_sentences
+{
+    my ($r, $role) = @_;
+    return ('', '') unless (ref($r) eq 'HASH');
+    my ($before, $after) = ('', '');
+    my $w = $r->{work};
+    if (ref($w) eq 'HASH' && $w->{limited})
+    {
+        my $kept = ($w->{entitlement} >= $r->{installed} - $STRUCTURAL_ENT_TOLERANCE) ? 1 : 0;
+        $before = sprintf('%s %.2f (the profile alone gives %.2f): this LPAR is capped and held %s cores for %d consecutive minutes on at least %d days (recurring served work%s).',
+            ($role ? 'Own target' : $kept ? 'Entitlement kept at' : 'Reduction limited to'), $w->{entitlement}, $w->{withoutProtection}{entitlement},
+            _capped_level_text($w->{level}), $w->{minutes}, $w->{days}, (($w->{hours} // 'all hours') eq 'all hours' ? '' : ", $w->{hours}"));
+    }
+    return ($before, $after) if (($r->{status} // '') =~ /^(?:notReduced|noExposure)\z/);
+    my @after;
+    if ($r->{status} eq 'exposure')
+    {
+        my %e = map { ($_ => $r->{exposure}{$_}) } grep { $r->{exposure}{$_}{readings} } keys %{ $r->{exposure} };
+        my $same = ($e{cycle} && $e{target} && abs($e{cycle}{entitlement} - $e{target}{entitlement}) < 0.005) ? 1 : 0;
+        my @parts;
+        push @parts, sprintf('more than %s %.2f in %s', ($same || !$r->{exposure}{target}) ? 'the proposed' : 'this cycle\'s', $e{cycle}{entitlement}, _capped_exposure_count($r, 'cycle')) if ($e{cycle});
+        push @parts, sprintf('more than the target of %.2f in %s', $e{target}{entitlement}, _capped_exposure_count($r, 'target')) if ($e{target} && !$same);
+        push @after, sprintf('%s used %s. Confirm that work before lowering the cap.', ($before ne '' ? ($role ? 'This LPAR' : 'It') : 'This LPAR is capped: it'), join(' and ', @parts));
+    }
+    push @after, sprintf('%s is not checked against recurring work: %s.%s', ($r->{status} eq 'exposure' || $before ne '' ? 'The reduction' : 'This LPAR is capped, and the reduction'),
+        $r->{gap}, ($r->{status} eq 'exposure' ? '' : ' Confirm its busiest periods before lowering the cap.')) if (defined $r->{gap});
+    return ($before, join(' ', @after));
+}
+
+# The Action of a capped LPAR with those sentences around it; an event row keeps its opening.
+sub _capped_action
+{
+    my ($action, $r, $role) = @_;
+    my ($before, $after) = _capped_action_sentences($r, $role);
+    $action //= '';
+    my $opening = ($action =~ s/^(Event window: )//) ? $1 : '';
+    return $opening . join(' ', grep { $_ ne '' } $before, $action, $after);
+}
+
+# The capped part of the Reduction Exposure Checks. It does not depend on pool observations or on PhysB, so it is written
+# whether or not the other part could run. Empty where no capped LPAR is reduced, or would have been.
+sub _capped_exposure_lines
+{
+    my ($map_ref, $vm_order_aref) = @_;
+    my (@detail, %by);
+    foreach my $vm (@{ $vm_order_aref // [] })
+    {
+        my $r = _safe_dig($map_ref, $vm, 'CoreResults', 'CappedReduction');
+        next unless (ref($r) eq 'HASH');
+        my $w = (ref($r->{work}) eq 'HASH') ? $r->{work} : {};
+        next if ($r->{status} eq 'notReduced' && !$w->{limited});
+        push @{ $by{ ($r->{status} eq 'notReduced' && $r->{role}) ? 'byRole' : $r->{status} } }, $vm;
+        my %e = %{ $r->{exposure} // {} };
+        my $figures = ($r->{status} eq 'notReduced') ? ($r->{role} ? 'no reduction: its VIOS or PowerHA policy sets the figure' : sprintf('entitlement kept at %.2f', $r->{installed}))
+            : join(', ', sprintf('%.2f -> %.2f', $r->{installed}, ($e{cycle} // $e{target})->{entitlement}) . ($e{cycle} ? '' : ' at target'),
+                   (($e{cycle} && $e{target} && $e{target}{entitlement} < $e{cycle}{entitlement} - 0.005) ? sprintf('target %.2f', $e{target}{entitlement}) : ()));
+        my @said;
+        push @said, sprintf('recurring served work %s (the profile alone gives %.2f): %s', ($r->{role} ? sprintf('sets its own target at %.2f', $w->{entitlement})
+            : $r->{status} eq 'notReduced' ? 'withholds the reduction'
+            : sprintf('limits the reduction to %.2f', $w->{entitlement})), $w->{withoutProtection}{entitlement}, _capped_work_text($w)) if ($w->{limited});
+        if ($r->{status} eq 'noExposure')
+        {
+            push @said, sprintf('assessed, no exposure: none of %s measured minutes was above it', _count_text($r->{readings}));
+        }
+        elsif ($r->{status} eq 'exposure')
+        {
+            my @above = map { sprintf('%s above %.2f', _capped_exposure_count($r, $_), $e{$_}{entitlement}) }
+                grep { $e{$_} && $e{$_}{readings} && ($_ eq 'cycle' || !$e{cycle} || $e{target}{entitlement} < $e{cycle}{entitlement} - 0.005) } qw(cycle target);
+            push @said, sprintf('assessed, EXPOSURE: %s, of %s measured; the highest %.2f', join('; ', @above), _count_text($r->{readings}), $r->{highest} // 0);
+            push @said, "recurring work not assessed: $r->{gap}" if (defined $r->{gap});
+        }
+        elsif ($r->{status} eq 'insufficientEvidence')
+        {
+            push @said, "INSUFFICIENT EVIDENCE to assess it: $r->{gap}";
+        }
+        push @detail, _rationale_wrap("$vm: $figures; " . join('. ', $said[0], map { ucfirst } @said[1 .. $#said]) . '.', '    ', '      ');
+    }
+    return () unless (@detail);
+    my $n = sub { return scalar(@{ $by{ $_[0] } // [] }); };
+    my @review = sort(@{ $by{exposure} // [] }, @{ $by{insufficientEvidence} // [] });
+    return ('', _rationale_wrap('Capped LPARs, assessed apart from the pool. A capped LPAR cannot use more than its entitlement: spare pool capacity does not replace '
+            . 'what a reduction takes away. Compared: the CPU it consumed (PhysC, as measured) in its current configuration, at any hour, with the entitlement of this '
+            . 'cycle and of the target.', '  ', '  '),
+        @detail,
+        _rationale_wrap(sprintf('Capped reductions: %d assessed with no exposure, %d with exposure, %d without enough evidence; %d withheld in full for recurring work.%s',
+            $n->('noExposure'), $n->('exposure'), $n->('insufficientEvidence'), $n->('notReduced'),
+            (@review ? sprintf(' Review before lowering the cap: %s.', join(', ', @review)) : '')), '  ', '    '));
+}
+
+# Whether any LPAR of the staged data is capped in its latest configuration.
+sub _capped_lpars_configured
+{
+    my ($cache) = @_;
+    my $states = _exposure_load_states($cache);
+    foreach my $spans (grep { ref($_) eq 'ARRAY' } values %{ $states // {} })
+    {
+        my ($latest) = sort { ($b->{end_epoch} // 0) <=> ($a->{end_epoch} // 0) } grep { ref($_) eq 'HASH' } @$spans;
+        return 1 if ($latest && ref($latest->{metadata}) eq 'HASH' && ($latest->{metadata}{capped} // '') eq '1');
+    }
+    return 0;
+}
+
+# An event run (28 December 2026): what each capped LPAR of the run consumed up to the analysis end. The event estimate is
+# not changed by it; the row's own recommendation is not to lower the cap below recurring work. The staged data is read
+# only where the run holds a capped LPAR, and once for each analysis end.
+sub _capped_work_for_event
+{
+    my ($map_ref, $vm_order_aref, $cache, $start_obj, $end_ymd) = @_;
+    $capped_work_sizing = 0;
+    my @capped = grep { _safe_dig($map_ref, $_, 'Configuration', 'is_capped') } @{ $vm_order_aref // [] };
+    my $key = join('|', $cache, $end_ymd // '', sort @capped);
+    return if (@capped && $key eq $CAPPED_WORK_EVENT_KEY);
+    ($CAPPED_WORK_EVENT_KEY, %CAPPED_WORK) = ('');
+    return unless (@capped && $start_obj && defined $end_ymd);
+    $SYSTEM_CPU_CADENCE = _cpu_cache_cadence($cache);
+    _episode_evidence_before_sizing($cache, $start_obj, Time::Piece->strptime($end_ymd, '%Y-%m-%d'), \@capped,
+        _episode_needs([ grep { ref($_) eq 'HASH' && defined $_->{name} && $_->{name} ne $MANDATORY_PEAK_PROFILE_FOR_HINT } @profiles ]), [], 1);
+    $CAPPED_WORK_EVENT_KEY = $key;
+    return;
 }
 
 # The witness in the planner's words: the level, what it was measured on, the width it asks for and what is left above
@@ -11303,6 +11756,17 @@ sub calculate_runq_modified_physc
             $debug_info{'CutProtectionApplied'} = sprintf('Yes: raised %.4f -> %.2f (share %.2f)', $calculated_demand, $cp_bound, $cp_share);
             $calculated_demand = $cp_bound;
         }
+    }
+
+    # A capped LPAR cannot borrow what a reduction takes away: its entitlement is not reduced below its recurring served
+    # work (%CAPPED_WORK_RULE). Placed here, before the planning entitlement is kept, for the same reason as the bound above:
+    # the VP targets, the guarantee convergence and the pair of this cycle all follow it. Bounded by the installed
+    # entitlement, so it asks for no increase.
+    if ($is_capped_lpar && $capped_work_sizing)
+    {
+        my ($cw_bound, $cw) = _capped_work_bound($vm_name, $profile_name, $curr_ent_numeric);
+        $debug_info{'CappedWork'} = { %{ $cw // { status => 'noSamples' } }, (defined $cw_bound ? (bound => $cw_bound) : ()) };
+        $calculated_demand = $cw_bound if (defined $cw_bound && !$capped_work_suspended && $cw_bound > $calculated_demand + $FLOAT_EPSILON);
     }
 
     # The contested level as a floor (see $contested_level_flag; also the research
@@ -16372,7 +16836,7 @@ sub _apply_vios_alignment
         my $profile = $cells->{'Planning Profile'};
         my %values = map {
             my $p = $_;
-            ($p => { target_ent => $cell->($row, $p), target_vp => $cell->($row, "${p}_rVCPU"),
+            ($p => { target_ent => _capped_work_target($vm_name, $p, $cell->($row, $p), $cell->($row, 'Current - ENT')), target_vp => $cell->($row, "${p}_rVCPU"),
                      step_vp => $cell->($row, "${p}_rVCPU_Tactical") })
         } grep { defined $_ } ($profile);
         return {
@@ -16401,7 +16865,7 @@ sub _apply_vios_alignment
             {
                 next if (exists $other->{values}{$profile});
                 my $row = $row_of{ $other->{vm} }[1];
-                $other->{values}{$profile} = { target_ent => $cell->($row, $profile), target_vp => $cell->($row, "${profile}_rVCPU"),
+                $other->{values}{$profile} = { target_ent => _capped_work_target($other->{vm}, $profile, $cell->($row, $profile), $cell->($row, 'Current - ENT')), target_vp => $cell->($row, "${profile}_rVCPU"),
                                                step_vp => $cell->($row, "${profile}_rVCPU_Tactical") };
             }
         }
@@ -16466,7 +16930,7 @@ sub _apply_vios_alignment
                 {
                     next if (exists $other->{values}{$profile});
                     my $row = $row_of{ $other->{vm} }[1];
-                    $other->{values}{$profile} = { target_ent => $cell->($row, $profile), target_vp => $cell->($row, "${profile}_rVCPU"),
+                    $other->{values}{$profile} = { target_ent => _capped_work_target($other->{vm}, $profile, $cell->($row, $profile), $cell->($row, 'Current - ENT')), target_vp => $cell->($row, "${profile}_rVCPU"),
                                                    step_vp => $cell->($row, "${profile}_rVCPU_Tactical") };
                 }
                 $result = _combine_vios_group(\@members, $profile, $policy->{Margin});
@@ -17771,15 +18235,15 @@ sub _ha_widen_target
 #             changed in place.
 # ARGUMENTS:  1. pair  2. protected level (undef: not known)  3. installed
 #             entitlement  4. installed VPs  5. pool ID  6. width
-#             (_ha_takeover_width; undef: none)
+#             (_ha_takeover_width; undef: none)  7. as 6. of that sub
 # RETURNS:    the outcome record when the pair was held, else undef; with the
 #             width kept, widthKept (its VPs)
 # ==============================================================================
 sub _ha_standby_level_hold
 {
-    my ($pair, $protected, $installed_ent, $installed_vp, $pool_id, $width) = @_;
+    my ($pair, $protected, $installed_ent, $installed_vp, $pool_id, $width, $basis) = @_;
     my $before_vp = (ref($pair) eq 'HASH') ? $pair->{VP} : undef;
-    my $o = _protected_level_hold($pair, $protected, $installed_ent, $installed_vp, $pool_id);
+    my $o = _protected_level_hold($pair, $protected, $installed_ent, $installed_vp, $pool_id, $basis);
     return $o unless ($o);
     return $o unless (ref($width) eq 'HASH' && ($width->{Policy} // '') eq 'match_primary' && defined $pair->{Ent} && defined $pair->{VP}
                       && defined $before_vp && looks_like_number($before_vp) && int($before_vp) > $pair->{VP});
@@ -18508,7 +18972,7 @@ sub _apply_ha_sizing
                 # Protected level (B7), as at the finalisation of a planning cycle; the width from the pair as held.
                 my $short = 0;
                 ($matched, $short) = _ha_width_after_hold($width, $pair, $matched)
-                    if (_ha_standby_level_hold($pair, _protected_level_of($vm, $profile, $current_ent), $current_ent, $current_vp, $cfg->{pool_id}, $width));
+                    if (_ha_standby_level_hold($pair, _protected_level_of($vm, $profile, $current_ent), $current_ent, $current_vp, $cfg->{pool_id}, $width, _protected_level_basis($vm)));
                 push @action, _ha_standby_action({
                     mode => (!$unresolved ? 'resolved' : $target->{Pending} ? 'pending' : 'unresolved'), primary => $primary,
                     roleSource => $cluster->{Roles}{$vm}{Source}, share => $policy->{Share}, primaryEnt => $target->{Ent},
@@ -22224,6 +22688,15 @@ sub _evidence_notes
         (@missing == 1 ? 'Its allocation is' : 'Their allocations are'), (@missing == 1 ? 'its pool' : 'their pools'),
         (@missing == 1 ? 'this partition' : 'these partitions'), (@missing == 1 ? 'it' : 'one of them'), $control)
         if (@missing && defined $control);
+    # Capped LPARs whose reduction is not clear (28 December 2026): what they consumed above it, or what was not assessed.
+    my @capped = grep { (_safe_dig($map_ref, $_, 'CoreResults', 'CappedReduction', 'status') // '') =~ /^(?:exposure|insufficientEvidence)\z/
+                        && !_safe_dig($map_ref, $_, 'Presence', 'left') } @{ $vm_order_aref // [] };
+    push @actions, sprintf('Capped LPARs: review the entitlement reduction%s of %s before applying %s. A capped LPAR cannot borrow what a reduction takes away. %s.',
+        (@capped == 1 ? '' : 's'), join(', ', @capped), (@capped == 1 ? 'it' : 'them'), join('; ', map {
+            my $r = $map_ref->{$_}{CoreResults}{CappedReduction};
+            my ($which) = grep { _safe_dig($r, 'exposure', $_, 'readings') } qw(cycle target);
+            "$_ " . join(' and ', (defined $which ? sprintf('used more than %.2f in %s', $r->{exposure}{$which}{entitlement}, _capped_exposure_count($r, $which)) : ()),
+                                  (defined $r->{gap} ? "is not checked against recurring work ($r->{gap})" : ())) } @capped)) if (@capped);
     return { dataQuality => \@quality, actions => \@actions,
              ((@missing && defined $control) ? (poolReporting => { missing => [ @missing ], control => $control }) : ()) };
 }
@@ -23455,12 +23928,31 @@ sub _write_standard_csv_report {
                 _coarse_cycle_terms($cfg->{vm_name}, $name, $cfg, $core->{ProfileDebugInfo}{$name}),
             });
         }
+        # An event report sizes the event. Its own recommendation still lowers no cap below recurring work: a capped LPAR
+        # cannot borrow, in the event or outside it. The estimate stays in the profile columns; the pair and the target follow.
+        my $event_report = ($is_multiplicative_run_flag || $is_recency_decay_run_flag || $is_predictive_peak_run_flag) ? 1 : 0;
+        if ($event_report && ref($CAPPED_WORK{$vm_name}) eq 'HASH')
+        {
+            foreach my $name (keys %cycle_pairs)
+            {
+                my ($estimate, $vps) = ($numeric_cell->($name), $numeric_cell->("${name}_rVCPU"));
+                my $target = _capped_work_target($vm_name, $name, $estimate, $numeric_cell->('Current - ENT'));
+                next unless (defined $estimate && defined $target && $target > $estimate + $STRUCTURAL_ENT_TOLERANCE);
+                my $carry = int($target) + (($target - int($target) > $FLOAT_EPSILON) ? 1 : 0);
+                $vps = $carry if (defined $vps && $vps < $carry);
+                $cycle_pairs{$name} = _resolve_current_cycle_pair({ target_ent => $target, target_vp => $vps,
+                    step_vp => $numeric_cell->("${name}_rVCPU_Tactical"), current_ent => $numeric_cell->('Current - ENT'),
+                    current_vp => $numeric_cell->('Current - VCPU'), pool_size => ($pool_is_user_defined ? $cfg->{pool_cpu} : undef) });
+                $cycle_pairs{$name}{CappedWork} = { %{ _capped_work_for($vm_name, $name) }, bound => $target, entitlement => $target, limited => JSON::true,
+                                                    withoutProtection => { entitlement => _structural_shown_value($estimate), VPs => $numeric_cell->("${name}_rVCPU") } };
+            }
+        }
         # Protected level (v10 B7): the pair of this cycle is verified against the level reduction protection measured,
         # on the figures as resolved. A reduction below it with no stated policy is held at the installed pair.
         foreach my $name (keys %cycle_pairs)
         {
             _protected_level_hold($cycle_pairs{$name}, _protected_level_of($vm_name, $name, $numeric_cell->('Current - ENT')),
-                $numeric_cell->('Current - ENT'), $numeric_cell->('Current - VCPU'), $cfg->{pool_id});
+                $numeric_cell->('Current - ENT'), $numeric_cell->('Current - VCPU'), $cfg->{pool_id}, _protected_level_basis($vm_name));
         }
         # One VP of burst capacity (%VP_BURST_RULE): standard runs; the seasonal and predictive reports carry forecasts.
         _burst_apply(\%cycle_pairs, $vm_name, $cfg)
@@ -23604,6 +24096,9 @@ sub _write_standard_csv_report {
                     tacticalVPs => $numeric_cell->("${name}_rVCPU_Tactical"),
                     _tier_floor_record($core->{ProfileDebugInfo}{$name}),
                     _guarantee_record($core->{ProfileDebugInfo}{$name}),
+                    # A capped LPAR: its recurring served work and what it did to the target (%CAPPED_WORK_RULE). Always stated for
+                    # one, so that a plan made before the rule can be told from one that found nothing to protect.
+                    (($cfg->{is_capped} // 0) ? (cappedWork => _capped_work_record($pair->{CappedWork} // ($core->{ProfileDebugInfo}{$name} // {})->{'CappedWork'})) : ()),
                     ((ref(($core->{ProfileDebugInfo}{$name} // {})->{'ContestedLevelRecord'}) eq 'HASH')
                         ? (contestedLevel => $core->{ProfileDebugInfo}{$name}{'ContestedLevelRecord'}) : ()),
                     ((ref(($core->{ProfileDebugInfo}{$name} // {})->{'BusyShareRecord'}) eq 'ARRAY')
@@ -23718,9 +24213,31 @@ sub _write_standard_csv_report {
         my ($row_vm, $row, $planner_cells) = @$pending;
         # An LPAR no longer sampled on this frame: its row is a record, marked as such (B15).
         my $presence = _safe_dig($assimilation_map_ref, $row_vm, 'Presence');
+        my $role_of_row = _safe_dig($assimilation_map_ref, $row_vm, 'CoreResults', 'RoleResult');
+        # A capped LPAR (28 December 2026): what the resolved recommendation, after any VIOS or PowerHA policy, takes from the
+        # most it can consume. An event row that gives no recommendation has nothing to check.
+        my $capped_target;
+        if (_safe_dig($assimilation_map_ref, $row_vm, 'Configuration', 'is_capped') && ref($planner_cells) eq 'HASH'
+            && !$historic_event{$row_vm} && !$dates_withheld{$row_vm})
+        {
+            my $planning = $planner_cells->{'Planning Profile'} // '';
+            my $own_pair = _safe_dig($assimilation_map_ref, $row_vm, 'CoreResults', 'Profile_CurrentCycle', $planning);
+            my $role_target = (ref($role_of_row) eq 'HASH') ? $role_of_row->{TargetEnt} : undef;
+            my $work = (ref($own_pair) eq 'HASH' ? $own_pair->{CappedWork} : undef)
+                       // _safe_dig($assimilation_map_ref, $row_vm, 'CoreResults', 'ProfileDebugInfo', $planning, 'CappedWork');
+            $capped_target = $own_pair->{TargetEnt} if (ref($own_pair) eq 'HASH' && ref($own_pair->{CappedWork}) eq 'HASH' && !defined $role_target);
+            my $reduction = _capped_reduction({ installed => $row->[ $column{'Current - ENT'} ], cycle => $planner_cells->{'NFIT - ENT'},
+                target => $role_target // $capped_target // (exists $column{$planning} ? $row->[ $column{$planning} ] : undef), evidence => $CAPPED_WORK{$row_vm}, work => $work,
+                role => (defined $role_target ? 1 : 0) });
+            $assimilation_map_ref->{$row_vm}{CoreResults}{CappedReduction} = $reduction;
+            # A standby whose floor is set when the planning cycle is finalised: the counts go with the plan, for the final figures.
+            my $pending = (ref($proposals) eq 'HASH' && ref(_safe_dig($proposals, $row_vm, 'pendingRole')) eq 'HASH') ? 1 : 0;
+            $proposals->{$row_vm}{cappedReduction} = { %$reduction, (($pending && $CAPPED_WORK{$row_vm}) ? (evidence => { %{ $CAPPED_WORK{$row_vm} }, classes => {} }) : ()) }
+                if (ref($proposals) eq 'HASH' && ref($proposals->{$row_vm}) eq 'HASH');
+            $planner_cells->{'NFIT - Action'} = _capped_action($planner_cells->{'NFIT - Action'}, $reduction, defined $role_target);
+        }
         my $analysed_action = (ref($planner_cells) eq 'HASH') ? $planner_cells->{'NFIT - Action'} : undef;
         # A standby on a fixed standby entitlement (B13): marked, and marked apart where it could not be set.
-        my $role_of_row = _safe_dig($assimilation_map_ref, $row_vm, 'CoreResults', 'RoleResult');
         unshift @{ $structural_tags->{$row_vm} }, '[STANDBY_FIXED_RAISED]'
             if (ref($role_of_row) eq 'HASH' && ($role_of_row->{Source} // '') eq 'HA_STANDBY_FIXED' && ref($role_of_row->{Raised}) eq 'HASH');
         unshift @{ $structural_tags->{$row_vm} }, '[STANDBY_FIXED]'
@@ -23851,6 +24368,13 @@ sub _write_standard_csv_report {
             {
                 $target_ent //= (defined $column{$planning} && looks_like_number($row->[ $column{$planning} ] // '')) ? $row->[ $column{$planning} ] : undef;
                 $target_vp //= (defined $column{"${planning}_rVCPU"} && looks_like_number($row->[ $column{"${planning}_rVCPU"} ] // '')) ? $row->[ $column{"${planning}_rVCPU"} ] : undef;
+            }
+            if (defined $capped_target)
+            {
+                # The event estimate stays in the profile columns and in the plan's figures; the row's target lowers no cap below recurring work.
+                my $carry = int($capped_target) + (($capped_target - int($capped_target) > $FLOAT_EPSILON) ? 1 : 0);
+                $target_ent = $capped_target;
+                $target_vp = $carry if (defined $target_vp && looks_like_number($target_vp) && $target_vp < $carry);
             }
             ($target_ent, $target_vp) = (undef, undef) if ($dates_withheld{$row_vm} || $historic_event{$row_vm});      # not established, or not for this frame
             $planner_cells->{'Target EC'} = (defined $target_ent && looks_like_number($target_ent)) ? sprintf('%.2f', $target_ent) : '';
@@ -24532,7 +25056,8 @@ sub _cycle_finalise_frame
                                                  && ($pair->{NeedVP} // 0) < $cycle_step)) ? 1 : 0;
             $pair->{ReviewWhy} = _ha_width_review() if (defined $pair->{ReviewVP} && $st->{WidthBinds});
             # Protected level (B7): the pair as resolved here is verified against the level saved with the plan.
-            $level_held = _ha_standby_level_hold($pair, ($joint_before->{$vm} // {})->{protected}, $current_ent, $current_vp, $m->{poolId}, $width);
+            $level_held = _ha_standby_level_hold($pair, ($joint_before->{$vm} // {})->{protected}, $current_ent, $current_vp, $m->{poolId}, $width,
+                                                 ($m->{capped} ? 'recurring served work; the LPAR is capped' : undef));
             my $short = 0;
             ($matched, $short) = _ha_width_after_hold($width, $pair, $matched) if ($level_held);
             $action = join(' ', grep { defined $_ && $_ ne '' } _ha_standby_action({
@@ -24565,6 +25090,14 @@ sub _cycle_finalise_frame
         }
         # The row's tags for its VP width, made again on the width as finalised.
         $published->{alerts} = [ _ha_width_tags($m->{role}), grep { $_ ne '[STANDBY_VPS_MATCHED]' && $_ ne '[STANDBY_VPS_UNKNOWN]' } @{ $published->{alerts} // [] } ];
+        # A capped standby: what the final figures take from the most it can consume, from the counts saved with the plan.
+        if (ref($m->{cappedReduction}) eq 'HASH')
+        {
+            my $saved = $m->{cappedReduction};
+            my $final = _capped_reduction({ installed => $current_ent, cycle => $pair->{Ent}, target => $target_ent, evidence => $saved->{evidence}, work => $saved->{work}, role => 1 });
+            $m->{cappedReduction} = $final;
+            $action = _capped_action($action, $final, 1);
+        }
         if (ref($m->{poolMember}) eq 'HASH')
         {
             # As the pool check counts a role's target: no less than the PowerVM minimum of its VPs.
@@ -24965,7 +25498,7 @@ sub _rationale_purpose_table
               . 'in which to change them.' ],
         [ '3.2 EC & VP Count Checks', 'Confirm that each recommended entitlement can be configured on its VP count.' ],
         [ '3.3 Reduction Exposure Checks', 'See which entitlement reductions would have left busy work without its guarantee while its '
-              . 'pool was full.' ],
+              . 'pool was full, and which would lower a capped LPAR below CPU it consumed.' ],
         [ '3.4 Reduction Protection Checks', 'See which entitlement reductions were limited to avoid increasing the shared pool contention '
               . 'that was observed.' ],
         [ '3.5 VP Width Evidence', 'See the observed evidence beside each VP recommendation; it changes no figure.' ],
@@ -25394,10 +25927,18 @@ sub _plan_lpar_records
             push @attention, $tag_text{$tag} // "[$tag]";
         }
         push @attention, 'a VP increase is under review' if ($type eq '' && defined $cc->{reviewVPs});
+        # A capped LPAR reduced below CPU it consumed, or without the evidence to tell: never a clean result.
+        my $cap = (ref($m->{cappedReduction}) eq 'HASH') ? $m->{cappedReduction} : {};
+        if (($cap->{status} // '') eq 'exposure')
+        {
+            my ($which) = grep { _safe_dig($cap, 'exposure', $_, 'readings') } qw(cycle target);
+            push @attention, sprintf('capped, and used more than %.2f in %s', $cap->{exposure}{$which}{entitlement}, _capped_exposure_count($cap, $which));
+        }
         $r{attention} = \@attention;
 
         # Evidence that is missing behind this LPAR's figures.
         my @evidence;
+        push @evidence, "recurring work under the lower cap ($cap->{gap})" if (defined $cap->{gap});
         my $own_cut = (defined $r{installed}[0] && defined $number->($own->{entitlement}) && $own->{entitlement} < $r{installed}[0] - $STRUCTURAL_ENT_TOLERANCE) ? 1 : 0;
         my $cp = (ref($own->{cutProtection}) eq 'HASH') ? $own->{cutProtection} : undef;
         # Reduction protection concerns the LPAR's own target; it is reported only where the resolved recommendation reduces the entitlement.
@@ -31549,6 +32090,7 @@ sub _store_model_forecast_to_history {
             engine_version => $fingerprints_href->{engine_version},
             ((($fingerprints_href->{participants} // 'NONE') ne 'NONE') ? (participants => $fingerprints_href->{participants}) : ()),
             ((($fingerprints_href->{presence} // 'NONE') ne 'NONE') ? (presence => $fingerprints_href->{presence}) : ()),
+            ((($fingerprints_href->{capped} // 'NONE') ne 'NONE') ? (capped => $fingerprints_href->{capped}) : ()),
             # The observed history the forecast consumed (v10 D-039); absent where none could be verified.
             ((($fingerprints_href->{dependencies} // 'NONE') ne 'NONE') ? (dependencies => $fingerprints_href->{dependencies}) : ()),
         };
@@ -39360,6 +39902,9 @@ sub _seasonal_plan_and_snapshot
     my $plan = _event_window_plan($map_ref, _seasonal_frame_residents($map_ref, \@vm_order, $cache_dir, $presence_end));
     if (defined $log_fh && ref($log_fh))
     {
+        # Capped LPARs: what the event's own recommendation would take from the most they can consume, and what limited it.
+        my @capped = _capped_exposure_lines($map_ref, \@vm_order);
+        print {$log_fh} join("\n", '', '=' x 70, "Reductions of Capped LPARs (event $event_name)", '=' x 70, @capped[1 .. $#capped]), "\n" if (@capped);
         print {$log_fh} "\n", ('=' x 70), "\nEvent-Window Plan (event $event_name)\n", ('=' x 70), "\n",
             "  The checks below run on the figures of the event window, not on a standing target.\n";
     }
@@ -39839,7 +40384,7 @@ sub _capacity_plan_reference
         my $error = $@;
         if (ref($record) eq 'HASH')
         {
-            my $why = _stored_plan_method_mismatch($name, $record) // _stored_plan_unmarked_departures($cache, $record);
+            my $why = _stored_plan_method_mismatch($name, $record) // _stored_plan_unmarked_departures($cache, $record) // _stored_plan_unchecked_caps($record);
             return { Status => 'matching', Model => $name, Record => $record, Snapshot => basename($f->[2]), WindowEnd => $f->[0] }
                 unless (defined $why);
             $reason //= $why;
@@ -39860,6 +40405,23 @@ sub _stored_plan_method_mismatch
     my $bins = (ref($record) eq 'HASH' && ref($record->{settings}) eq 'HASH') ? $record->{settings}{engineBins} : undef;
     return undef if (ref($bins) eq 'HASH' && ($bins->{mode} // '') eq 'none');
     return 'a state-based plan made before that model measured each configuration state (it ran windowed decay)';
+}
+
+# Why a stored plan of a standard model made before reductions of capped LPARs were checked cannot be used, or undef
+# (28 December 2026): it reduces a capped LPAR and does not state its recurring served work. Pure.
+sub _stored_plan_unchecked_caps
+{
+    my ($record) = @_;
+    return undef unless (ref($record) eq 'HASH' && ref($record->{members}) eq 'HASH' && ref(_safe_dig($record, 'context', 'capacityPlan')) ne 'HASH');
+    foreach my $m (grep { ref($_) eq 'HASH' && $_->{capped} } values %{ $record->{members} })
+    {
+        my $p = _safe_dig($m, 'profiles', $m->{planningProfile} // '');
+        next if (ref($p) ne 'HASH' || ref($p->{cappedWork}) eq 'HASH');
+        return 'a plan made before reductions of capped LPARs were checked against their recurring work'
+            if (looks_like_number($p->{entitlement} // '') && looks_like_number($m->{installedEntitlement} // '')
+                && $p->{entitlement} < $m->{installedEntitlement} - $STRUCTURAL_ENT_TOLERANCE);
+    }
+    return undef;
 }
 
 # Why a stored event plan made before event reports judged presence cannot be used, or undef (28 December 2026): it sized an
@@ -42873,7 +43435,7 @@ sub _protection_report_lines
             # any other LPAR without a record was not assessed, and the reason is the state it lacks.
             $capped++ if ($map_ref->{ $cut->{vm} }{Configuration}{is_capped} // 0);
             push @out, (($map_ref->{ $cut->{vm} }{Configuration}{is_capped} // 0)
-                ? "$head; not applicable: capped LPAR (it never uses CPU above its entitlement, so pool contention does not affect the reduction)."
+                ? "$head; not applicable: capped LPAR (it never uses CPU above its entitlement, so pool contention does not affect the reduction). See Entitlement Cut Exposure."
                 : "$head; not assessed: no uncapped shared-processor state in the current configuration (processor mode not reported, or the LPAR changed mode).");
             next;
         }
@@ -43070,9 +43632,16 @@ sub _joint_evidence_for_plan
 # protection puts into the target (its tier's share), never above the installed entitlement. 0 where the
 # evidence shows no contested minute (nothing to protect). undef where it is not known: no evidence for
 # the LPAR's current state, no pool verdict, an event-window run, or reduction protection switched off.
+# For a capped LPAR it is its recurring served work (%CAPPED_WORK_RULE), which does not depend on the pool nor on the switch
+# of reduction protection; undef where that could not be assessed.
 sub _protected_level_of
 {
     my ($vm, $profile, $installed) = @_;
+    if (defined $vm && ref($CAPPED_WORK{$vm}) eq 'HASH')
+    {
+        my ($bound, $w) = _capped_work_bound($vm, $profile, $installed);
+        return defined $bound ? $bound : (($w->{status} // '') eq 'assessed') ? 0 : undef;
+    }
     return undef if (defined $cut_protection_flag && !$cut_protection_flag);
     my $t = (defined $vm && defined $profile && $CUT_PROTECTION_EVIDENCE{$vm}) ? $CUT_PROTECTION_EVIDENCE{$vm}{$profile} : undef;
     return undef unless (ref($t) eq 'HASH' && ref($t->{protection}) eq 'HASH' && ref($t->{eventEvidence}) ne 'HASH');
@@ -43083,6 +43652,13 @@ sub _protected_level_of
     return (grep { $_->{classified} } values %{ $t->{daily} // {} }) ? 0 : undef;
 }
 
+# What the protected level of an LPAR was measured on, in words, where it is not the contested minutes of its pool.
+sub _protected_level_basis
+{
+    my ($vm) = @_;
+    return (defined $vm && ref($CAPPED_WORK{$vm}) eq 'HASH') ? 'recurring served work; the LPAR is capped' : undef;
+}
+
 # SUBROUTINE: _protected_level_hold
 # PURPOSE:    Verifies the pair this cycle would configure against the LPAR's protected level, and
 #             holds it where a reduction would go below that level with no stated policy behind it.
@@ -43091,18 +43667,19 @@ sub _protected_level_of
 #             pair is not one PowerVM accepts, no pair is stated. The pair is changed in place.
 # ARGUMENTS:  1. pair from _resolve_current_cycle_pair  2. protected level (undef: not known)
 #             3. installed entitlement  4. installed VPs  5. pool ID (for the prerequisite)
+#             6. what the level was measured on, in words (undef: contested minutes)
 # RETURNS:    the outcome record when the pair was held, else undef
 sub _protected_level_hold
 {
-    my ($pair, $protected, $installed_ent, $installed_vp, $pool_id) = @_;
+    my ($pair, $protected, $installed_ent, $installed_vp, $pool_id, $basis) = @_;
     return undef unless (ref($pair) eq 'HASH' && defined $pair->{Ent} && ($pair->{Status} // '') ne 'HOLD');
     my $pool_binds = (grep { $_ eq 'POOL_SIZE' } @{ $pair->{Binding} // [] }) ? 1 : 0;
     my $o = _protected_level_outcome({ entitlement => $pair->{Ent}, installed => $installed_ent, protected => $protected,
         prerequisite => ($pool_binds ? sprintf('pool %s must allow %.2f for this LPAR first', $pool_id // '?', $protected // 0) : undef) });
     return undef unless (($o->{outcome} // '') =~ /^held/);
     my $held = _protected_level_held_pair($installed_ent, $installed_vp);
-    my $why = sprintf('a reduction to %.2f would leave the entitlement below its protected level of %.2f (busy work observed while its pool was contested)',
-                      $pair->{Ent}, $o->{required});
+    my $why = sprintf('a reduction to %.2f would leave the entitlement below its protected level of %.2f (%s)',
+                      $pair->{Ent}, $o->{required}, $basis // 'busy work observed while its pool was contested');
     $o->{was} = { entitlement => $pair->{Ent} + 0, VPs => $pair->{VP} };
     if ($held->{unresolved})
     {
@@ -43157,6 +43734,12 @@ sub _joint_members
         my $protected = ($state eq 'bound' && ref($rec->{bound}) eq 'HASH' && looks_like_number($rec->{bound}{ladder} // $rec->{bound}{busy} // ''))
                       ? 0 + ($rec->{bound}{ladder} // $rec->{bound}{busy})
                       : ($state eq 'noCompetition') ? 0 : undef;
+        # A capped LPAR: its recurring served work, saved with the plan; no level held, or none that could be assessed, are told apart.
+        if ($m->{capped} && ref($sized->{cappedWork}) eq 'HASH')
+        {
+            my $work = $sized->{cappedWork};
+            $protected = (($work->{status} // '') eq 'assessed') ? (looks_like_number($work->{bound} // '') ? $work->{bound} + 0 : 0) : undef;
+        }
         my $type = _safe_dig($m, 'role', 'type') // '';
         $out{$vm} = { pool => $pm->{pool_id} + 0, installed => $installed, cycle => $cycle, target => $target, profile => $profile,
                       floor => $floor, pending => $pending, capped => ($m->{capped} ? 1 : 0),
@@ -43254,7 +43837,7 @@ sub _joint_check_record
             next unless (defined $m->{$level});
             my $o = _protected_level_outcome({ entitlement => $m->{$level}, installed => $m->{installed}, protected => $m->{protected},
                 policy => $m->{policy}, prerequisite => ($m->{poolBinds} ? sprintf('pool %s must allow the protected level', $m->{pool}) : undef) });
-            $outcome{$level} = $o unless ($o->{outcome} eq 'notReduced');
+            $outcome{$level} = { %$o, ($m->{capped} ? (capped => 1) : ()) } unless ($o->{outcome} eq 'notReduced');
         }
         # A reduction already held for this level: this cycle's figure is the installed one, and the hold is the outcome.
         $outcome{cycle} = $m->{hold} if (ref($m->{hold}) eq 'HASH');
@@ -43444,6 +44027,7 @@ sub _joint_check_level_lines
         }
     }
     push @out, '  Protected level (measured by reduction protection in profile hours), against the final figures:';
+    push @out, '    For a capped LPAR it is its recurring served work.' if (grep { my $l = $levels->{$_}; grep { ref($_) eq 'HASH' && $_->{capped} } values %$l } keys %$levels);
     push @out, '    No LPAR with an entitlement reduction.' unless (%$levels);
     push @out, sprintf('    Met: %d LPAR%s.', scalar(keys %{ $by{met} }), (keys %{ $by{met} } == 1 ? '' : 's')) if ($by{met});
     push @out, sprintf('    Not known: %d LPAR%s (no protected level was recorded): %s.', scalar(keys %{ $by{notKnown} }), (keys %{ $by{notKnown} } == 1 ? '' : 's'),
@@ -43659,6 +44243,16 @@ sub _write_protection_replay
     return $path;
 }
 
+# The section where its pool part could not run: the capped LPARs are assessed all the same. Nothing where none is concerned.
+sub _log_capped_exposure
+{
+    my ($log_fh, $map_ref, $vm_order_aref, $why) = @_;
+    my @capped = _capped_exposure_lines($map_ref, $vm_order_aref);
+    return unless (@capped && defined $log_fh && ref($log_fh));
+    print {$log_fh} join("\n", '', '=' x 70, 'Entitlement Cut Exposure', '=' x 70, "  Uncapped LPARs: not evaluated: $why.", @capped, ''), "\n";
+    return;
+}
+
 sub _log_cut_exposure
 {
     my ($log_fh, $map_ref, $vm_order_aref, $profiles_aref, $tier_overrides_href, $cache_dir, $start_obj, $end_obj, $candidates,
@@ -43669,7 +44263,9 @@ sub _log_cut_exposure
 
     # Cuts on the planning profile, as the CSV shows them.
     my $population_of = _exposure_profile_populations();
-    my @cuts;
+    # A capped LPAR is assessed on its own consumption (_capped_exposure_lines): the pool cannot clear its reduction.
+    my @capped_out = _capped_exposure_lines($map_ref, $vm_order_aref);
+    my (@cuts, @capped_cuts);
     foreach my $vm (@$vm_order_aref)
     {
         my $vm_map  = $map_ref->{$vm};
@@ -43687,7 +44283,7 @@ sub _log_cut_exposure
         my $proposed = _structural_shown_value($core->{ProfileValues}{$planning});
         my $current  = _structural_shown_value($cfg->{entitlement});
         next unless (defined $proposed && defined $current && $proposed < $current - $STRUCTURAL_ENT_TOLERANCE);
-        push @cuts, { vm => $vm, planning => $planning, proposed => $proposed, current => $current,
+        push @{ ($cfg->{is_capped} // 0) ? \@capped_cuts : \@cuts }, { vm => $vm, planning => $planning, proposed => $proposed, current => $current,
                       population => $population_of->{$planning} // 'none' };
     }
     $summary{Cuts} = scalar @cuts;
@@ -43714,7 +44310,8 @@ sub _log_cut_exposure
     my $joint_evidence;
 
     my @out = ('', '=' x 70, 'Entitlement Cut Exposure', '=' x 70);
-    push @out, "  For each LPAR whose planning-profile entitlement is below its installed entitlement: how";
+    push @out, @capped_out ? "  For each uncapped LPAR whose planning-profile entitlement is below its installed one: how"
+                           : "  For each LPAR whose planning-profile entitlement is below its installed entitlement: how";
     push @out, "  often its busy work (PhysB) went above the proposal, minute by minute, whether today's";
     push @out, "  entitlement covered it, and whether that happened while its pool was full and other LPARs";
     push @out, "  were busy. Observations only; the CSV is unchanged.";
@@ -43725,7 +44322,7 @@ sub _log_cut_exposure
     my @shadow;
     if (!@cuts && !%protect && !$candidates && !$joint_followed)
     {
-        push @out, "  No planning-profile entitlement cut in this analysis.";
+        push @out, @capped_out ? "  No planning-profile entitlement cut of an uncapped LPAR in this analysis." : "  No planning-profile entitlement cut in this analysis.";
         $summary{Status} = 'noCuts';
         @protection_out = _protection_report_lines($map_ref, []);
     }
@@ -43734,7 +44331,7 @@ sub _log_cut_exposure
         push @out, "  Not evaluated: $reason.";
         $summary{Status} = 'unavailable';
         $summary{Reason} = $reason;
-        @protection_out = _protection_report_lines($map_ref, \@cuts, $reason);
+        @protection_out = _protection_report_lines($map_ref, [ @cuts, @capped_cuts ], $reason);
     }
     else
     {
@@ -43779,8 +44376,8 @@ sub _log_cut_exposure
         my $counts = @same_window ? _exposure_evaluate_window($pool_context, $exposure_context, \@same_window, $window_start, $window_end) : {};
         _protection_results($protection, $map_ref, $proposals_href);
         $joint_evidence = _joint_evidence($joint, $joint_members);
-        @protection_out = $disabled ? _protection_report_lines($map_ref, \@cuts, 'switched off with --no-cut-protection')
-                        : _protection_report_lines($map_ref, \@cuts, undef, $vm_order_aref);
+        @protection_out = $disabled ? _protection_report_lines($map_ref, [ @cuts, @capped_cuts ], 'switched off with --no-cut-protection')
+                        : _protection_report_lines($map_ref, [ @cuts, @capped_cuts ], undef, $vm_order_aref);
         _exposure_evaluate_window($pool_context, $exposure_context, $shadow, $from, $to) if defined $replay_from && @$shadow;
         if ($candidates)
         {
@@ -43797,7 +44394,7 @@ sub _log_cut_exposure
         push @out, sprintf("  Period checked: %s to %s (UTC).%s", _plain_day(substr(_pool_iso($window_start), 0, 10)),
             _plain_day(substr(_pool_iso($window_end - 86400), 0, 10)),
             ($counts->{physicalColumns} ? '' : " The frame's shared pool is not reported, so only the pools' own maximums are checked."));
-        push @out, _cut_population_note($map_ref, [ map { $_->{vm} } @cuts ]);
+        push @out, _cut_population_note($map_ref, [ map { $_->{vm} } @cuts ]) unless (@capped_out && !@cuts);
         my %trackers_of;
         push @{ $trackers_of{ $_->{vm} } }, $_ for @$trackers;
         my $advisory_summary_at = scalar @out;      # the advisory summary goes here, after the window line
@@ -43865,11 +44462,12 @@ sub _log_cut_exposure
                 ? sprintf("  %d reduction%s on %d LPAR%s need%s review before %s applied (%s).", $summary{Advisories}, ($summary{Advisories} == 1 ? '' : 's'),
                           scalar(uniq(@advised)), (scalar(uniq(@advised)) == 1 ? '' : 's'), ($summary{Advisories} == 1 ? 's' : ''),
                           ($summary{Advisories} == 1 ? 'it is' : 'they are'), join(', ', uniq(@advised)))
-                : '  No reduction needs review before it is applied.');
+                : !@capped_out ? '  No reduction needs review before it is applied.'
+                : @cuts ? '  No reduction of an uncapped LPAR needs review before it is applied.' : '  No reduction of an uncapped LPAR in this analysis.');
         $summary{PoolFull} = $counts->{poolFull};
         $summary{FrameLow} = $counts->{frameLow};
     }
-    push @out, '';
+    push @out, @capped_out, '';
     push @shadow, '', "Shadow entitlement candidates: unavailable ($reason)." if $candidates && !$exposure_context;
     $summary{DecisionRows} //= _shadow_decision_rows({ members => $candidates, unavailable => ($reason || 'not evaluated'),
         from => $start_obj->epoch, to => $end_obj->epoch + 86400, sizingStart => $start_obj->ymd, sizingEnd => $end_obj->ymd,
@@ -46600,6 +47198,8 @@ sub _compute_bucket_fingerprint {
     my $event_def_fp = _compute_event_definition_fingerprint($event_cfg);
     # The events combined with this one at its target occurrence (v10 D-035): 'NONE' where there are none.
     my $participants_fp_str = (defined $participants_fp && $participants_fp ne '') ? $participants_fp : 'NONE';
+    # Where the system holds capped LPARs: the rule their recommendations follow, so that a result stored before it is made again.
+    my $capped_fp_str = $exec_ctx->{capped_rule} // 'NONE';
     # The LPARs that are not on the frame at the analysis end (_presence_fingerprint).
     my $presence_fp_str = (defined $presence_fp && $presence_fp ne '') ? $presence_fp : 'NONE';
     my $exec_ctx_fp  = _compute_execution_context_fingerprint($exec_ctx, $model_type);
@@ -46634,6 +47234,7 @@ sub _compute_bucket_fingerprint {
         ($participants_fp_str ne 'NONE' ? (participants => $participants_fp_str) : ()),
         # Only where LPARs are not on the frame at the analysis end, for the same reason.
         ($presence_fp_str ne 'NONE' ? (presence => $presence_fp_str) : ()),
+        ($capped_fp_str ne 'NONE' ? (capped => $capped_fp_str) : ()),
     };
 
     return {
@@ -46646,6 +47247,7 @@ sub _compute_bucket_fingerprint {
         engine_version => $fingerprint_components->{engine_version},
         participants   => $participants_fp_str,
         presence       => $presence_fp_str,
+        capped         => $capped_fp_str,
     };
 }
 
@@ -46667,7 +47269,7 @@ sub _settle_presence_fingerprint
     return unless (ref($fingerprints) eq 'HASH' && ($fingerprints->{presence} // '') eq 'unknown' && !_sample_spans_outdated($cache));
     $fingerprints->{presence} = _presence_fingerprint(_departed_lpars($cache, $end_ymd));
     $fingerprints->{combined} = _combined_fingerprint({ map { ($_ => $fingerprints->{$_}) }
-        grep { !/^(?:combined|participants|presence)$/ || ($_ ne 'combined' && ($fingerprints->{$_} // 'NONE') ne 'NONE') } keys %$fingerprints });
+        grep { !/^(?:combined|participants|presence|capped)$/ || ($_ ne 'combined' && ($fingerprints->{$_} // 'NONE') ne 'NONE') } keys %$fingerprints });
     return;
 }
 
@@ -46978,6 +47580,11 @@ sub _should_reprocess_bucket {
         push @diff_reasons, "events combined with this one changed (an event entered or left the target occurrence, or its definition changed)";
     }
 
+    # Capped LPARs (28 December 2026): their event reports no longer recommend a cap below recurring work.
+    if (($stored_fp->{capped} // 'NONE') ne ($current_fp->{capped} // 'NONE'))
+    {
+        push @diff_reasons, "the rule for reductions of capped LPARs changed";
+    }
     # LPARs that are no longer on the frame at the analysis end, or are again (28 December 2026). 'unknown': the data was
     # staged again and no pass has read it yet, so the stored result cannot be said to be unchanged.
     if (($stored_fp->{presence} // 'NONE') ne ($current_fp->{presence} // 'NONE') || ($current_fp->{presence} // '') eq 'unknown') {
@@ -47267,6 +47874,7 @@ sub _translate_change_reason {
     my ($category, $detail) = @_;
 
     return 'configuration changed'              if $category eq 'config_changed' && $detail =~ /event configuration/;
+    return 'rule for capped LPARs changed'      if $category eq 'config_changed' && $detail =~ /reductions of capped LPARs/;
     return 'LPARs no longer sampled changed'    if $category eq 'config_changed' && $detail =~ /no longer sampled/;
     return 'analysis window changed'            if $category eq 'config_changed' && $detail =~ /execution context/;
     return 'upstream history updated'           if $category eq 'config_changed' && $detail =~ /upstream history/;
@@ -47731,6 +48339,7 @@ sub _execute_automatic_seasonal_discovery {
                 ? ($anchor_info->{anchor_bucket} // 'unknown')
                 : $bucket_key;
 
+            $exec_ctx->{capped_rule} = _capped_lpars_configured($current_cache_path) ? $CAPPED_WORK_RULE{version} : undef;
             my $spans_outdated = _sample_spans_outdated($current_cache_path);
             my $departed = _departed_lpars($current_cache_path, $exec_ctx->{presence_end});
             # An adaptive run stores nothing, so there is no stored result to be unchanged against: it always runs.
@@ -48855,6 +49464,7 @@ sub _execute_multiplicative_seasonal {
     }
     _mark_presence($assimilation_map, \@vm_order, $current_cache_path, $exec_ctx->{presence_end} // $exec_ctx->{effective_end_date}->ymd);     # governs every report of this run
     _settle_presence_fingerprint($exec_ctx->{_fingerprints}, $current_cache_path, $exec_ctx->{presence_end});
+    _capped_work_for_event($assimilation_map, \@vm_order, $current_cache_path, $exec_ctx->{cache_start_date}, $exec_ctx->{presence_end} // $exec_ctx->{effective_end_date}->ymd);
 
     # 5b. Correct PeakValue to reflect EVENT PERIOD only, not baseline period
     # The engine window may include baseline days (for efficiency), but PeakValue
@@ -49858,6 +50468,7 @@ sub _execute_recency_decay {
     }
     _mark_presence($assimilation_map, \@vm_order, $current_cache_path, $args_href->{presence_end} // $args_href->{effective_end_date}->ymd);     # governs every report of this run
     _settle_presence_fingerprint($args_href->{_fingerprints}, $current_cache_path, $args_href->{presence_end});
+    _capped_work_for_event($assimilation_map, \@vm_order, $current_cache_path, $args_href->{cache_start_date}, $args_href->{presence_end} // $args_href->{effective_end_date}->ymd);
 
     # 5. Log Global Configuration (Once)
     my $log_fh = $open_log_files{$args_href->{system_identifier}};
@@ -50293,6 +50904,7 @@ sub _execute_predictive_peak {
     }
     _mark_presence($assimilation_map, \@vm_order, $current_cache_path, $args_href->{presence_end} // $args_href->{effective_end_date}->ymd);     # governs every report of this run
     _settle_presence_fingerprint($args_href->{_fingerprints}, $current_cache_path, $args_href->{presence_end});
+    _capped_work_for_event($assimilation_map, \@vm_order, $current_cache_path, $args_href->{cache_start_date}, $args_href->{presence_end} // $args_href->{effective_end_date}->ymd);
 
     # Phase 6: Extract pre-computed history baseline (undef if --use-l1-baseline)
     #

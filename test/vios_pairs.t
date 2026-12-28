@@ -20,7 +20,7 @@ close $fh;
 my $code = '';
 for my $name (qw(_resolve_vm_tier_pattern_policy _vios_groups _align_vios_group _vios_pair_sentence
                  _vios_group_policy _vios_group_profile _combine_vios_group _vios_takeover_review
-                 _resolve_current_cycle_pair _ceil_ratio _apply_vios_alignment))
+                 _resolve_current_cycle_pair _ceil_ratio _capped_work_target _apply_vios_alignment))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -34,6 +34,8 @@ our \$FLOAT_EPSILON = 1e-9;
 our \$STRUCTURAL_ENT_TOLERANCE = 0.005;
 our \$MIN_ENT_PER_VP = $min_ent_per_vp;
 our \$VCPU_RATIO_MAX = $ratio_max;
+our \%CAPPED_BOUND;
+sub _capped_work_bound { return \$CAPPED_BOUND{ \$_[0] }; }    # the recurring work of a capped VIOS, where a case sets one
 our \$MISSION_CRITICAL_PROFILE_NAME = 'P-99W1';
 use JSON;
 our (\@VIOS_UNGROUPED, \@VIOS_INDEPENDENT, \$CURRENT_MGSYS, \%TEST_SETTINGS);
