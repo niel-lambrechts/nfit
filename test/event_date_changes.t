@@ -24,7 +24,7 @@ foreach my $name (qw(_event_window_changes _stored_occurrence_start _event_date_
                      _lpars_with_changed_exclusions _lpars_to_measure _exclusion_definitions_fingerprint _exclusion_days_for_vm _expand_date_range _resolve_layer_a_peak_from_snapshot _event_date_change_text _note_event_date_change _event_dates_withheld
                      _event_dates_withheld_rows _event_dates_request _event_changes_reason _event_changes_text _event_changes_marks _event_dates_action_text _explicit_event_windows determine_event_period
                      _get_recurring_monthly_period add_months days_in_month _safe_dig _snapshot_observations_usable
-                     _capacity_plan_build _capacity_plan_pair _capacity_plan_pools _capacity_plan_step_limit))
+                     _processor_mode _capacity_plan_build _capacity_plan_pair _capacity_plan_pools _capacity_plan_step_limit))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n";

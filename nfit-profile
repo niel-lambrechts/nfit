@@ -50,7 +50,9 @@ my $RIGHTSIZING_POLICY_CONTRACT_VERSION = '0.3.0';
 # before may hold either of two smoothings, so each bucket is made once again.
 # 1.2.0 (27 December 2026): a forecast with no measured occurrence behind it is withheld and stored as such; results made
 # before recommended the ordinary baseline for the event, so each bucket is made once again.
-my $SEASONAL_ENGINE_VERSION = '1.2.0';
+# 1.3.0 (27 December 2026): the frame and pool totals of an event plan count every shared-processor LPAR on the frame; plans made
+# before could leave out one without a pool ID or outside the event, so each bucket is made once again.
+my $SEASONAL_ENGINE_VERSION = '1.3.0';
 
 # --- Ceiling evidence of a stored event occurrence (v10 D-049) ---
 # An occurrence whose raw maximum reached $OCCURRENCE_EVIDENCE_FROM of its ceiling carries the engine's measure of how
@@ -19004,13 +19006,18 @@ sub _log_powerha_roles
 #             section and the CSV alerts are both derived from this result.
 # ARGUMENTS:  1. assimilation map (hashref)   2. VM order (arrayref)
 #             3. loaded profiles (arrayref)   4. configured VM tiers (hashref)
+#             5. LPARs on the frame outside the analysis (arrayref of members, as
+#                _seasonal_frame_residents gives them; for PoolsWithDefault and
+#                Unplaced only)
 # RETURNS:    hashref: Valid, Summary (PoolsAssessed, PoolShortfalls,
 #             WidthMismatches, OrderNotes; the last two count LPARs on their
-#             planning profile), Pools, VmFindings, Actionable (profile names).
+#             planning profile), Pools, VmFindings, Actionable (profile names),
+#             and for the event-window plan PoolsWithDefault and Unplaced (rows
+#             of the shared-processor LPARs without a known pool).
 # ==============================================================================
 sub _collect_structural_findings
 {
-    my ($map_ref, $vm_order_aref, $profiles_aref, $tier_overrides_href) = @_;
+    my ($map_ref, $vm_order_aref, $profiles_aref, $tier_overrides_href, $outside_aref) = @_;
 
     my %summary  = (PoolsAssessed => 0, PoolShortfalls => 0, WidthMismatches => 0, OrderNotes => 0);
     my %findings = (Valid => 0, Summary => \%summary, Pools => [], VmFindings => [], Actionable => []);
@@ -19134,8 +19141,14 @@ sub _collect_structural_findings
     my $pools = _assess_pool_entitlement_feasibility(\@members);
     $summary{PoolsAssessed}  = scalar(@$pools);
     # The same assessment with the default pool, for the event-window plan's frame line (D-053); the
-    # pool checks and their counts stay on the user-defined pools.
-    $findings{PoolsWithDefault} = _assess_pool_entitlement_feasibility(\@members, { include_default => 1 });
+    # pool checks and their counts stay on the user-defined pools. The frame counts LPARs as its own check does
+    # (_frame_allocation): dedicated processors are outside it, and an LPAR whose pool or processor mode is not
+    # known is counted, in no pool, so that a missing record never makes a plan fit (27 December 2026).
+    my @shared = grep { ($_->{processor_mode} // '') ne 'dedicated' } @members, @{ $outside_aref // [] };
+    $findings{PoolsWithDefault} = _assess_pool_entitlement_feasibility(\@shared, { include_default => 1 });
+    $findings{Unplaced} = [ map { { Vm => $_->{vm}, PlanningProfile => $_->{planning_profile}, Current => _structural_shown_value($_->{current_ent}),
+                                    Proposed => _structural_shown_value($_->{proposed_ent}), ModeKnown => (defined $_->{processor_mode} ? 1 : 0) } }
+                            grep { !looks_like_number($_->{pool_id} // '') } @shared ];
     $summary{PoolShortfalls} = scalar(grep { $_->{Status} eq 'SHORTFALL' } @$pools);
 
     $findings{Valid}      = 1;
@@ -39244,7 +39257,7 @@ sub _seasonal_plan_and_snapshot
     _protection_results($EVENT_EVIDENCE_STATUS->{Trackers}, $map_ref, $proposals)
         if (ref($EVENT_EVIDENCE_STATUS) eq 'HASH' && ref($EVENT_EVIDENCE_STATUS->{Trackers}) eq 'ARRAY');
 
-    my $plan = _event_window_plan($map_ref);
+    my $plan = _event_window_plan($map_ref, _seasonal_frame_residents($map_ref, \@vm_order, $cache_dir, ($end_obj ? $end_obj->ymd : undef)));
     if (defined $log_fh && ref($log_fh))
     {
         print {$log_fh} "\n", ('=' x 70), "\nEvent-Window Plan (event $event_name)\n", ('=' x 70), "\n",
@@ -39293,15 +39306,66 @@ sub _seasonal_plan_and_snapshot
         File::Spec->catfile($output_dir, sprintf('nfit-profile.%s.%s.proposal.%s.json', $sys_name, $model_name, $suffix)), $context));
 }
 
-# The pool-level view of the event's figures: { Pools => [ per user-defined pool ], Members => { LPAR => {...} } }.
+# Which LPARs draw on the frame beside those a seasonal run sized (27 December 2026). An event can be limited to some
+# LPARs; the others keep their entitlement during it. An LPAR no longer sampled at the analysis end is not on the
+# frame, as in a standard run (B15): it is marked in the map, and its figures are a record.
+# ARGUMENTS:  1. assimilation map (Presence is set for the LPARs of the run)  2. VM order  3. cache directory
+#             4. analysis end (YYYY-MM-DD)
+# RETURNS:    { Outside => [ members as _collect_structural_findings makes them, installed entitlement only ],
+#               Left => { LPAR => its last sampled day, or '' } }
+sub _seasonal_frame_residents
+{
+    my ($map_ref, $vm_order_aref, $cache_dir, $end_ymd) = @_;
+    my %out = (Outside => [], Left => {});
+    return \%out unless (defined $cache_dir && defined $end_ymd);
+    my $spans = _sample_spans($cache_dir, $end_ymd) // {};
+    my $span_of = sub { my ($vm) = @_; return (ref($spans->{$vm}) eq 'HASH') ? $spans->{$vm} : {}; };
+    my $gone = sub { my ($span) = @_; return ($span->{noneInPeriod} || !_lpar_present($span->{lastDay}, $end_ymd)) ? 1 : 0; };
+    my %analysed;
+    foreach my $vm (grep { ref($map_ref->{$_}) eq 'HASH' } @{ $vm_order_aref // [] })
+    {
+        $analysed{$vm} = 1;
+        my $span = $span_of->($vm);
+        $map_ref->{$vm}{Presence} = { %$span, left => $gone->($span), daysBefore => _days_before_end($span->{lastDay}, $end_ymd) };
+        $out{Left}{$vm} = $span->{lastDay} // '' if ($map_ref->{$vm}{Presence}{left});
+    }
+    my $states = _exposure_load_states($cache_dir);
+    my $end = Time::Piece->strptime($end_ymd, '%Y-%m-%d')->epoch + 86400;
+    foreach my $vm (sort grep { !$analysed{$_} && ref($states->{$_}) eq 'ARRAY' } keys %{ $states // {} })
+    {
+        my $span = $span_of->($vm);
+        if ($gone->($span))
+        {
+            $out{Left}{$vm} = $span->{lastDay} if (defined $span->{lastDay});      # one first sampled after the period is not named
+            next;
+        }
+        # The configuration at the analysis end: the last state that had begun by then.
+        my ($state) = sort { $b->{start_epoch} <=> $a->{start_epoch} }
+                      grep { ref($_) eq 'HASH' && ref($_->{metadata}) eq 'HASH' && looks_like_number($_->{start_epoch} // '') && $_->{start_epoch} < $end } @{ $states->{$vm} };
+        next unless ($state);
+        my $meta = $state->{metadata};
+        my ($mode, $basis) = _processor_mode({ %$meta, is_capped => $meta->{capped} });
+        push @{ $out{Outside} }, { vm => $vm, pool_id => $meta->{pool_id}, pool_cpu => $meta->{pool_cpu}, current_ent => $meta->{entitlement},
+                                   processor_mode => $mode, processor_mode_basis => $basis };
+    }
+    return \%out;
+}
+
+# The pool-level view of the event's figures: { Pools => [ per shared pool ], Unplaced => the LPARs without a known pool
+# (one record as a pool's, no pool ID) or undef, Frame => their total, Members => { LPAR => {...} }, and the residents
+# it was made on: Outside, Left }. $residents: from _seasonal_frame_residents (optional).
 sub _event_window_plan
 {
-    my ($map_ref) = @_;
-    my $findings = _collect_structural_findings($map_ref, \@vm_order, \@profiles, \%vm_tier_overrides);
-    my (@pools, %members);
+    my ($map_ref, $residents) = @_;
+    $residents = {} unless (ref($residents) eq 'HASH');
+    my $findings = _collect_structural_findings($map_ref, \@vm_order, \@profiles, \%vm_tier_overrides, $residents->{Outside});
+    my (@pools, %members, $unplaced);
+    my %outside = map { ($_->{vm} => 1) } @{ $residents->{Outside} // [] };
     # Every shared pool, the default pool included (D-053): its members' guarantees and the borrowing
     # they rely on are part of the frame's requirement, and its size is the frame's shared processors.
-    foreach my $pool (@{ $findings->{PoolsWithDefault} // $findings->{Pools} // [] })
+    # An LPAR whose pool is not known draws on the same processors: it is in the frame, and in no pool.
+    my @unplaced = @{ $findings->{Unplaced} // [] };
+    foreach my $pool (@{ $findings->{PoolsWithDefault} // $findings->{Pools} // [] }, (@unplaced ? { Members => \@unplaced } : ()))
     {
         my ($guarantees, $relied, $withheld, $known) = (0, 0, 0, 1);
         foreach my $row (@{ $pool->{Members} // [] })
@@ -39332,27 +39396,62 @@ sub _event_window_plan
                     $withheld++;
                 }
             }
-            $members{ $row->{Vm} } = \%member;
+            $members{ $row->{Vm} } = \%member unless ($outside{ $row->{Vm} });
         }
         my $ceiling = $pool->{Ceiling};
         my $requirement = $guarantees + $relied;
-        push @pools, { PoolId => $pool->{PoolId}, Ceiling => $ceiling, Members => scalar(@{ $pool->{Members} // [] }),
+        my %entry = ( PoolId => $pool->{PoolId}, Ceiling => $ceiling, Members => scalar(@{ $pool->{Members} // [] }),
                        Guarantees => $guarantees, Withheld => $withheld, Relied => $relied, Requirement => $requirement, Known => $known,
                        Verdict => (!$known || !defined $ceiling) ? 'unknown'
                                 : ($guarantees > $ceiling + $STRUCTURAL_ENT_TOLERANCE) ? 'guaranteesExceedMaximum'
-                                : ($requirement > $ceiling + $STRUCTURAL_ENT_TOLERANCE) ? 'borrowingUnresolved' : 'withinMaximum' };
+                                : ($requirement > $ceiling + $STRUCTURAL_ENT_TOLERANCE) ? 'borrowingUnresolved' : 'withinMaximum' );
+        if (defined $pool->{PoolId})
+        {
+            push @pools, \%entry;
+            next;
+        }
+        $unplaced = { %entry, Names => [ map { $_->{Vm} } @unplaced ], ModeUnknown => scalar(grep { !$_->{ModeKnown} } @unplaced) };
     }
     # The frame: every shared-pool LPAR draws on the same shared processors, whatever its pool. The
     # default pool's size, as its members report it, is taken as that number.
     my ($default) = grep { $_->{PoolId} == 0 } @pools;
-    my %frame = (Guarantees => sum0(map { $_->{Guarantees} } @pools), Relied => sum0(map { $_->{Relied} } @pools),
-                 Withheld => sum0(map { $_->{Withheld} } @pools), Members => sum0(map { $_->{Members} } @pools),
-                 Ceiling => ($default ? $default->{Ceiling} : undef), Known => ((grep { !$_->{Known} } @pools) ? 0 : 1));
+    my @all = (@pools, ($unplaced // ()));
+    my %frame = (Guarantees => sum0(map { $_->{Guarantees} } @all), Relied => sum0(map { $_->{Relied} } @all),
+                 Withheld => sum0(map { $_->{Withheld} } @all), Members => sum0(map { $_->{Members} } @all),
+                 Ceiling => ($default ? $default->{Ceiling} : undef), Known => ((grep { !$_->{Known} } @all) ? 0 : 1));
     $frame{Requirement} = $frame{Guarantees} + $frame{Relied};
-    $frame{Verdict} = (!$frame{Known} || !defined $frame{Ceiling}) ? 'unknown'
+    # The known guarantees alone above the shared processors are a shortfall, whatever an unknown entitlement adds.
+    $frame{Verdict} = !defined $frame{Ceiling} ? 'unknown'
                     : ($frame{Guarantees} > $frame{Ceiling} + $STRUCTURAL_ENT_TOLERANCE) ? 'guaranteesExceedMaximum'
+                    : !$frame{Known} ? 'unknown'
                     : ($frame{Requirement} > $frame{Ceiling} + $STRUCTURAL_ENT_TOLERANCE) ? 'borrowingUnresolved' : 'withinMaximum';
-    return { Pools => \@pools, Members => \%members, Frame => \%frame };
+    return { Pools => \@pools, Unplaced => $unplaced, Members => \%members, Frame => \%frame,
+             Outside => $residents->{Outside} // [], Left => $residents->{Left} // {} };
+}
+
+# Who is in the frame figures of a seasonal run beside the LPARs it sized at a known pool, and who is not: said wherever
+# there is one, so that the total can be reconciled. $plan: from _event_window_plan. Pure.
+sub _seasonal_frame_count_lines
+{
+    my ($plan) = @_;
+    my @lines;
+    my $n = sub { my ($count) = @_; return sprintf('%d LPAR%s', $count, ($count == 1 ? '' : 's')); };
+    my $wrap = sub { return _rationale_wrap($_[0], '  ', '    '); };
+    my @outside = grep { ($_->{processor_mode} // '') ne 'dedicated' } @{ $plan->{Outside} // [] };
+    push @lines, $wrap->(sprintf('Counted at the installed entitlement: %s outside this event (%.2f processing units).', $n->(scalar @outside),
+                                 sum0(map { _structural_shown_value($_->{current_ent}) // 0 } @outside))) if (@outside);
+    if (my $unplaced = $plan->{Unplaced})
+    {
+        push @lines, $wrap->(sprintf('Pool not known: %s (%s)%s. Counted for the frame. The pool checks leave %s out: confirm the pool on the HMC.',
+            $n->($unplaced->{Members}), join(', ', sort @{ $unplaced->{Names} }),
+            ($unplaced->{ModeUnknown} ? sprintf(', %d of them of unknown processor mode and counted as shared', $unplaced->{ModeUnknown}) : ''),
+            ($unplaced->{Members} == 1 ? 'it' : 'them')));
+    }
+    my %left = %{ $plan->{Left} // {} };
+    push @lines, $wrap->(sprintf('Not counted: %s no longer sampled at the analysis end (%s). Confirm where %s before acting on %s.', $n->(scalar keys %left),
+        join(', ', map { $left{$_} ne '' ? sprintf('%s, last on %s', $_, _plain_day($left{$_})) : $_ } sort keys %left),
+        (keys %left == 1 ? ('it runs', 'its figures') : ('they run', 'their figures')))) if (%left);
+    return @lines;
 }
 
 sub _event_window_plan_lines
@@ -39364,14 +39463,21 @@ sub _event_window_plan_lines
         '  occurrences showed no competition. Past quiet occurrences permit that; they do not show that the',
         '  pool can lend the same at the forecast level. The figures assume the members\' peaks coincide.');
     my @pools = @{ $plan->{Pools} // [] };
-    if (!@pools)
+    my $unplaced = $plan->{Unplaced};
+    if (!@pools && !$unplaced)
     {
-        push @lines, '  No shared-pool LPAR with a recommendation in this run.', '';
+        push @lines, '  No shared-processor LPAR with a recommendation in this run.', '';
         return @lines;
     }
     push @lines, sprintf('  %-6s %8s %8s %11s %9s %12s  %s', 'Pool', 'Members', 'Maximum', 'Guarantees', 'Withheld', 'Relied on', 'Reading');
-    foreach my $p (@pools, (ref($plan->{Frame}) eq 'HASH' ? { %{ $plan->{Frame} }, Frame => 1, PoolId => -1 } : ()))
+    foreach my $p (@pools, ($unplaced // ()), (ref($plan->{Frame}) eq 'HASH' ? { %{ $plan->{Frame} }, Frame => 1, PoolId => -1 } : ()))
     {
+        if (!defined $p->{PoolId})
+        {
+            push @lines, sprintf('  %-6s %8d %8s %11.2f %9d %12.2f  %s', '-', $p->{Members}, '-', $p->{Guarantees}, $p->{Withheld}, $p->{Relied},
+                                 'pool not known: counted in the frame, checked against no pool');
+            next;
+        }
         # The frame and the default pool are measured against the shared processors (D-053), which no pool
         # maximum raises: their readings name them, and the Pool and VP Checks (user-defined pools) are not cited.
         my $shared = ($p->{Frame} || $p->{PoolId} == 0) ? 1 : 0;
@@ -39394,7 +39500,7 @@ sub _event_window_plan_lines
     # The advice to raise a pool maximum is for user-defined pools; the default pool is read with the frame.
     my $unresolved = scalar(grep { $_->{PoolId} != 0 && ($_->{Verdict} eq 'borrowingUnresolved' || $_->{Verdict} eq 'unknown') } @pools);
     my $frame_verdict = (ref($plan->{Frame}) eq 'HASH') ? $plan->{Frame}{Verdict} : 'unknown';
-    push @lines, '', ($frame_verdict eq 'withinMaximum' ? '  Frame: the guarantees and the relied-on borrowing of all shared-pool LPARs fit the shared processors.'
+    push @lines, '', ($frame_verdict eq 'withinMaximum' ? '  Frame: the guarantees and the relied-on borrowing of these LPARs fit the shared processors.'
         : $frame_verdict eq 'borrowingUnresolved' ? '  Frame: the relied-on borrowing does not fit the shared processors if peaks coincide: unresolved.'
         : $frame_verdict eq 'guaranteesExceedMaximum' ? '  Frame: the guarantees alone exceed the shared processors.'
         : '  Frame: not assessed (the size of the default pool, or a member\'s entitlement, is unknown).');
@@ -39405,10 +39511,11 @@ sub _event_window_plan_lines
                           $short, ($short == 1 ? '' : 's'), ($short == 1 ? 'its' : 'their')) : ()),
         ($unresolved
             ? sprintf('  %d pool%s with future borrowing capacity unresolved. Before the event: raise the pool maximum, restore the', $unresolved, ($unresolved == 1 ? '' : 's'))
-            : $short ? () : '  No pool is short at its maximum on these figures.'),
+            : $short ? () : @pools ? '  No pool is short at its maximum on these figures.' : '  No pool was checked: no LPAR reports its pool ID.'),
         ($unresolved ? '  guarantee of the members concerned for the event window, or accept the reliance knowingly.' : ()),
-        '  Frame: every shared-pool LPAR of this system against the size of the default pool as its members report',
-        '  it. Dedicated processors, other reservations and activations are not in these figures.',
+        '  Frame: every shared-processor LPAR of this system in the staged data against the size of the default pool',
+        '  as its members report it. Dedicated processors, other reservations and activations are not in these figures.',
+        _seasonal_frame_count_lines($plan),
         '  Not assessed: whether the forecast level will meet competition that past occurrences did not.', '';
     return @lines;
 }
@@ -39851,10 +39958,19 @@ sub _capacity_plan_build
         }
     }
 
-    # Pools on the planned entitlements (P5): a member without a plan keeps what it has.
-    my @pool_members;
+    # Pools on the planned entitlements (P5): a member without a plan keeps what it has, and so does an LPAR on the
+    # frame outside the event. One no longer sampled at the analysis end is in no total; its row says so.
+    my $left = _safe_dig($ctx, 'windowPlan', 'Left') // {};
+    my @pool_members = map { { vm => $_->{vm}, pool_id => $_->{pool_id}, pool_cpu => $_->{pool_cpu}, ent => _structural_shown_value($_->{current_ent}),
+                               relied => 0, platform => 0, mode => $_->{processor_mode} } } @{ _safe_dig($ctx, 'windowPlan', 'Outside') // [] };
     foreach my $r (@rows)
     {
+        if (exists $left->{ $r->{vm} })
+        {
+            $r->{relied} = 0;
+            push @{ $r->{unresolved} }, 'not sampled at the analysis end';
+            next;
+        }
         my $ent = $r->{pair} ? $r->{pair}{Ent} : $r->{installedEnt};
         my $w = _safe_dig($ctx, 'windowPlan', 'Members', $r->{vm});
         my $relied = 0;
@@ -39866,9 +39982,11 @@ sub _capacity_plan_build
         }
         $r->{relied} = $relied;
         push @pool_members, { vm => $r->{vm}, pool_id => $r->{pool}, pool_cpu => $r->{poolSize}, ent => $ent, relied => $relied,
-                              platform => ($r->{pair} ? $r->{pair}{PlatformEnt} : 0) };
+                              platform => ($r->{pair} ? $r->{pair}{PlatformEnt} : 0), mode => (_processor_mode($ctx->{configuration}{ $r->{vm} }))[0] };
     }
-    my $pools = _capacity_plan_pools(\@pool_members);
+    # The frame counts every LPAR that uses its shared processors, whether or not its pool is known.
+    my @shared = grep { ($_->{mode} // '') ne 'dedicated' } @pool_members;
+    my $pools = _capacity_plan_pools(\@shared);
     my %pool_of = map { ($_->{PoolId} => $_) } @$pools;
     # What the provisional estimates of withheld LPARs would add to their pool: for the pool-reduction check, which
     # must not read a withheld requirement as spare capacity.
@@ -39903,7 +40021,8 @@ sub _capacity_plan_build
     my %totals = (Increases => scalar(@increase), AddEnt => 0 + sprintf('%.2f', sum0(map { $_->{pair}{AddEnt} } @increase)),
                   AddVP => sum0(map { $_->{pair}{AddVP} } @increase), Retained => scalar(@retain),
                   RetainedEnt => 0 + sprintf('%.2f', sum0(map { $_->{installedEnt} // 0 } @retain)),
-                  Shared => 0 + sprintf('%.2f', sum0(map { $_->{ent} // 0 } grep { looks_like_number($_->{pool_id} // '') } @pool_members)));
+                  Shared => 0 + sprintf('%.2f', sum0(map { $_->{ent} // 0 } @shared)), SharedCount => scalar(@shared),
+                  SharedUnknown => [ sort map { $_->{vm} } grep { !defined $_->{ent} } @shared ]);
     return { Rows => \@rows, Pools => $pools, Totals => \%totals };
 }
 
@@ -39944,38 +40063,49 @@ sub _event_withheld_lines
 
 # The "Seasonal Capacity Plan" rationale section (P10: increases, prerequisites and unresolved
 # dependencies in full; LPARs already covered summarised).
-# The frame lines of the Seasonal Capacity Plan: the entitlements the plan keeps or raises for the shared-processor
-# LPARs analysed, against the frame's shared processors (the default pool's size as its members report it, from
-# the event-window plan), with the event's own guarantees and the borrowing relied on beside them. Without a known
-# size the frame is said not to be checked. Dedicated processors and LPARs not analysed are not counted.
+# The frame lines of the Seasonal Capacity Plan: the entitlements the plan keeps or raises, with those installed on the
+# shared-processor LPARs outside the event, against the frame's shared processors (the default pool's size as its
+# members report it, from the event-window plan), with the event's own guarantees and the borrowing relied on beside
+# them. Without a known size the frame is said not to be checked, and nothing is said to fit while an entitlement is
+# not known. Dedicated processors and LPARs without staged data are not counted.
 sub _capacity_plan_frame_lines
 {
     my ($plan, $ctx) = @_;
     my $frame = (ref($ctx) eq 'HASH' && ref($ctx->{windowPlan}) eq 'HASH' && ref($ctx->{windowPlan}{Frame}) eq 'HASH')
               ? $ctx->{windowPlan}{Frame} : {};
     my ($planned, $size) = ($plan->{Totals}{Shared} // 0, $frame->{Ceiling});
-    unless (defined $size && looks_like_number($size) && $size > 0 && $frame->{Known})
+    my $count = $plan->{Totals}{SharedCount};
+    my $lpars = defined($count) ? sprintf('%d shared-processor LPAR%s', $count, ($count == 1 ? '' : 's')) : 'the shared-processor LPARs';
+    my @counted = _seasonal_frame_count_lines(_safe_dig($ctx, 'windowPlan') // {});
+    unless (defined $size && looks_like_number($size) && $size > 0)
     {
-        return _rationale_wrap(sprintf('Frame: %.2f processing units of entitlement planned for the shared-processor LPARs analysed; '
-                                       . 'whether the frame has enough processors for them is not checked (its size is not known).', $planned),
-                               '  ', '    ');
+        return (_rationale_wrap(sprintf('Frame: %.2f processing units of entitlement planned for %s; '
+                                        . 'whether the frame has enough processors for them is not checked (its size is not known).', $planned, $lpars),
+                                '  ', '    '), @counted);
     }
     my $event = sprintf('the event guarantees alone %.2f, with the borrowing relied on %.2f', $frame->{Guarantees} // 0,
                         ($frame->{Guarantees} // 0) + ($frame->{Relied} // 0));
     if ($planned > $size + $STRUCTURAL_ENT_TOLERANCE)
     {
-        return _rationale_wrap(sprintf('Frame first: the planned entitlements of the shared-processor LPARs analysed (%.2f processing '
-                                       . 'units, installed allocations kept) exceed the shared processors (%.2f) by %.2f (%s). Raising a '
-                                       . 'pool maximum adds no processors: the frame needs more shared processors, or less entitlement '
-                                       . 'elsewhere, before the changes below can all be made. Dedicated processors and LPARs not analysed '
-                                       . 'are not counted.', $planned, $size, $planned - $size, $event), '  ', '    ');
+        return (_rationale_wrap(sprintf('Frame first: the planned entitlements of %s (%.2f processing '
+                                        . 'units, installed allocations kept) exceed the shared processors (%.2f) by %.2f (%s). Raising a '
+                                        . 'pool maximum adds no processors: the frame needs more shared processors, or less entitlement '
+                                        . 'elsewhere, before the changes below can all be made. Dedicated processors and LPARs without '
+                                        . 'staged data are not counted.', $lpars, $planned, $size, $planned - $size, $event), '  ', '    '), @counted);
+    }
+    my @unknown = @{ $plan->{Totals}{SharedUnknown} // [] };
+    if (@unknown || !$frame->{Known})
+    {
+        return (_rationale_wrap(sprintf('Frame: not settled. The known planned entitlements (%.2f processing units) are within the shared '
+                                        . 'processors (%.2f), but the entitlement of %s is not known.', $planned, $size,
+                                        (@unknown ? join(', ', @unknown) : 'an LPAR')), '  ', '    '), @counted);
     }
     my $requirement = ($frame->{Guarantees} // 0) + ($frame->{Relied} // 0);
-    return _rationale_wrap(($requirement > $size + $STRUCTURAL_ENT_TOLERANCE)
-        ? sprintf('Frame: the planned entitlements (%.2f processing units) fit the shared processors (%.2f), but the event\'s borrowing '
-                  . 'relied on does not if peaks coincide (%s): unresolved (see the Event-Window Plan).', $planned, $size, $event)
-        : sprintf('Frame: the planned entitlements (%.2f processing units) fit the shared processors (%.2f) (%s). Dedicated processors '
-                  . 'and LPARs not analysed are not counted.', $planned, $size, $event), '  ', '    ');
+    return (_rationale_wrap(($requirement > $size + $STRUCTURAL_ENT_TOLERANCE)
+        ? sprintf('Frame: the planned entitlements of %s (%.2f processing units) fit the shared processors (%.2f), but the event\'s borrowing '
+                  . 'relied on does not if peaks coincide (%s): unresolved (see the Event-Window Plan).', $lpars, $planned, $size, $event)
+        : sprintf('Frame: the planned entitlements of %s (%.2f processing units) fit the shared processors (%.2f) (%s). Dedicated processors '
+                  . 'and LPARs without staged data are not counted.', $lpars, $planned, $size, $event), '  ', '    '), @counted);
 }
 
 sub _capacity_plan_lines
@@ -40035,7 +40165,8 @@ sub _capacity_plan_lines
     }
     elsif (@{ $plan->{Pools} })
     {
-        push @lines, '  Pool changes needed first: none; every user-defined pool holds the planned entitlements.';
+        push @lines, _rationale_wrap('Pool changes needed first: none; every user-defined pool holds the planned entitlements'
+                                     . (_safe_dig($ctx, 'windowPlan', 'Unplaced') ? ' of the LPARs known to be in it.' : '.'), '  ', '    ');
     }
 
     # Withheld recommendations come before the increases: what has to be measured, and for which LPARs.

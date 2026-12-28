@@ -19,7 +19,7 @@ my $code = "package UUT;\nuse JSON::PP; BEGIN { *JSON:: = \\%JSON::PP:: unless d
          . "use Scalar::Util qw(looks_like_number);\nuse List::Util qw(sum sum0 min max);\n"
          . "our (\@vm_order, \@profiles, \%vm_tier_overrides);\nour \$STRUCTURAL_ENT_TOLERANCE = 0.005;\nour \$FINDINGS;\n"
          . "sub _collect_structural_findings { return \$FINDINGS }\nsub _profile_tier_floor { return undef }\n";
-for my $name (qw(_event_window_plan _event_window_plan_lines _safe_dig _structural_shown_value))
+for my $name (qw(_event_window_plan _seasonal_frame_count_lines _event_window_plan_lines _rationale_wrap _plain_day _safe_dig _structural_shown_value))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
@@ -47,7 +47,7 @@ ok(abs($plan->{Frame}{Requirement} - 6.6) < 1e-9 && $plan->{Frame}{Verdict} eq '
 my @lines = UUT::_event_window_plan_lines('ev', $plan);
 is(scalar(grep { /^  0 \(def\).*fit in the shared processors$/ } @lines), 1, 'the default pool is read against the shared processors');
 is(scalar(grep { /^  Frame .*fit in the shared processors$/ } @lines), 1, '... and so is the frame row');
-is(scalar(grep { /Frame: the guarantees and the relied-on borrowing of all shared-pool LPARs fit the shared processors/ } @lines), 1,
+is(scalar(grep { /Frame: the guarantees and the relied-on borrowing of these LPARs fit the shared processors/ } @lines), 1,
    'the frame verdict is stated');
 $default->{Ceiling} = 3;                                   # the default pool's members alone exceed its size
 @lines = UUT::_event_window_plan_lines('ev', UUT::_event_window_plan($map));
@@ -58,5 +58,31 @@ $default->{Ceiling} = 10;
 $UUT::FINDINGS = { Pools => [ $user ] };
 $plan = UUT::_event_window_plan($map);
 is($plan->{Frame}{Verdict}, 'unknown', 'without the default pool the frame is not assessed (as before)');
+
+
+# --- LPARs without a known pool are in the frame and in no pool (27 December 2026) ---
+my $lost = { Vm => 'vmX', Current => 1.0, Proposed => 4.0, PlanningProfile => 'G3', ModeKnown => 1 };
+$UUT::FINDINGS = { Pools => [ $user ], PoolsWithDefault => [ $default, $user ], Unplaced => [ $lost ] };
+$plan = UUT::_event_window_plan($map);
+ok(abs($plan->{Frame}{Guarantees} - 9.7) < 1e-9 && $plan->{Frame}{Members} == 4 && $plan->{Frame}{Verdict} eq 'borrowingUnresolved',
+   'the frame counts it: 9.70 with 0.90 relied on no longer fit in 10');
+is(join(',', map { $_->{PoolId} } @{ $plan->{Pools} }), '0,7', 'it is in no pool');
+is($plan->{Members}{vmX}{entitlement}, 4, 'and it has its record');
+@lines = UUT::_event_window_plan_lines('ev', $plan);
+is(scalar(grep { /^  - .*pool not known: counted in the frame, checked against no pool$/ } @lines), 1, 'it has a row of its own');
+
+$UUT::FINDINGS = { Pools => [], PoolsWithDefault => [], Unplaced => [ $lost ] };
+$plan = UUT::_event_window_plan($map);
+is($plan->{Frame}{Verdict}, 'unknown', 'no pool known at all: the frame has no size and is not assessed');
+@lines = UUT::_event_window_plan_lines('ev', $plan);
+is(scalar(grep { /No shared-processor LPAR/ } @lines), 0, '... but the LPAR is not said to be absent');
+is(scalar(grep { /^  Frame +1 +unknown +4\.00/ } @lines), 1, '... and its guarantee is in the total');
+is(scalar(grep { /No pool was checked/ } @lines) . scalar(grep { /No pool is short/ } @lines), '10', '... and no pool is said to be sufficient');
+
+# --- An entitlement that is not known ---
+$UUT::FINDINGS = { Pools => [], PoolsWithDefault => [ { %$default, Ceiling => 10 } ], Unplaced => [ { Vm => 'vmY', ModeKnown => 0 } ] };
+is(UUT::_event_window_plan($map)->{Frame}{Verdict}, 'unknown', 'an unknown entitlement: no fit is claimed');
+$UUT::FINDINGS->{PoolsWithDefault}[0]{Ceiling} = 3;
+is(UUT::_event_window_plan($map)->{Frame}{Verdict}, 'guaranteesExceedMaximum', 'the known guarantees alone too large: a shortfall whatever is missing');
 
 done_testing();

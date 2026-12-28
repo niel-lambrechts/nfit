@@ -30,7 +30,7 @@ my $code = "package UUT; use Scalar::Util qw(looks_like_number); use List::Util 
          . "use Time::Piece; use Time::Seconds; use File::Basename qw(basename);\n"
          . "our \$FLOAT_EPSILON = 1e-9; our \$MIN_ENT_PER_VP = 0.05; our \$STRUCTURAL_ENT_TOLERANCE = 0.005; our \$PRESENCE_GRACE_DAYS = 2;\n";
 foreach my $name (qw(_safe_dig _rationale_wrap _plain_day _days_before_end _short_history _short_history_text _capacity_plan_history_text
-                     _capacity_plan_pair _capacity_plan_pools _capacity_plan_step_limit _capacity_plan_member_figures _capacity_plan_build
+                     _capacity_plan_pair _capacity_plan_pools _capacity_plan_step_limit _capacity_plan_member_figures _processor_mode _seasonal_frame_count_lines _capacity_plan_build
                      _capacity_plan_frame_lines _event_withheld_lines _capacity_plan_lines _write_capacity_plan_csv quote_csv))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";

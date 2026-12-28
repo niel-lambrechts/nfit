@@ -169,8 +169,10 @@ class EventWindowTests(unittest.TestCase):
         log = self.with_history['log']
         self.assertIn('Event-Window Plan (event ev)', log)
         self.assertIn('Event requirements by pool and for the frame (event ev)', log)
-        self.assertRegex(log, r'\n  Frame\s+3\s+unknown\s+3\.47\s+1\s+0\.59  not assessed')      # no default pool in this system
-        # (3.47: 2.00 + 0.97 + 0.50. The third is the model's forecast; the engine's own profile value, 0.52, was sized before.)
+        self.assertRegex(log, r'\n  Frame\s+4\s+unknown\s+6\.47\s+1\s+0\.59  not assessed')      # no default pool in this system
+        # (6.47: 2.00 + 0.97 + 0.50 + 3.00. The third is the model's forecast; the engine's own profile value, 0.52, was sized before.
+        # The last is vmX, which reports no pool: in the frame, in no pool.)
+        self.assertRegex(log, r'\n  -\s+1\s+-\s+3\.00\s+0\s+0\.00  pool not known')
         # vmS met no competition in the past window: its pool-borrowing allowance is withheld, and the plan shows the 0.59
         # cores of borrowing its measured peak relies on. (The measured peak is kept in a predictive run; it was lost before.)
         self.assertRegex(log, r'\n  9\s+1\s+2\.00\s+0\.50\s+1\s+0\.59  guarantees and relied-on borrowing fit under the pool maximum')
