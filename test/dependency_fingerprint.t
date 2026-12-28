@@ -35,7 +35,7 @@ foreach my $name (qw(_get_history_dir _safe_dig _snapshot_observations_usable _e
                      _seasonal_target_overlaps _seasonal_forecast_target determine_event_period _explicit_event_windows _detect_concurrent_events_strict
                      _event_windows_between _events_linked_as_alternatives _get_recurring_monthly_period add_months days_in_month
                      _parse_day_of_week _compute_event_definition_fingerprint _compute_execution_context_fingerprint
-                     _compute_bucket_fingerprint _should_reprocess_bucket))
+                     _combined_fingerprint _compute_bucket_fingerprint _should_reprocess_bucket))
 {
     # A sub at the top level, or one declared inside a block that holds its memo (indented).
     my $at = index($src, "    sub $name\n");

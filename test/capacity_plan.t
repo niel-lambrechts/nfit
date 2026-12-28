@@ -35,7 +35,7 @@ my $code = "package UUT; use Scalar::Util qw(looks_like_number); use List::Util 
 foreach my $name (qw(_safe_dig _rationale_wrap add_months days_in_month _get_recurring_monthly_period determine_event_period _explicit_event_windows
                      _detect_concurrent_events_strict _event_windows_between _events_linked_as_alternatives _parse_day_of_week _capacity_plan_pair _capacity_plan_pools _capacity_plan_event_days
                      _capacity_plan_calendar _capacity_plan_time_basis _capacity_plan_member_figures _capacity_plan_step_limit
-                     _processor_mode _structural_shown_value _plain_day _seasonal_frame_count_lines _capacity_plan_build _capacity_plan_frame_lines _event_withheld_lines _capacity_plan_lines _selection_combination))
+                     _processor_mode _structural_shown_value _plain_day _last_sampled_text _event_changes_marks _seasonal_frame_count_lines _event_historic_lines _capacity_plan_build _capacity_plan_frame_lines _event_withheld_lines _capacity_plan_lines _selection_combination))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n";
@@ -239,6 +239,33 @@ like($text, qr/Overlaps combined in this forecast:\n\s+black-friday .*\n?.*combi
 like($flat, qr/combined requirement not assessed for 8 LPARs \(APP02, BAT04, ERP05, WEB03, OTH, vios1, vios2, DBHA\)\./, 'the others stay unresolved');
 like($flat, qr/Pool 9: the planned entitlements \(3\.10\) fit the maximum of 4, but with the capacity its LPARs are expected to draw above their entitlement \(1\.20\) the requirement is 4\.30: raise the maximum to at least 5, or accept that this capacity may not be there\./,
      'borrowing-only wording') or diag($text);
+
+# LPARs no longer sampled at the analysis end (28 December 2026): a record, in no figure of the plan.
+{
+    my %gone = (lastDay => '2026-10-18', daysBefore => 13, left => 1);
+    my $historic = UUT::_capacity_plan_build(\%members, { %ctx, normal => $normal, historic => { APP02 => { %gone }, ERP05 => { %gone }, DBHA => { %gone } } });
+    my %r = map { ($_->{vm} => $_) } @{ $historic->{Rows} };
+    is_deeply([ map { [ $r{$_}{action}, $r{$_}{pair}, $r{$_}{provisional}{EventEnt}, $r{$_}{installedEnt} ] } qw(APP02 ERP05) ],
+              [ [ 'historic', undef, 1.3, 1.5 ], [ 'historic', undef, 3.1, 2.4 ] ], 'a historic LPAR has no planned pair; its estimate and last allocation stay');
+    is_deeply([ scalar(@{ $r{APP02}{overlaps} }), map { $r{APP02}{$_} } qw(normalConflict poolPrerequisite roleLimitation step) ], [ 0, (undef) x 4 ],
+              'no comparison, overlap, prerequisite, role or step for it');
+    is_deeply($r{APP02}{unresolved}, [ 'not sampled at the analysis end' ], 'its row says why');
+    is_deeply([ @{ $historic->{Totals} }{qw(Increases Retained)} ], [ 4, 2 ], 'it is neither an increase nor already sufficient');
+    is_deeply([ map { [ $_->{PoolId}, $_->{Planned} ] } @{ $historic->{Pools} } ], [ [ 7, 5.9 ] ], 'its entitlement is in no pool; a pool with no other LPAR is not listed');
+    like($r{DB01}{roleLimitation}, qr/DBHA \(historic: not sampled at the analysis end\)/, 'the cluster partner names the state of its peer');
+    (my $said = join(' ', UUT::_capacity_plan_lines($historic, { %ctx, normal => $normal }))) =~ s/\s+/ /g;
+    like($said, qr/Historic \(3 LPARs\), no longer sampled at the analysis end\. No change is recommended for them on this managed system, and no list or total of this plan counts them\. Sampling can stop without a move: confirm where they run\./, 'the section says so once');
+    like($said, qr/ERP05: last sampled on 18 Oct 2026, 13 days before the analysis end; last known allocation 2\.40 \/ 4; event estimate 3\.10 \/ 4, for reference\./, 'with each record');
+    unlike($said, qr/ERP05 2\.40|Pool 9|Already sufficient[^.]*APP02|APP02: the normal/, 'and nowhere else');
+
+    # Saved plans that record the LPAR as historic, of an event model and of a standard one.
+    my $record = { members => { DB01 => { %{ member(2.00, 4, 'G1', 2.40, 4, 1.00, 4) }, historic => { lastSampled => '2026-10-18' } },
+                                WEB03 => { %{ member(2.00, 4, 'G3', 1.10, 3, 1.10, 3) }, published => { alerts => [ '[HISTORIC]' ] } } } };
+    my $with = UUT::_capacity_plan_build(\%members, { %ctx, combined => {}, normal => { Status => 'matching', Record => $record }, references => { 'black-friday' => { Status => 'matching', Record => $record } } });
+    %r = map { ($_->{vm} => $_) } @{ $with->{Rows} };
+    is_deeply([ map { ($r{$_}{normalConflict}, $r{$_}{overlaps}[0]{reference}, $r{$_}{overlaps}[0]{referenceStatus}) } qw(DB01 WEB03) ],
+              [ (undef, undef, 'its saved plan records the LPAR as historic; not used') x 2 ], 'their figures are no requirement and no conflict');
+}
 
 # A stored plan of the overlapping event that combined this one is flagged as such.
 $bf->{Record}{members}{DB01}{capacityPlan}{combinedEvents} = [ 'month-end-adaptive' ];
