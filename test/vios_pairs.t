@@ -35,7 +35,7 @@ our \$STRUCTURAL_ENT_TOLERANCE = 0.005;
 our \$MIN_ENT_PER_VP = $min_ent_per_vp;
 our \$VCPU_RATIO_MAX = $ratio_max;
 our \%CAPPED_BOUND;
-sub _capped_work_bound { return \$CAPPED_BOUND{ \$_[0] }; }    # the recurring work of a capped VIOS, where a case sets one
+sub _capped_floor { return \$CAPPED_BOUND{ \$_[0] }; }    # the recurring work of a capped VIOS, where a case sets one
 our \$MISSION_CRITICAL_PROFILE_NAME = 'P-99W1';
 use JSON;
 our (\@VIOS_UNGROUPED, \@VIOS_INDEPENDENT, \$CURRENT_MGSYS, \%TEST_SETTINGS);

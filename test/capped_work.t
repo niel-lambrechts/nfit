@@ -23,18 +23,20 @@ for my $name (qw(_episode_class _episode_new _episode_add _episode_result _episo
                  _capped_work_tracker _capped_work_add _capped_work_result _capped_readings_above _capped_evidence_gap _capped_work_for
                  _entitlement_granule _capped_work_bound _capped_work_record _capped_work_target _capped_work_text _capped_level_text _capped_reduction
                  _capped_exposure_count _count_text _capped_action_sentences _capped_action _stored_plan_unchecked_caps
-                 _ceil_to_granule _structural_shown_value _safe_dig))
+                 _binding_cap_tracker _binding_cap_limits _binding_cap_add _binding_cap_result _binding_cap_for _binding_cap_record _binding_cap_text
+                 _capped_floor _capped_limit_mark _readings_text _ceil_to_granule _structural_shown_value _safe_dig))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
 }
-my $rules = join("\n", map { $src =~ /^(our %\Q$_\E = \(.*?\);)/ms or die "$_ not found\n"; $1 } qw(EPISODE_RULE WIDTH_EVIDENCE_RULE CAPPED_WORK_RULE));
+my $rules = join("\n", map { $src =~ /^(our %\Q$_\E = \(.*?\);)/ms or die "$_ not found\n"; $1 } qw(EPISODE_RULE WIDTH_EVIDENCE_RULE CAPPED_WORK_RULE BINDING_CAP_RULE));
 
 eval qq{
 package UUT;
 use strict; use warnings;
 use List::Util qw(min max uniq);
 use Scalar::Util qw(looks_like_number);
+use JSON ();
 $rules
 our (\%CAPPED_WORK, \@profiles, \$round_arg, \$roundup_arg);
 our (\$DEFAULT_ROUND_INCREMENT, \$STRUCTURAL_ENT_TOLERANCE, \$FLOAT_EPSILON, \$SYSTEM_CPU_CADENCE) = (0.05, 0.005, 1e-9, 1);
@@ -172,6 +174,78 @@ is_deeply($above->(0.52), [ 8, 1 ], '0.52 is not above 0.52');
 is_deeply($above->(0.95), [ 0, 0 ], 'nothing above the highest');
 is_deeply($above->(0.29), [ 43200, 30 ], 'every reading above 0.29');
 
+# --- A cap that appears to bind (%BINDING_CAP_RULE) -------------------------------------------
+# Readings of an LPAR: [day, minute, PhysC, run queue or undef], in time order.
+my $paired = sub
+{
+    my ($entitlement, $smt, @readings) = @_;
+    my $b = UUT::_binding_cap_tracker();
+    UUT::_binding_cap_limits($b, { entitlement => $entitlement, smt => $smt });
+    UUT::_binding_cap_add($b, @{$_}[0, 2, 3]) foreach (@readings);
+    $UUT::CAPPED_WORK{c} = { cadence => 1, classes => {}, binding => UUT::_binding_cap_result($b) };
+    return sub { my ($profile, $installed) = @_; return UUT::_binding_cap_for('c', $profile // 'G3-95W15', $installed // $entitlement); };
+};
+# Minutes 0 to $length - 1 of each day, at the cap where $at says so.
+my $pattern = sub { my ($length, $at, @days) = @_; return map { my $d = $_; map { [ $d, $_, ($at->($_) ? (2.0, 24) : (1.0, 2)) ] } (0 .. $length - 1) } (@days ? @days : (1, 2)); };
+my %binds = (
+    '11 of 12 minutes'    => [ sub { $_[0] % 12 < 11 }, 1, 1, 1, 1 ],
+    '10 of 20 minutes'    => [ sub { $_[0] % 20 < 10 }, 1, 1, 1, 1 ],
+    '10 of 30 minutes'    => [ sub { $_[0] % 30 < 10 }, 1, 1, 0, 0 ],
+    'one minute an hour'  => [ sub { $_[0] % 60 == 0 }, 0, 0, 0, 0 ],
+    'one minute in ten'   => [ sub { $_[0] % 10 == 0 }, 0, 0, 0, 0 ],
+    'five minutes once'   => [ sub { $_[0] >= 100 && $_[0] < 105 }, 1, 0, 0, 0 ],
+);
+foreach my $name (sort keys %binds)
+{
+    my ($at, @want) = @{ $binds{$name} };
+    my $for = $paired->(2.00, 8, $pattern->(480, $at));
+    is_deeply([ map { ($for->($_)->{status} eq 'binding') ? 1 : 0 } qw(G1-99W5 G2-98W10 G3-95W15 G4-90W15) ], \@want, "$name, in the four tiers");
+}
+is($paired->(2.00, 8, $pattern->(480, sub { 1 }, 1))->()->{status}, 'notShown', 'one day is not enough');
+is($paired->(2.00, 8, $pattern->(8, sub { 1 }, 1 .. 20))->()->{status}, 'notShown', 'nor are eight minutes on each of twenty days: a stretch belongs to one day');
+is($paired->(2.00, 8, $pattern->(15, sub { 1 }))->()->{bound}, 2.00, 'fifteen on two days are, and the bound is the installed entitlement');
+is($paired->(2.00, 8, $pattern->(15, sub { 1 }))->('G3-95W15', 1.50)->{status}, 'otherEntitlement', 'which has to be the one that was measured');
+
+# Not in the same reading.
+my $apart = $paired->(2.00, 8, map { my $d = $_; ((map { [ $d, $_, 2.0, 2 ] } (0 .. 119)), (map { [ $d, $_, 1.0, 24 ] } (240 .. 359))) } (1 .. 7));
+is_deeply([ @{ $apart->() }{qw(status near both)} ], [ 'notShown', 840, 0 ], 'the consumption in the morning and the queue in the afternoon');
+my $minute_apart = $paired->(2.00, 8, map { my $d = $_; map { [ $d, $_, ($_ % 2 ? (2.0, 2) : (1.0, 24)) ] } (0 .. 119) } (1 .. 7));
+is($minute_apart->()->{both}, 0, 'and one minute after the other');
+
+# Gaps. A missing reading, or one without a run queue, counts neither way.
+my $gaps = $paired->(2.00, 8, grep { $_->[1] % 5 < 2 } $pattern->(120, sub { 1 }));
+is($gaps->()->{status}, 'binding', 'three of five readings missing, every other at the cap');
+my $no_queue = $paired->(2.00, 8, map { [ @{$_}[0 .. 2], ($_->[1] % 5 < 2 ? $_->[3] : undef) ] } $pattern->(120, sub { 1 }));
+is_deeply([ @{ $no_queue->() }{qw(status both nearUnpaired)} ], [ 'binding', 96, 144 ], 'the same without a run queue in them');
+is($paired->(2.00, 8, map { [ @{$_}[0 .. 2], undef ] } $pattern->(120, sub { 1 }))->()->{status}, 'noRunQueue', 'without any there is nothing to say');
+is($paired->(2.00, undef, $pattern->(120, sub { 1 }))->()->{status}, 'smtUnknown', 'nor without the SMT setting');
+
+# The thresholds.
+my $level = sub { my ($entitlement, $smt, $physc, $runq) = @_; return $paired->($entitlement, $smt, map { my $d = $_; map { [ $d, $_, $physc, $runq ] } (0 .. 59) } (1, 2))->()->{status}; };
+is_deeply([ map { $level->(@$_) } ([ 2, 8, 1.92, 16 ], [ 2, 8, 1.919, 16 ], [ 2, 8, 1.92, 15.9 ]) ], [ qw(binding notShown notShown) ], '96% of the entitlement and entitlement x SMT, both reached');
+is_deeply([ map { $level->(@$_) } ([ 0.5, 8, 0.48, 4 ], [ 0.5, 8, 0.48, 3.9 ], [ 0.5, 4, 0.48, 2 ], [ 2, 4, 2, 8 ], [ 2, 2, 2, 4 ], [ 2, 1, 2, 2 ]) ],
+          [ qw(binding notShown binding binding binding binding) ], 'fractional entitlements and SMT8, 4, 2 and 1');
+is_deeply([ map { $level->(@$_) } ([ 0.05, 8, 0.05, 0.5 ], [ 0.05, 8, 0.05, 1 ]) ], [ qw(notShown binding) ], 'below one runnable thread the LPAR was idle for part of the reading');
+
+# Which protection set the figure.
+$UUT::CAPPED_WORK{c} = { %{ evidence(0.60, 30, map { [ $_, 540, 30, 1.50 ] } (2, 9)) }, binding => $UUT::CAPPED_WORK{c}{binding} };
+$paired = undef;
+{
+    my $b = UUT::_binding_cap_tracker();
+    UUT::_binding_cap_limits($b, { entitlement => 2, smt => 8 });
+    UUT::_binding_cap_add($b, @{$_}[0, 2, 3]) foreach ($pattern->(15, sub { 1 }));
+    $UUT::CAPPED_WORK{c}{binding} = UUT::_binding_cap_result($b);
+}
+my ($floor, $work, $cap) = UUT::_capped_floor('c', 'G3-95W15', 2.00);
+is_deeply([ $floor, sprintf('%.2f', $work->{bound}), $cap->{bound} ], [ 2, '1.50', 2 ], 'recurring work supports 1.50; the cap binds at 2.00');
+UUT::_capped_limit_mark($work, $cap, 2.00, 1.20, 3);
+is_deeply([ map { $_->{limited} ? 1 : 0 } $work, $cap ], [ 0, 1 ], 'the cap kept it');
+$cap->{bound} = undef;
+UUT::_capped_limit_mark($work, $cap, 1.50, 1.20, 3);
+is(($work->{limited} ? 1 : 0), 1, 'and where it does not bind, the recurring work');
+is(UUT::_capped_work_target('c', 'G3-95W15', 1.20, 2.00), 2.00, 'a target is not below it');
+is(UUT::_capped_work_target('c', 'G3-95W15', 2.60, 2.00), 2.60, 'and an increase stays');
+
 # --- What a reduction is called ---------------------------------------------------------------
 my $call = sub
 {
@@ -198,7 +272,8 @@ is(UUT::_capped_action('Event window: Reduce entitlement 1.00 to 0.50.', $call->
 # --- A saved plan from before the rule ---------------------------------------------------------
 my $plan = sub { my (%p) = @_; return { members => { a => { capped => 1, planningProfile => 'G3', installedEntitlement => 2, profiles => { G3 => {%p} } } } }; };
 ok(defined UUT::_stored_plan_unchecked_caps($plan->(entitlement => 1.40)), 'a reduction that was not checked: the plan is not used');
-ok(!defined UUT::_stored_plan_unchecked_caps($plan->(entitlement => 1.95, cappedWork => {})), 'one that was: used');
+ok(!defined UUT::_stored_plan_unchecked_caps($plan->(entitlement => 1.95, cappedWork => {}, bindingCap => {})), 'one that was: used');
+ok(defined UUT::_stored_plan_unchecked_caps($plan->(entitlement => 1.95, cappedWork => {})), 'one that did not look at the cap: not used');
 ok(!defined UUT::_stored_plan_unchecked_caps($plan->(entitlement => 2.00)), 'no reduction: used');
 
 done_testing();

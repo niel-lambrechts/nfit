@@ -15,7 +15,12 @@
 #              - VIOS pairs and PowerHA standbys, sized after it;
 #              - the three event models: the estimate stays, the recommendation
 #                lowers no cap below recurring work; older results are made again;
-#              - CSV, rationale and saved plan agree.
+#              - CSV, rationale and saved plan agree;
+#              - a cap that appears to bind: PhysC near the entitlement and a run
+#                queue to match in the same readings, often enough on two days,
+#                with breaks and gaps allowed, keeps the installed entitlement;
+#                the two at different hours, either alone, spikes and readings
+#                without a run queue do not.
 # USAGE    : python3 test/capped_work_test.py [class]
 # ==============================================================================
 import csv
@@ -36,6 +41,7 @@ import powerha_roles_test as Cluster
 from event_date_changes_test import DATES, ROOT, perl_ready
 
 BEFORE = '3c8b02b'                  # the last commit that skipped capped LPARs
+BEFORE_BINDING = '8d9119f'          # and the last that did not look at the run queue of the same readings
 BASE = (1.0, 0.40, 2)               # PhysC, PhysB, run queue of an ordinary minute at 2.00 entitlement
 LIGHT = (0.30, 0.12, 1)             # and at 1.00
 POOL = ['time_ns', 'host', 'series_id', 'pool_id', 'phys_cpus_pool', 'idle_cores', 'busy_cores', 'scaled_busy_cores', 'max_cores',
@@ -73,7 +79,7 @@ class System:
         first, end = int(begin.timestamp()), begin + timedelta(days=length)
         states = {}
         for name, v in lpars.items():
-            meta = dict(serial_number='SYNC001', virtual_cpus=v.get('vp', 4), smt=8, capped=v.get('capped', 0), max_cpu=4, pool_id=7, pool_cpu=64,
+            meta = dict(serial_number='SYNC001', virtual_cpus=v.get('vp', 4), smt=v.get('smt', 8), capped=v.get('capped', 0), max_cpu=4, pool_id=7, pool_cpu=64,
                         entitlement=v.get('ent', 2))
             changed = first + 86400 * v.get('since', 0)
             states[name] = [dict(start_epoch=changed, end_epoch=first + length * 86400 - 60, duration_days=length - v.get('since', 0), metadata=meta)]
@@ -95,7 +101,9 @@ class System:
                 for name, v in lpars.items():
                     if v.get('missing') and v['missing'](t):
                         continue
-                    c, b, q = v['peak'] if v['when'](t) else v.get('base', BASE)
+                    c, b, q = v['peak'] if v['when'](t) else next((level for when, level in v.get('also', ()) if when(t)), v.get('base', BASE))
+                    if v.get('no_queue') and v['no_queue'](t):
+                        q = ''
                     total += c
                     print(f'{t:%Y-%m-%d %H:%M:%S},{name},{c},{q},{b}', file=fh)
                 observed.append((int(t.timestamp() + 10) * 10**9, round(total, 4)))
@@ -139,8 +147,8 @@ class System:
         return out
 
 
-def before():
-    r = subprocess.run(['git', '-C', ROOT, 'show', f'{BEFORE}:nfit-profile'], capture_output=True)
+def before(commit=BEFORE):
+    r = subprocess.run(['git', '-C', ROOT, 'show', f'{commit}:nfit-profile'], capture_output=True)
     return r.stdout if r.returncode == 0 else None
 
 
@@ -285,6 +293,108 @@ class Figures(Case):
                 self.assertEqual((ec(rows[vm]), ec(rows[vm], 'Target')), (value, value), (flag, vm))
 
 
+CAP = (2.0, 1.95, 24)               # at its cap of 2.00, with more runnable threads than the 16 of SMT8
+broken = lambda t: t.weekday() < 5 and 9 <= t.hour < 17 and t.minute % 12 < 11      # eleven minutes of every twelve
+afternoon = lambda t: t.weekday() < 5 and 13 <= t.hour < 15
+
+
+class BindingCap(Case):
+    HALF = dict(ent=0.5, base=(0.2, 0.1, 1), since=20)
+    LPARS = {
+        # Without a level held for fifteen minutes on two days in a long enough history.
+        'recent': capped(weekdays(120), CAP, since=20), 'holes': capped(weekdays(120), CAP, missing=lambda t: t.hour in (1, 2, 3, 4)),
+        'broken': capped(broken, CAP), 'odd': capped(broken, (0.97, 0.9, 9), ent=0.97, base=LIGHT),
+        'smt4': capped(weekdays(120), (2.0, 1.95, 9), since=20, smt=4),
+        'somequeue': capped(weekdays(120), CAP, since=20, no_queue=lambda t: t.minute % 3 == 0),
+        # A long queue and a high consumption, but never in the same reading; or one of the two alone.
+        'apart': capped(weekdays(120), (2.0, 1.95, 2), since=20, also=[(afternoon, (1.0, 0.4, 24))]),
+        'lowqueue': capped(weekdays(120), (2.0, 1.95, 9), since=20), 'lowcpu': capped(weekdays(120), (1.0, 0.4, 24), since=20),
+        'halfqueue': capped(weekdays(120), (0.5, 0.45, 3), **HALF),
+        # Both in the same reading, now and then or on one day; and no run queue to read.
+        'spikes': capped(lambda t: t.minute == 0 and 8 <= t.hour < 20, CAP), 'oneday': capped(lambda t: t.day == 24 and t.hour in (9, 10), CAP, since=20),
+        'noqueue': capped(weekdays(120), CAP, since=20, no_queue=weekdays(120)),      # in its busy hours
+        # Decided by another rule.
+        'increase': capped(weekdays(120), (2.0, 1.95, 40), since=20), 'recurring': capped(weekdays(120), CAP), 'work': capped(days(30), P),
+        'half': capped(weekdays(120), (0.5, 0.45, 5), **HALF), 'free': dict(when=weekdays(120), peak=CAP, since=20)}
+    BINDS = {'recent': 1.84, 'holes': 1.96, 'broken': 1.94, 'odd': 0.93, 'smt4': 1.84, 'somequeue': 1.85}      # and the figure without it
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.new = System(cls.tmp, cls.LPARS).run()
+
+    def binding(self, vm):
+        return reduction(self.new, vm)['binding']
+
+    def test_01_a_cap_that_binds_is_kept(self):
+        for vm, without in self.BINDS.items():
+            row, b, installed = self.new['rows'][vm], self.binding(vm), self.LPARS[vm].get('ent', 2)
+            self.assertEqual((ec(row), ec(row, 'Target')), (installed, installed), vm)
+            self.assertEqual((b['status'], b['limited'], b['bound'], b['withoutProtection']['entitlement']), ('binding', True, installed, without), vm)
+            self.assertIn(f'Entitlement kept at {installed:.2f} (the profile alone gives {without:.2f}): this LPAR is capped and its cap appears to bind.', row['Action'], vm)
+            self.assertIn('Demand beyond the cap is not measured.', row['Action'], vm)
+            self.assertEqual(reduction(self.new, vm)['status'], 'notReduced', vm)
+            self.agrees(self.new, vm)
+        self.assertIn('It used 1.92 cores or more with a run queue of 16 or more in 840 minutes on 7 days', self.new['rows']['recent']['Action'])
+        self.assertIn('with a run queue of 8 or more', self.new['rows']['smt4']['Action'])
+        self.assertIn('It used 0.931 cores or more with a run queue of 7.76 or more', self.new['rows']['odd']['Action'])
+        # Every third reading had no run queue: left out, neither at the cap nor idle.
+        self.assertEqual((self.binding('somequeue')['both'], self.binding('somequeue')['nearUnpaired']), (560, 280))
+
+    def test_02_two_high_percentiles_are_not_a_binding_cap(self):
+        apart, recent = self.new['rows']['apart'], self.new['rows']['recent']
+        self.assertEqual(apart['Credible Peak'], recent['Credible Peak'])
+        self.assertEqual((apart['Pressure'], 'CAP_LIMITED' in apart['Flags']), ('True', True))
+        for vm in ('apart', 'lowqueue', 'lowcpu', 'halfqueue', 'spikes', 'oneday', 'noqueue'):
+            row, r = self.new['rows'][vm], reduction(self.new, vm)
+            self.assertLess(ec(row), self.LPARS[vm].get('ent', 2), vm)
+            self.assertNotIn('bind', row['Action'], vm)
+            self.assertNotIn('bound', r['binding'], vm)
+            self.assertIn(r['status'], ('exposure', 'insufficientEvidence'), vm)
+            self.agrees(self.new, vm)
+        self.assertEqual({vm: self.binding(vm)['both'] for vm in ('apart', 'lowqueue', 'lowcpu', 'halfqueue', 'spikes', 'oneday')},
+                         {'apart': 0, 'lowqueue': 0, 'lowcpu': 0, 'halfqueue': 0, 'spikes': 360, 'oneday': 120})
+        self.assertEqual([self.binding('noqueue')[k] for k in ('status', 'near', 'nearUnpaired', 'both')], ['notShown', 840, 840, 0])
+
+    def test_03_the_report_tells_the_three_apart(self):
+        part = exposure_part(self.new)
+        self.assertIn('recent: entitlement kept at 2.00; a cap that appears to bind withholds the reduction (the profile alone gives 1.84): PhysC of 1.92 cores or more '
+                      '(96% of the entitlement) with a run queue of 16 or more in the same reading, in 840 minutes on 7 days; at least 15 of 30 consecutive readings on 7 of those days.', part)
+        self.assertIn('work: 2.00 -> 1.95; recurring served work limits the reduction', part)
+        self.assertIn('recurring: entitlement kept at 2.00; recurring served work withholds the reduction', part)
+        self.assertRegex(part, r'apart: 2\.00 -> 1\.84; assessed, EXPOSURE: 840 minutes on 7 days above 1\.84.*?Binding cap not shown: PhysC of 1\.92 cores or more \(96% of the '
+                               r'entitlement\) in 840 minutes on 7 days; the run queue was 16 or more in none of them\.')
+        self.assertRegex(part, r'noqueue: 2\.00 -> 1\.\d\d; .*?the run queue was 16 or more in none of them and missing in 840\.')
+        self.assertIn('1 withheld in full for recurring work, 6 for a binding cap. Review before lowering the cap: apart,', part)
+        text = flat(self.new['text'])
+        self.assertIn('entitlement kept at 2.00 (without it 1.84); demand beyond the cap is not measured, so no increase follows', text)
+        self.assertIn('none: the cap is not shown to bind, so no reduction is withheld for it', text)
+
+    def test_04_everything_else_is_as_before(self):
+        content = before(BEFORE_BINDING)
+        if content is None:
+            self.skipTest('needs the git history')
+        old = System(self.tmp, self.LPARS, profile=content).run()
+        for vm, without in self.BINDS.items():
+            self.assertEqual(ec(old['rows'][vm]), without, vm)
+        for vm in sorted(set(self.LPARS) - set(self.BINDS)):
+            # The cap of these three binds as well, but another rule decides. Their other profiles follow it: the cap is one for all hours.
+            columns = ('Cycle EC', 'Cycle VP', 'Target EC', 'Target VP', 'Action', 'Flags') if vm in ('half', 'increase', 'recurring') \
+                else [k for k in self.new['rows'][vm] if k != 'Min Pool Size']
+            self.assertEqual(*[[o['rows'][vm][k] for k in columns] for o in (self.new, old)], vm)
+        # An increase that the run queue justifies is made; the protection has no part in it.
+        self.assertGreater(ec(self.new['rows']['increase']), 2.00)
+        self.assertFalse(self.binding('increase')['limited'])
+
+    def test_05_five_minute_readings_count_once(self):
+        out = System(self.tmp, {'binds': capped(weekdays(120), (2.0, 1.95, 17)), 'hour': capped(weekdays(60), (2.0, 1.95, 17))}, step=5).run()
+        self.assertEqual((ec(out['rows']['binds']), out['plan']['members']['binds']['cappedReduction']['binding']['both']), (2.00, 528))
+        self.assertIn('in 528 5-minute readings on 22 days (binding cap)', out['rows']['binds']['Action'])
+        # Twelve readings in the hour: fewer than the fifteen of tier 3.
+        self.assertLess(ec(out['rows']['hour']), 2.00)
+        self.assertEqual(reduction(out, 'hour')['binding']['status'], 'notShown')
+
+
 class PoolObservations(Case):
     def test_the_pool_neither_clears_nor_blocks_a_capped_reduction(self):
         lpars = {'work': capped(days(30), P), 'brief': capped(days(8, on=(3,)), F, **ONE), 'light': capped(days(0), F, **ONE),
@@ -352,6 +462,24 @@ class Roles(Case):
         self.assertEqual(reduction(out, 'va')['work']['entitlement'], 1.95)
         self.assertIn('Own target 1.95', out['rows']['va']['Action'])
 
+    def test_04_a_cap_that_binds_in_a_pair_or_a_cluster(self):
+        out, got = self.rows({'va': capped(broken, CAP, cfg='lpar_type = vios\nvios_peer = vb\n'), 'vb': capped(days(0), P, cfg='lpar_type = vios\n')},
+                             vms='vios_sizing = match_larger\n')
+        self.assertEqual(got, {'va': (2.00, 2.00), 'vb': (2.00, 2.00)})
+        prim = lambda mode: capped(broken, CAP, cfg='ha_peer = stby\nha_role = active\n' + mode)
+        stby = lambda mode: capped(lambda t: t.hour < 5 and t.minute % 12 < 11, (1.0, 0.95, 12), cfg='ha_role = standby\n' + mode, **ONE)
+        mode = 'ha_sizing = standby_share\nstandby_share = 0.60\n'
+        out, got = self.rows({'prim': prim(mode), 'stby': stby(mode)})
+        self.assertEqual(got, {'prim': (2.00, 2.00), 'stby': (1.20, 1.20)})
+        mode = 'ha_sizing = standby_fixed\nstandby_entitlement = 0.50\n'
+        out, got = self.rows({'prim': prim(mode), 'stby': stby(mode)})
+        self.assertEqual(got, {'prim': (2.00, 2.00), 'stby': (0.50, 0.50)})
+        row = out['rows']['stby']
+        self.assertIn('Own target 1.00 (the profile alone gives', row['Action'])
+        self.assertIn('its cap appears to bind', row['Action'])
+        self.assertIn('This LPAR used more than the proposed 0.50 in', row['Action'])
+        self.assertIn('BELOW_PROTECTED_LEVEL', row['Flags'])
+
     def ha(self, mode, **prim):
         return self.rows({'prim': capped(days(30), P, cfg='ha_peer = stby\nha_role = active\n' + mode),
                           'stby': capped(days(20, hour=3), F, cfg='ha_role = standby\n' + mode, **ONE)})
@@ -377,15 +505,23 @@ class Finalised(Case):
         self.kept, Cluster.DAYS = Cluster.DAYS, 30
         self.addCleanup(setattr, Cluster, 'DAYS', self.kept)
 
-    def cycle(self, settings, order):
+    def cycle(self, settings, order, queue=None, **config):
         root = tempfile.mkdtemp(dir=self.tmp)
         _, last = Cluster.build(root, True, settings)
         for serial in Cluster.SYSTEMS:
+            if queue:
+                # A run queue to match wherever the LPAR is near its cap; the fixture has twice the consumption.
+                path = os.path.join(root, 'stage', serial, '.nfit.cache.data')
+                with open(path) as fh:
+                    rows = [line.rstrip('\n').split(',') for line in fh]
+                with open(path, 'w') as fh:
+                    for i, row in enumerate(rows):
+                        fh.write(','.join(row if not i or float(row[2]) < 1.2 else row[:3] + [str(queue)]) + '\n')
             path = os.path.join(root, 'stage', serial, '.nfit.cache.states')
             with open(path) as fh:
                 states = json.load(fh)
             for spans in states.values():
-                spans[0]['metadata']['capped'] = 1
+                spans[0]['metadata'].update(config, capped=1)
             with open(path, 'w') as fh:
                 json.dump(states, fh)
         for serial in order:
@@ -409,6 +545,14 @@ class Finalised(Case):
             self.assertEqual('BELOW_PROTECTED_LEVEL' in row['Flags'], status == 'exposure')
 
 
+    def test_a_cap_that_binds_is_known_to_the_finalisation(self):
+        for settings, figure in ((Cycle.SHARE, '1.28'), ('[GLOBAL]\nha_sizing = standby_fixed\nstandby_entitlement = 0.50\n', '0.50')):
+            row, r = self.cycle(settings, ('SYSHA1', 'SYSHA2'), queue=11, entitlement=1.28)
+            self.assertEqual((row['Cycle EC'], row['Target EC'], r['binding']['status'], r['binding']['limited']), (figure, figure, 'binding', True))
+            self.assertEqual(row['Action'].count('Own target 1.28'), 1)
+            self.assertEqual('BELOW_PROTECTED_LEVEL' in row['Flags'], figure == '0.50')
+
+
 MODELS = {'sale': 'multiplicative_seasonal', 'trend': 'predictive_peak', 'recent': 'recency_decay'}
 CLAMP = ('--enddate-clamp', 'last-complete-month-end')
 
@@ -423,6 +567,7 @@ class Events(Case):
         tuesday = lambda t: t.weekday() == 1 and t.hour == 9 and t.minute < 30 and not event(t)
         ordinary = (0.6, 0.3, 2)
         cls.site = System(cls.tmp, {'cap': capped(tuesday, P, base=ordinary), 'free': dict(when=tuesday, peak=P, base=ordinary),
+                                    'held': capped(lambda t: t.weekday() == 1 and 9 <= t.hour < 17 and t.minute % 12 < 11 and not event(t), CAP, base=ordinary),
                                     'busy': capped(lambda t: event(t) and 9 <= t.hour < 15, (1.98, 1.8, 9), base=ordinary)},
                           start=(2026, 1, 1), length=90, profile=before())
         with open(os.path.join(cls.site.dir, 'etc', 'nfit.seasonality.cfg'), 'w') as fh:
@@ -454,6 +599,11 @@ class Events(Case):
                 self.assertEqual(old['cap']['G3-95W15 EC'], row['G3-95W15 EC'], name)
                 self.assertLess(ec(old['cap']), 1.95, name)
                 self.assertEqual(old['free'], self.new['rows', name]['free'], name)
+            held = self.new['rows', name]['held']
+            self.assertLess(float(held['G3-95W15 EC']), 2.00, name)
+            self.assertEqual((ec(held), ec(held, 'Target')), (2.00, 2.00), name)
+            self.assertIn('its cap appears to bind', held['Action'], name)
+            self.assertTrue(self.new['plan', name]['members']['held']['cappedReduction']['binding']['limited'], name)
         # The work of the event itself recurs too: a model that reads recent weeks takes nothing from it.
         self.assertEqual(ec(self.new['rows', 'recent']['busy']), 2.00)
         # An event that needs more than the cap is still given it.

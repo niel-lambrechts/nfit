@@ -24,6 +24,8 @@ for my $name (qw(_episode_class _episode_class_of_population _calendar_shift_tai
                  _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for _cpu_credible_limit
                  _capped_work_tracker _capped_work_add _capped_work_result _capped_readings_above _capped_evidence_gap _capped_reduction _capped_work_record _capped_exposure_count _count_text
                  _capped_level_text _capped_action_sentences _capped_action _ceil_to_granule _entitlement_granule _capped_work_for _capped_work_bound _capped_work_target _structural_shown_value
+                 _binding_cap_tracker _binding_cap_limits _binding_cap_add _binding_cap_result _binding_cap_for _binding_cap_record _binding_cap_text
+                 _capped_floor _capped_limit_mark _readings_text
                  _exposure_population_label
                  _profile_local_epoch _profile_utc_offset_at _episode_population _calendar_of_vm _profile_calendar_binding _profile_calendar _calendars_standard _calendar_build))
 {
@@ -33,6 +35,7 @@ for my $name (qw(_episode_class _episode_class_of_population _calendar_shift_tai
 my ($rule)  = $src =~ /^(our %EPISODE_RULE = \(.*?\);)/ms or die "EPISODE_RULE not found\n";
 my ($width) = $src =~ /^(our %WIDTH_EVIDENCE_RULE = \(.*?\);)/ms or die "WIDTH_EVIDENCE_RULE not found\n";
 my ($capped_rule) = $src =~ /^(our %CAPPED_WORK_RULE = \(.*?\);)/ms or die "CAPPED_WORK_RULE not found\n";
+my ($binding_rule) = $src =~ /^(our %BINDING_CAP_RULE = \(.*?\);)/ms or die "BINDING_CAP_RULE not found\n";
 my ($cpu_rule) = $src =~ /^(my %CPU_LIMIT_RULE = \(.*?\);)/ms or die "CPU_LIMIT_RULE not found\n";
 
 my $harness = qq{
@@ -40,9 +43,11 @@ package UUT;
 use List::Util qw(min max sum0 uniq);
 use Scalar::Util qw(looks_like_number);
 use JSON::PP;
+use JSON ();
 $rule
 $width
 $capped_rule
+$binding_rule
 $cpu_rule
 our (\%CAPPED_WORK, \@profiles, \$round_arg, \$roundup_arg);
 our (\$DEFAULT_ROUND_INCREMENT, \$STRUCTURAL_ENT_TOLERANCE, \$FLOAT_EPSILON) = (0.05, 0.005, 1e-9);
