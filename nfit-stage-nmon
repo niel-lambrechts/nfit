@@ -49,6 +49,17 @@ my $LOCK_TIMEOUT_S    = 120;
 
 # Default SMT value if not found in NMON data.
 my $DEFAULT_SMT = 8;
+# The fields of an NMON file this program takes, by the names nmon gives them (compared without case, spaces and
+# punctuation). Never by position or item number: both differ between versions. BBBL,06 is "Pool CPU" in AIX 5.3 and 6.1
+# and "smt threads" in AIX 7; the seventh LPAR field is the entitlement on AIX and the processors of the whole machine on
+# Linux. Units: processing units for physc, entitlement and pool_cpu; counts for the processors. nmon for Linux divides
+# partition_entitled_capacity by 100 before it writes it.
+my %NMON_LPAR_COLUMN = (physicalcpu => 'physc', entitled => 'entitlement', partitionentitledcapacity => 'entitlement', virtualcpus => 'virtual_cpus',
+                        logicalcpus => 'logical_cpus', poolcpus => 'pool_cpu', capped => 'capped', poolid => 'pool_id');
+# "VP", "SMT" and "Pool" are short names used in hand-made captures.
+my %NMON_BBBL_ITEM   = (virtualcpu => 'virtual_cpus', vp => 'virtual_cpus', smtthreads => 'smt', smt => 'smt', capped => 'capped', poolcpu => 'pool_cpu',
+                        pool => 'pool_cpu', entitledcapacity => 'entitlement', poolid => 'pool_id');
+my %NMON_PROC_COLUMN = (runnable => 'runq', runqueue => 'runq');
 # Default base directory for all staging activities.
 my $DEFAULT_BASE_STAGE_DIR = File::Spec->catfile(dirname(abs_path($0)), 'stage');
 
@@ -485,7 +496,7 @@ sub process_nmon_source
     my $temp_dir = tempdir(CLEANUP => 1);
     print "Using temporary directory for intermediate files: $temp_dir\n" if $verbose;
     my %config_events_by_vm;
-    my %runq_coverage;       # LPAR => { files, noColumn, cpu, missing } (see _runq_coverage_warnings)
+    my %capture_coverage;    # LPAR => what its files hold (see _runq_coverage_warnings and _layout_warnings)
     my @temp_perf_files;
     print "Sub-Phase A: Parsing NMON files from view directory...\n";
     my @nmon_files;
@@ -507,9 +518,9 @@ sub process_nmon_source
         print "  - Processing file $file_counter/" . scalar(@nmon_files) . ": " . basename($file_path) . "\n" if $verbose;
         my $temp_perf_file = File::Spec->catfile($temp_dir, "perf_data_$file_counter.csv");
         push @temp_perf_files, $temp_perf_file;
-        parse_nmon_file($file_path, $temp_perf_file, \%config_events_by_vm, \%runq_coverage);
+        parse_nmon_file($file_path, $temp_perf_file, \%config_events_by_vm, \%capture_coverage);
     }
-    print STDERR "$_\n" foreach (_runq_coverage_warnings(\%runq_coverage));
+    print STDERR "$_\n" foreach (_layout_warnings(\%capture_coverage), _runq_coverage_warnings(\%capture_coverage));
     print "Sub-Phase B: Sorting and creating performance data cache...\n";
     my $data_cache_path = File::Spec->catfile($destination_dir, $DATA_CACHE_FILE);
     create_sorted_performance_cache(\@temp_perf_files, $data_cache_path);
@@ -519,26 +530,96 @@ sub process_nmon_source
     return 1;
 }
 
-# The field of a PROC record that holds the run queue, from the record's own header line, or undef where it names none.
-# AIX and Linux call it Runnable, older AIX versions RunQueue.
-sub _runq_column_of_header
+# A name as nmon writes it, without case, spaces and punctuation: "smt threads" and "Pool_id" as smtthreads and poolid.
+sub _nmon_name
 {
-    my ($fields_aref) = @_;
-    foreach my $i (2 .. $#$fields_aref)
-    {
-        (my $name = lc($fields_aref->[$i] // '')) =~ s/[^a-z]//g;
-        return $i if ($name eq 'runnable' || $name eq 'runqueue');
-    }
-    return undef;
+    (my $name = lc($_[0] // '')) =~ s/[^a-z0-9]//g;
+    return $name;
 }
 
-# A run-queue value as recorded, or undef where there is none. Zero is a reading. nmon writes -1 for a figure the system
+# Which field of a record holds what, from the record's own header line: { key => field number } for the names known.
+sub _columns_by_name
+{
+    my ($fields_aref, $names_href) = @_;
+    my %column;
+    foreach my $i (2 .. $#$fields_aref)
+    {
+        my $key = $names_href->{ _nmon_name($fields_aref->[$i]) };
+        $column{$key} = $i if (defined $key && !defined $column{$key});
+    }
+    return \%column;
+}
+
+# A measured value as recorded, or undef where there is none. Zero is a reading. nmon writes -1 for a figure the system
 # does not supply; that, like an empty or non-numeric field, is no reading.
-sub _runq_reading
+sub _measured_value
 {
     my ($value) = @_;
     return undef unless (defined $value && $value =~ /^\s*((?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*$/);
     return $1;
+}
+
+# A configured value as a number, or undef where the field does not hold one that can be. Capping is 1 where it is capped
+# and 0 or 2 where it is not. An LPAR has no zero entitlement, VPs or SMT threads: a zero there is not a setting.
+sub _configured_value
+{
+    my ($key, $value) = @_;
+    if ($key eq 'capped')
+    {
+        return undef unless (defined $value && $value =~ /^\s*(?:(1|true)|0|2|false)\s*$/i);
+        return defined $1 ? 1 : 0;
+    }
+    my $number = _measured_value($value);
+    return undef unless (defined $number);
+    return undef if ($number == 0 && $key !~ /^pool_/);
+    # An identifier, kept as text as the lparstat lines give it.
+    return ($number =~ /^\d+$/) ? $number : undef if ($key eq 'pool_id');
+    return $number + 0;
+}
+
+# The configuration of one file as events for the state timeline: what it states once (BBBL, BBBP) from its first interval,
+# replaced by what the LPAR record of an interval states, which is the setting at that moment, from each change on. A
+# setting that only the intervals state holds from the start with its first value.
+sub _configuration_events
+{
+    my ($static_href, $intervals_aref, $start) = @_;
+    my @intervals = sort { $a->{ts} <=> $b->{ts} } @$intervals_aref;
+    my %first = map { ($_->{key} => $_->{value}) } reverse @intervals;
+    my %at_start = map { ($_->{key} => $_->{value}) } grep { $_->{ts} == $start } @intervals;
+    my %current = (%first, %$static_href, %at_start);
+    my @events = map { { ts => $start, key => $_, value => $current{$_} } } keys %current;
+    foreach my $e (grep { $_->{ts} != $start } @intervals)
+    {
+        my $known = $current{ $e->{key} };
+        next if (defined $known && (($e->{key} eq 'pool_id') ? $known eq $e->{value} : $known == $e->{value}));
+        $current{ $e->{key} } = $e->{value};
+        push @events, $e;
+    }
+    return @events;
+}
+
+# What could not be read from the captures of an LPAR, and what follows from it. In: LPAR => { files, noRecords (files with
+# intervals and no LPAR record), noPhysC (whose LPAR header names no PhysicalCPU), unknown => { setting => files } }.
+sub _layout_warnings
+{
+    my ($coverage_href) = @_;
+    my %setting = (entitlement => ['entitlement', 'An earlier file\'s value is kept, if there is one'], virtual_cpus => ['number of virtual processors', 'An earlier file\'s value is kept, if there is one'],
+                   smt => ['SMT setting', "nfit then assumes $DEFAULT_SMT threads"], capped => ['capping', 'The LPAR is then taken as uncapped'],
+                   pool_cpu => ['pool size', 'Its VPs are then the only limit of an uncapped LPAR']);
+    my @out;
+    foreach my $vm (sort keys %{ $coverage_href // {} })
+    {
+        my $c = $coverage_href->{$vm};
+        push @out, sprintf('Warning: %s: %d of %d files have no LPAR records, and so no CPU consumption (PhysC). nmon writes them for shared processor partitions.', $vm, $c->{noRecords}, $c->{files})
+            if ($c->{noRecords});
+        push @out, sprintf('Warning: %s: the LPAR header of %d of %d files names no PhysicalCPU column. No CPU consumption is read from them.', $vm, $c->{noPhysC}, $c->{files})
+            if ($c->{noPhysC});
+        foreach my $key (grep { $c->{unknown}{$_} } sort keys %setting)
+        {
+            push @out, sprintf('Warning: %s: %d of %d files give no usable %s under a name nmon uses. %s.', $vm, $c->{unknown}{$key}, $c->{files}, @{ $setting{$key} });
+        }
+    }
+    return @out;
 }
 
 # What the planner has to know about intervals with CPU consumption and no run queue: nfit reads only intervals that have
@@ -561,7 +642,7 @@ sub _runq_coverage_warnings
 
 sub parse_nmon_file
 {
-    my ($file_path, $temp_perf_file, $config_events_href, $runq_coverage_href) = @_;
+    my ($file_path, $temp_perf_file, $config_events_href, $coverage_href) = @_;
     my $fh;
     # Corrected, robust pipe open syntax
     if ($file_path =~ /\.nmon\.gz$/i) { open $fh, "gzip -dc < \Q$file_path\E |" or do { warn "Warning: Could not decompress '$file_path': $!. Skipping."; return; }; }
@@ -569,28 +650,74 @@ sub parse_nmon_file
     else { open $fh, '<:encoding(utf8)', $file_path or do { warn "Warning: Could not open '$file_path': $!. Skipping."; return; }; }
     open my $temp_fh, '>', $temp_perf_file or die "Error: Cannot write to temp file '$temp_perf_file': $!";
     my ($current_vm, %zzzz_map, %file_static_config, %perf_buffer);
-    # Without a PROC header the first value of the record is taken: the run queue in every nmon layout for AIX and Linux.
-    my ($proc_header, $runq_column) = (0, 2);
+    # Without a header, the first value of PROC and of LPAR is taken: the run queue and PhysC in every nmon layout for AIX
+    # and Linux. The entitlement is the fifth value of LPAR on AIX only, so not in a file that says it is from Linux.
+    my ($proc_header, $lpar_header) = (0, 0);
+    my %proc_column = (runq => 2);
+    my %lpar_column = (physc => 2, entitlement => 6);
+    my ($lpar_records, %bbbl_config, @entitlement_events, @interval_config, %logical_at) = (0);
     while (my $line = <$fh>)
     {
         chomp $line; $line =~ s/\r$//; my @fields = split ',', $line; my $key = $fields[0];
         if ($key eq 'AAA' && $fields[1] eq 'host') { $current_vm = $fields[2]; }
         elsif ($key eq 'AAA' && $fields[1] eq 'SerialNumber') { $file_static_config{serial_number} = $fields[2]; }
         elsif ($key eq 'ZZZZ') { my ($t_num, $time, $date_str) = @fields[1..3]; my $tp_date; eval { $tp_date = Time::Piece->strptime($date_str, "%d-%b-%Y"); }; if ($@ || !$tp_date) { eval { $tp_date = Time::Piece->strptime($date_str, "%d-%B-%Y"); }; } next if ($@ || !$tp_date); $zzzz_map{$t_num} = $tp_date->ymd . " " . $time; }
-        elsif ($key eq 'BBBL') { my ($id, $bval) = ($fields[1], $fields[3]); next unless (defined $id); if ($id eq '04') { $file_static_config{virtual_cpus} = $bval + 0 if looks_like_number($bval); } elsif ($id eq '06') { $file_static_config{smt} = $bval + 0 if looks_like_number($bval); } elsif ($id eq '07') { $file_static_config{capped} = ($bval =~ /true|1/i ? 1 : 0); } elsif ($id eq '18') { $file_static_config{pool_cpu} = $bval + 0 if looks_like_number($bval); } }
+        elsif ($key eq 'AAA' && $fields[1] eq 'OS')
+        {
+            delete $lpar_column{entitlement} if (($fields[2] // '') =~ /^\s*Linux/i && !$lpar_header);
+        }
+        elsif ($key eq 'BBBL')
+        {
+            my $setting = $NMON_BBBL_ITEM{ _nmon_name($fields[2]) };
+            my $value = defined $setting ? _configured_value($setting, $fields[3]) : undef;
+            $bbbl_config{$setting} = $value if (defined $value);
+        }
         elsif ($key eq 'BBBP') { my $bval = $fields[3] // ""; if ($bval =~ /"Processor Type:\s*(.+?)"?$/) { $file_static_config{proc_type} = $1; } elsif ($bval =~ /"Processor Version:\s*(.+?)"?$/) { $file_static_config{proc_version} = $1; } elsif ($bval =~ /"Processor Clock Speed:\s*(\d+)/){ $file_static_config{proc_clock} = $1; } elsif ($bval =~ /Shared Pool ID\s*:\s*(\d+)/) { $file_static_config{pool_id} = $1; } }
-        elsif ($key eq 'LPAR') { my $t_num = $fields[1]; if (defined $zzzz_map{$t_num} && defined $current_vm) { my $ts = $zzzz_map{$t_num}; my $physc_val = $fields[2]; my $ent_val = $fields[6]; $perf_buffer{$ts}{physc} = $physc_val if defined $physc_val and looks_like_number($physc_val); if (defined $ent_val && looks_like_number($ent_val)) { my $ts_obj = Time::Piece->strptime($ts, "%Y-%m-%d %H:%M:%S"); push @{$config_events_href->{$current_vm}}, { ts => $ts_obj->epoch, key => 'entitlement', value => $ent_val + 0 }; } } }
+        elsif ($key eq 'LPAR')
+        {
+            my $t_num = $fields[1] // '';
+            if ($t_num !~ /^T\d+$/)
+            {
+                ($lpar_header, %lpar_column) = (1, %{ _columns_by_name(\@fields, \%NMON_LPAR_COLUMN) });
+            }
+            elsif (defined $zzzz_map{$t_num} && defined $current_vm)
+            {
+                $lpar_records++;
+                my $ts = $zzzz_map{$t_num};
+                my $physc_val = defined $lpar_column{physc} ? _measured_value($fields[ $lpar_column{physc} ]) : undef;
+                $perf_buffer{$ts}{physc} = $physc_val if (defined $physc_val);
+                my $epoch = Time::Piece->strptime($ts, "%Y-%m-%d %H:%M:%S")->epoch;
+                foreach my $setting (grep { $_ ne 'physc' } keys %lpar_column)
+                {
+                    my $value = _configured_value($setting, $fields[ $lpar_column{$setting} ]);
+                    next unless (defined $value);
+                    if ($setting eq 'logical_cpus')
+                    {
+                        $logical_at{$epoch} = $value;
+                    }
+                    elsif ($setting eq 'entitlement')
+                    {
+                        # Of every interval: the last one is also the end of the LPAR's last configuration state.
+                        push @entitlement_events, { ts => $epoch, key => 'entitlement', value => $value };
+                    }
+                    elsif ($setting ne 'pool_cpu' || $value > 0)
+                    {
+                        push @interval_config, { ts => $epoch, key => $setting, value => $value };
+                    }
+                }
+            }
+        }
         # The run queue is in PROC and nowhere else. CPU_ALL holds percentages of time: its fifth field is Idle%.
         elsif ($key eq 'PROC')
         {
             my $t_num = $fields[1] // '';
             if ($t_num !~ /^T\d+$/)
             {
-                ($proc_header, $runq_column) = (1, _runq_column_of_header(\@fields));
+                ($proc_header, %proc_column) = (1, %{ _columns_by_name(\@fields, \%NMON_PROC_COLUMN) });
             }
-            elsif (defined $zzzz_map{$t_num} && defined $current_vm && defined $runq_column)
+            elsif (defined $zzzz_map{$t_num} && defined $current_vm && defined $proc_column{runq})
             {
-                my $runq_val = _runq_reading($fields[$runq_column]);
+                my $runq_val = _measured_value($fields[ $proc_column{runq} ]);
                 $perf_buffer{ $zzzz_map{$t_num} }{runq} = $runq_val if (defined $runq_val);
             }
         }
@@ -600,16 +727,43 @@ sub parse_nmon_file
     close $temp_fh;
     if (defined $current_vm)
     {
-        my $seen = $runq_coverage_href->{$current_vm} //= { files => 0, noColumn => 0, cpu => 0, missing => 0 };
+        my $seen = $coverage_href->{$current_vm} //= { files => 0, noColumn => 0, cpu => 0, missing => 0, noRecords => 0, noPhysC => 0, unknown => {} };
         $seen->{files}++;
-        $seen->{noColumn}++ if ($proc_header && !defined $runq_column);
+        $seen->{noColumn}++ if ($proc_header && !defined $proc_column{runq});
+        $seen->{noRecords}++ if (%zzzz_map && !$lpar_records);
+        $seen->{noPhysC}++ if ($lpar_records && !defined $lpar_column{physc});
         foreach my $sample (grep { defined $_->{physc} } values %perf_buffer)
         {
             $seen->{cpu}++;
             $seen->{missing}++ unless (defined $sample->{runq});
         }
     }
-    if (defined $current_vm && %file_static_config) { my @file_ts_epochs = map { Time::Piece->strptime($_, "%Y-%m-%d %H:%M:%S")->epoch } values %zzzz_map; if (@file_ts_epochs) { my $file_start_ts = (sort {$a <=> $b} @file_ts_epochs)[0]; foreach my $key (keys %file_static_config) { push @{$config_events_href->{$current_vm}}, { ts => $file_start_ts, key => $key, value => $file_static_config{$key} }; } } }
+    if (defined $current_vm && %file_static_config && %zzzz_map)
+    {
+        my ($file_start_ts) = sort { $a <=> $b } map { Time::Piece->strptime($_, "%Y-%m-%d %H:%M:%S")->epoch } values %zzzz_map;
+        # What the file states once. Its entitlement counts only where no interval has one.
+        my $entitlement = delete $bbbl_config{entitlement};
+        $bbbl_config{entitlement} = $entitlement if (defined $entitlement && !@entitlement_events);
+        %file_static_config = (%bbbl_config, %file_static_config);
+        # Without a stated SMT mode: logical processors are virtual processors times SMT threads.
+        my ($first) = grep { $_->{key} eq 'virtual_cpus' && $logical_at{ $_->{ts} } } @interval_config;
+        if (!defined $file_static_config{smt} && $first)
+        {
+            my $threads = $logical_at{ $first->{ts} } / $first->{value};
+            $file_static_config{smt} = $threads if (grep { $_ == $threads } (1, 2, 4, 8));
+        }
+        my @events = (@entitlement_events, _configuration_events(\%file_static_config, \@interval_config, $file_start_ts));
+        # Without an entitlement in the intervals nothing else marks how long the configuration was seen.
+        my ($last) = @entitlement_events ? () : sort { $b cmp $a } grep { defined $perf_buffer{$_}{physc} } keys %perf_buffer;
+        push @events, { ts => Time::Piece->strptime($last, "%Y-%m-%d %H:%M:%S")->epoch, key => 'serial_number', value => $file_static_config{serial_number} }
+            if (defined $last && defined $file_static_config{serial_number});
+        push @{ $config_events_href->{$current_vm} }, @events;
+        if ($lpar_records)
+        {
+            my %known = map { ($_->{key} => 1) } @events;
+            $coverage_href->{$current_vm}{unknown}{$_}++ foreach (grep { !$known{$_} } qw(entitlement virtual_cpus smt capped pool_cpu));
+        }
+    }
 }
 
 sub create_sorted_performance_cache
