@@ -36,7 +36,7 @@ class CleanupTests(StagingCase):
         for _ in range(2):
             r = self.stage('--cleanup')
             self.assertEqual((r.returncode, self.staged()), (0, ['9']), r.stderr)
-        self.assertEqual(sorted(f for f in os.listdir(os.path.join(self.dir, 'stage', 'DEMO001')) if 'lock' in f), [])
+        self.assertEqual(sorted(f for f in os.listdir(os.path.join(self.dir, 'stage', 'DEMO001')) if 'lock' in f), ['.nfit.cache.publish.lock'])      # created once, never removed
 
     def test_the_directory_of_another_stager_is_not_touched(self):
         self.write(capture([[CPU, QUEUE, IDLE]]))

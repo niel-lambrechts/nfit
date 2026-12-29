@@ -27,6 +27,7 @@ use Time::Piece;
 use Time::Seconds;
 use Fcntl qw(:flock O_WRONLY O_CREAT O_EXCL);
 use File::Temp qw(tempdir);
+use IO::Handle;
 use JSON;
 
 # --- Additional Utility Modules ---
@@ -46,6 +47,15 @@ my $DATA_CACHE_FILE   = '.nfit.cache.data';
 my $LOCK_FILE         = '.nfit.cache.lock';
 my $REPO_SCAN_CACHE   = '.nfit_repo_scan.cache'; # Caches the entire NMON repo contents.
 my $LOCK_TIMEOUT_S    = 120;
+my $STAGER_LOCK_FILE  = '.nfit.stage.lock';
+my $DATA_CACHE_HEADER = 'Timestamp,VMName,PhysC,RunQ';
+# The publication protocol of nfit-stage-influxdb (see "Publication").
+my $PUBLISH_LOCK_FILE    = '.nfit.cache.publish.lock';      # created once, never removed
+my $PUBLISH_JOURNAL      = '.publish.journal';
+my $PUBLISH_WORK_DIR     = '.work';
+my $PUBLISH_PREVIOUS_DIR = '.previous';
+my $CACHE_INDEX_FILE     = '.nfit.cache.idx';
+my $RESULTS_CACHE_FILE   = '.nfit.cache.results';
 
 # Default SMT value if not found in NMON data.
 my $DEFAULT_SMT = 8;
@@ -77,6 +87,7 @@ my $startd;
 my $endd;
 my $cleanup = 0;
 my $preserve_results = 0;
+my $publish_wait = 1800;
 my $verbose = 0;
 my $help    = 0;
 my $show_version = 0;
@@ -95,6 +106,7 @@ GetOptions(
     'endd|end-date=s'            => \$endd,
     'cleanup'                    => \$cleanup,
     'preserve-results'           => \$preserve_results,
+    'publish-wait=i'             => \$publish_wait,
     'verbose|v'                  => \$verbose,
     'help|h'                     => \$help,
     'version'                    => \$show_version,
@@ -133,6 +145,7 @@ if (defined($days) && ($startd || $endd))
 {
     die "Error: --days cannot be used with --startd or --endd.\n";
 }
+die "Error: --publish-wait must not be negative.\n" if ($publish_wait < 0);
 
 $src_dir = abs_path($src_dir) if $src_dir;
 
@@ -248,130 +261,399 @@ unless (@serials_to_process)
 print "Found " . scalar(@serials_to_process) . " managed system(s) to process: " . join(", ", @serials_to_process) . "\n";
 
 # --- Phase 2: Process each target system sequentially ---
-my $refused = 0;       # systems whose directory holds the data of another stager
+# Each system is built beside its present cache and published as a whole (see "Publication"): whatever fails, the cache
+# that was there stays. A failure of one system does not stop the others.
+my $base_lock = _stager_lock(File::Spec->catfile($base_stage_dir, $LOCK_FILE), LOCK_SH, "another staging run is writing under '$base_stage_dir'");
+my ($failed, $unpublished) = (0, 0);
 foreach my $serial (@serials_to_process)
 {
     my $final_stage_dir = File::Spec->catfile($base_stage_dir, $serial);
     print "\n--- Processing Managed System: $serial ---\n";
     print "Target cache directory: $final_stage_dir\n";
-
-    if (-d $final_stage_dir && $cleanup)
-    {
-        my $id_file = File::Spec->catfile($final_stage_dir, $IDENTIFIER_FILE);
-        unless (-f $id_file) {
-            warn "Warning: --cleanup specified, but '$final_stage_dir' is not a valid nfit staging directory. Skipping cleanup for safety.\n";
-            next;
-        }
-
-        # Data of the other stager is left alone: its pool observations would stay beside the NMON data and be read as its own.
-        my $foreign = _staged_by_other($final_stage_dir);
-        if (defined $foreign)
-        {
-            warn "Error: '$final_stage_dir' $foreign. Nothing was changed. Stage the NMON files into another directory (--stagedir).\n";
-            $refused++;
-            next;
-        }
-
-        print "Cleanup flag set. Performing selective cleanup...\n";
-
-        # --- Create a failsafe backup of the unified history file ---
-        my $history_file = File::Spec->catfile($final_stage_dir, '.nfit.history.json');
-        if (-f $history_file) {
-            my $backup_file = $history_file . ".bak";
-            eval {
-                require File::Copy;
-                File::Copy::copy($history_file, $backup_file) or die "Copy failed: $!";
-                print "  - Created backup of history file: $backup_file\n";
-            };
-            if ($@) {
-                warn "Warning: Could not create backup of history file. Halting cleanup for safety. Error: $@";
-                next; # Skip this system if backup fails
-            }
-        }
-
-        # --- Define files for selective deletion ---
-        my @files_to_delete = (
-            '.nfit.cache.data',
-            '.nfit.cache.states',
-            'nmon_view'
-        );
-
-        # Conditionally add the L2 results cache to the deletion list
-        unless ($preserve_results) {
-            push @files_to_delete, '.nfit.cache.results';
-            print "  - L2 results cache will be cleaned.\n";
-        } else {
-            print "  - L2 results cache will be preserved (--preserve-results).\n";
-        }
-
-        foreach my $file (@files_to_delete) {
-            my $path = File::Spec->catfile($final_stage_dir, $file);
-            if (-f $path) {
-                unlink $path or warn "Could not delete file: $path: $!";
-            } elsif (-d $path) {
-                remove_tree($path) or warn "Could not delete directory: $path: $!";
-            }
-        }
-    }
-    elsif (-d $final_stage_dir && !$cleanup)
-    {
-        warn "Warning: Target cache directory '$final_stage_dir' already exists. Use --cleanup to overwrite previous staged data.\n";
-        next;
-    }
-    # make_path returns the directories it made: none after --cleanup, which empties the directory and leaves it in place.
-    make_path($final_stage_dir) unless (-d $final_stage_dir);
-    die "Error: Could not create directory '$final_stage_dir': $!\n" unless (-d $final_stage_dir);
-
-    eval {
-        my $lock_path = File::Spec->catfile($final_stage_dir, $LOCK_FILE);
-        open my $lock_fh, '>', $lock_path or die "Error: Cannot create lock file '$lock_path': $!";
-        flock($lock_fh, LOCK_EX) or die "Error: Could not acquire exclusive lock on '$lock_path': $!";
-        print "Acquired cache lock for directory '$final_stage_dir'.\n" if $verbose;
-
-        if ($src_dir)
-        {
-            # --- NMON Mode: Create filtered symlink view, then process it ---
-            my $nmon_view_dir = File::Spec->catfile($final_stage_dir, 'nmon_view');
-            create_nmon_view_directory($serial, $nmon_view_dir, \%nmon_repo_inventory, \%target_vms, $filters_active);
-            process_nmon_source($nmon_view_dir, $final_stage_dir);
-        }
-        elsif ($physc_csv_file)
-        {
-            # --- CSV Mode: Process files directly ---
-            process_csv_source($physc_csv_file, $runq_csv_file, $vm_config_file, $final_stage_dir);
-        }
-
-        # --- Write Final Identifier and Manifest Files ---
-        my $id_file_path = File::Spec->catfile($final_stage_dir, $IDENTIFIER_FILE);
-        open my $id_fh, '>', $id_file_path or die "Error: Could not create identifier file: $!";
-        print {$id_fh} "Created by nfit-stage.pl v$VERSION for system $serial\n";
-        close $id_fh;
-        my $manifest_file_path = File::Spec->catfile($final_stage_dir, $MANIFEST_FILE);
-        open my $man_fh, '>', $manifest_file_path or die "Error: Could not write manifest file: $!";
-        my $timestamp = localtime->strftime('%Y-%m-%dT%H:%M:%S%z');
-        print {$man_fh} "cache_build_status: success\nbuild_timestamp: $timestamp\n";
-        # The clock of the Timestamp column (v10 QA-1): the NMON ZZZZ time, the collecting host's local wall clock.
-        print {$man_fh} "staged_by: nfit-stage-nmon v$VERSION\ntimestamp_clock: host-local\n";
-        close $man_fh;
-
-        close $lock_fh;
-        unlink $lock_path;
-    };
-
-    if ($@)
-    {
-        my $lock_path = File::Spec->catfile($final_stage_dir, $LOCK_FILE);
-        unlink $lock_path if -f $lock_path;
-        die "A fatal error occurred during staging for system $serial: $@";
-    }
+    next if (eval { _stage_system($serial, $final_stage_dir); 1 });
+    (my $reason = $@) =~ s/\s+\z//;
+    $reason =~ s/^Error: //;
+    $unpublished++ if ($reason =~ s/^PUBLICATION: //);
+    $failed++;
+    my $state = (-e File::Spec->catfile($final_stage_dir, $PUBLISH_JOURNAL)) ? 'Its publication is not complete: run this program for the system again to complete it.'
+              : (-f File::Spec->catfile($final_stage_dir, $MANIFEST_FILE))   ? 'Its cache is as it was.'
+              :                                                                'It has no cache.';
+    warn "Error: $serial was not staged: $reason\n       $state\n";
 }
+_release_stager_lock($base_lock);
 
-print "\n--- Staging Complete ---\n";
-exit($refused ? 1 : 0);
+print $failed ? sprintf("\n--- Staging ended: %d of %d managed system(s) not staged ---\n", $failed, scalar(@serials_to_process)) : "\n--- Staging Complete ---\n";
+exit($unpublished ? 4 : $failed ? 1 : 0);
 
 # ==============================================================================
 # SUBROUTINES
 # ==============================================================================
+
+# Stages one managed system: recovers what an interrupted run left, decides whether the directory may be written, builds the
+# new cache in its work directory, checks it and publishes it. Dies with the reason where the system is not staged.
+sub _stage_system
+{
+    my ($serial, $dir) = @_;
+    my $made = !-d $dir;
+    make_path($dir) if ($made);
+    die "Error: Could not create directory '$dir': $!\n" unless (-d $dir);
+    my $lock = _stager_lock(File::Spec->catfile($dir, $STAGER_LOCK_FILE), LOCK_EX, "another run of this program is staging it");
+    my $done = eval
+    {
+        _recover_publication($dir);
+        _build_and_publish($serial, $dir) if (_directory_may_be_staged($dir));
+        1;
+    };
+    my $error = $@;
+    # A work directory without a journal was never published: no reader looks at it.
+    remove_tree(File::Spec->catfile($dir, $PUBLISH_WORK_DIR)) unless ($done || -e File::Spec->catfile($dir, $PUBLISH_JOURNAL));
+    _release_stager_lock($lock);
+    if (!$done && $made && _is_unused_directory($dir))
+    {
+        remove_tree($dir);
+    }
+    die $error unless ($done);
+    return;
+}
+
+# Whether a directory holds nothing but what this program's locks leave: a system that was never staged.
+sub _is_unused_directory
+{
+    my ($dir) = @_;
+    opendir my $dh, $dir or return 0;
+    my %own = map { $_ => 1 } ('.', '..', $LOCK_FILE, $STAGER_LOCK_FILE, $PUBLISH_LOCK_FILE);
+    my @other = grep { !$own{$_} } readdir $dh;
+    closedir $dh;
+    return @other ? 0 : 1;
+}
+
+# Whether the cache of a directory may be written: a new directory, or an existing one with --cleanup that this program staged.
+# Says why not. Dies where the data are of another stager.
+sub _directory_may_be_staged
+{
+    my ($dir) = @_;
+    return 1 if (_is_unused_directory($dir));
+    if (!$cleanup)
+    {
+        warn "Warning: Target cache directory '$dir' already exists. Use --cleanup to overwrite previous staged data.\n";
+        return 0;
+    }
+    unless (-f File::Spec->catfile($dir, $IDENTIFIER_FILE))
+    {
+        warn "Warning: --cleanup specified, but '$dir' is not a valid nfit staging directory. Skipping cleanup for safety.\n";
+        return 0;
+    }
+    # Data of the other stager is left alone: its pool observations would stay beside the NMON data and be read as its own.
+    my $foreign = _staged_by_other($dir);
+    die "Error: '$dir' $foreign. Nothing was changed. Stage the NMON files into another directory (--stagedir).\n" if (defined $foreign);
+    return 1;
+}
+
+# Builds the new cache of one system in its work directory and publishes it over the present one.
+sub _build_and_publish
+{
+    my ($serial, $dir) = @_;
+    my $work = _begin_work_dir($dir);
+    if ($src_dir)
+    {
+        # --- NMON Mode: Create filtered symlink view, then process it ---
+        my $view = File::Spec->catfile(tempdir(CLEANUP => 1), 'nmon_view');
+        create_nmon_view_directory($serial, $view, \%nmon_repo_inventory, \%target_vms, $filters_active);
+        process_nmon_source($view, $work);
+    }
+    else
+    {
+        # --- CSV Mode: Process files directly ---
+        process_csv_source($physc_csv_file, $runq_csv_file, $vm_config_file, $work);
+    }
+
+    # --- Write Final Identifier and Manifest Files ---
+    _write_file(File::Spec->catfile($work, $IDENTIFIER_FILE), "Created by nfit-stage.pl v$VERSION for system $serial\n");
+    my $timestamp = localtime->strftime('%Y-%m-%dT%H:%M:%S%z');
+    # The clock of the Timestamp column (v10 QA-1): the NMON ZZZZ time, the collecting host's local wall clock.
+    _write_file(File::Spec->catfile($work, $MANIFEST_FILE), "cache_build_status: success\nbuild_timestamp: $timestamp\n"
+        . "staged_by: nfit-stage-nmon v$VERSION\ntimestamp_clock: host-local\n");
+
+    if ($cleanup)
+    {
+        # --- Create a failsafe backup of the unified history file ---
+        my $history_file = File::Spec->catfile($dir, '.nfit.history.json');
+        if (-f $history_file)
+        {
+            require File::Copy;
+            File::Copy::copy($history_file, "$history_file.bak") or die "Could not create a backup of the history file: $!\n";
+            print "  - Created backup of history file: $history_file.bak\n";
+        }
+        print $preserve_results ? "  - L2 results cache will be preserved (--preserve-results).\n" : "  - L2 results cache will be cleaned.\n";
+    }
+    _publish_generation($dir, $work, [ $DATA_CACHE_FILE, $STATES_CACHE_FILE, $MANIFEST_FILE, $IDENTIFIER_FILE ],
+                        [ $CACHE_INDEX_FILE, ($cleanup && !$preserve_results) ? $RESULTS_CACHE_FILE : () ]);
+    # Kept in the staging directory by earlier versions.
+    my $old_view = File::Spec->catfile($dir, 'nmon_view');
+    remove_tree($old_view) if (-d $old_view);
+    return;
+}
+
+# Writes a whole file, or dies.
+sub _write_file
+{
+    my ($path, $text) = @_;
+    open my $fh, '>', $path or die "Could not write '$path': $!\n";
+    print {$fh} $text or die "Could not write '$path': $!\n";
+    close $fh or die "Could not write '$path': $!\n";
+    return;
+}
+
+# ==============================================================================
+# Publication
+# ==============================================================================
+# The protocol of nfit-stage-influxdb, with the same files, so that either program can complete what the other left and nfit
+# and nfit-profile need to know one only:
+#   .work/                       the new generation while it is built and checked
+#   .nfit.cache.publish.lock     shared by readers for as long as they run; exclusive while files are exchanged
+#   .publish.journal             the exchange in progress. Readers refuse a directory that has one. It is written when the new
+#                                generation is complete and checked, so that it can always be completed
+#   .previous/                   the files of the generation before, until the next publication
+# Two locks keep staging runs apart. The one of the base directory is that of nfit-stage-influxdb, which holds it alone; runs
+# of this program share it. .nfit.stage.lock is held for the system being staged. (.nfit.cache.lock of a system is nfit's own.)
+our $PUBLISH_FAULT;          # tests only: called with the name of each step
+
+sub _fault
+{
+    my ($step) = @_;
+    $PUBLISH_FAULT->($step) if (ref($PUBLISH_FAULT) eq 'CODE');
+    return;
+}
+
+# Takes a lock between staging runs, waiting up to $LOCK_TIMEOUT_S. The holder before may have removed the file: a lock on a
+# file that no longer has its name keeps nobody out. Returns { path, handle }.
+sub _stager_lock
+{
+    my ($path, $mode, $holder) = @_;
+    my $deadline = time() + $LOCK_TIMEOUT_S;
+    while (1)
+    {
+        open my $fh, '>>', $path or die "Cannot open the lock file '$path': $!\n";
+        while (!flock($fh, $mode | LOCK_NB))
+        {
+            die "$holder. Waited $LOCK_TIMEOUT_S seconds.\n" if (time() >= $deadline);
+            select(undef, undef, undef, 0.2);
+        }
+        my @held = stat($fh);
+        my @named = stat($path);
+        return { path => $path, handle => $fh } if (@held && @named && $held[0] == $named[0] && $held[1] == $named[1]);
+        close $fh;
+    }
+}
+
+# Releases it, and removes the file where no other run shares the lock.
+sub _release_stager_lock
+{
+    my ($lock) = @_;
+    unlink $lock->{path} if (flock($lock->{handle}, LOCK_EX | LOCK_NB));
+    close $lock->{handle};
+    return;
+}
+
+# The exclusive publication lock of a system: waits for its readers for up to --publish-wait seconds.
+sub _publish_lock
+{
+    my ($dir) = @_;
+    my $path = File::Spec->catfile($dir, $PUBLISH_LOCK_FILE);
+    open my $fh, '>>', $path or die "PUBLICATION: cannot open '$path': $!\n";
+    my ($deadline, $said) = (time() + $publish_wait, 0);
+    while (!flock($fh, LOCK_EX | LOCK_NB))
+    {
+        die "PUBLICATION: an analysis has been reading its cache for more than $publish_wait seconds (--publish-wait); nothing was published.\n" if (time() >= $deadline);
+        print STDERR "    - Waiting for readers of $dir to finish...\n" unless ($said++);
+        select(undef, undef, undef, 0.2);
+    }
+    return $fh;
+}
+
+sub _file_digest
+{
+    my ($path) = @_;
+    require Digest::SHA;
+    return scalar(eval { Digest::SHA->new(256)->addfile($path, 'b')->hexdigest });
+}
+
+# Brings a file, or the names in a directory, to disk. Not every system can do that for a directory.
+sub _sync_path
+{
+    my ($path) = @_;
+    open my $fh, (-d $path ? '<' : '+<'), $path or return -d $path;
+    my $ok = $fh->sync;
+    close $fh;
+    return $ok || -d $path;
+}
+
+sub _rename_file
+{
+    my ($from, $to) = @_;
+    rename $from, $to or die "PUBLICATION: cannot move '$from' to '$to': $!\n";
+    return;
+}
+
+# An empty work directory. What an earlier run left there was discarded by _recover_publication.
+sub _begin_work_dir
+{
+    my ($dir) = @_;
+    my $work = File::Spec->catfile($dir, $PUBLISH_WORK_DIR);
+    remove_tree($work) if (-d $work);
+    mkdir $work or die "Cannot create '$work': $!\n";
+    return $work;
+}
+
+# Checks the new generation before anything is exchanged: every file there and readable, the layout nfit expects, CPU
+# consumption to analyse, configuration states, and the content the manifest states. Returns { file name => SHA-256 }.
+sub _validate_generation
+{
+    my ($work, $names_aref) = @_;
+    my %digest;
+    foreach my $name (@$names_aref)
+    {
+        my $path = File::Spec->catfile($work, $name);
+        die "'$name' of the new cache is missing or cannot be written to disk.\n" unless (-f $path && _sync_path($path));
+        $digest{$name} = _file_digest($path) // die "'$name' of the new cache cannot be read.\n";
+    }
+    my %meta;
+    open my $man, '<', File::Spec->catfile($work, $MANIFEST_FILE) or die "The new manifest cannot be read: $!\n";
+    while (my $line = <$man>)
+    {
+        $meta{$1} = $2 if ($line =~ /^\s*([^:]+?)\s*:\s*(.*?)\s*$/);
+    }
+    close $man;
+    die "The new manifest does not state a successful build.\n" unless (($meta{cache_build_status} // '') eq 'success');
+    foreach my $item ([ data_revision => $DATA_CACHE_FILE ], [ states_revision => $STATES_CACHE_FILE ])
+    {
+        my ($key, $name) = @$item;
+        die "$key does not match '$name' of the new cache.\n" if (defined $meta{$key} && $meta{$key} ne "sha256:$digest{$name}");
+    }
+    open my $data, '<', File::Spec->catfile($work, $DATA_CACHE_FILE) or die "The new data cannot be read: $!\n";
+    my $header = <$data> // '';
+    my $consumption = 0;
+    while (my $line = <$data>)
+    {
+        next unless ($line =~ /^[^,]*,[^,]*,[^,]/);
+        $consumption = 1;
+        last;
+    }
+    close $data;
+    die "The new data file does not have the columns nfit reads.\n" unless ($header eq "$DATA_CACHE_HEADER\n");
+    die "The input holds no CPU consumption (PhysC) for any LPAR.\n" unless ($consumption);
+    my $states = eval
+    {
+        open my $fh, '<:raw', File::Spec->catfile($work, $STATES_CACHE_FILE) or die;
+        local $/;
+        decode_json(<$fh>);
+    };
+    die "The input holds no configuration for any LPAR.\n" unless (ref($states) eq 'HASH' && %$states);
+    return \%digest;
+}
+
+# Publishes the files of the work directory as one generation, and removes the files in @$invalidate_aref that depend on them.
+sub _publish_generation
+{
+    my ($dir, $work, $names_aref, $invalidate_aref) = @_;
+    _fault('work_written');
+    my $digests = _validate_generation($work, $names_aref);
+    _sync_path($work);
+    _fault('validated');
+    my $lock = _publish_lock($dir);
+    my $previous = File::Spec->catfile($dir, $PUBLISH_PREVIOUS_DIR);
+    remove_tree($previous) if (-d $previous);
+    mkdir $previous or die "PUBLICATION: cannot create '$previous': $!\n";
+    my $journal = { version => 1, generation => gmtime()->strftime('%Y%m%dT%H%M%SZ') . "-$$",
+                    files => [ map { { name => $_, op => 'replace', sha256 => $digests->{$_} } } @$names_aref ], invalidate => $invalidate_aref };
+    my $path = File::Spec->catfile($dir, $PUBLISH_JOURNAL);
+    _write_file("$path.tmp", JSON->new->pretty->canonical->encode($journal));
+    die "PUBLICATION: cannot write '$path' to disk.\n" unless (_sync_path("$path.tmp"));
+    _rename_file("$path.tmp", $path);
+    _sync_path($dir);
+    _fault('journal');
+    _complete_journal($dir, $journal, 'publish');
+    close $lock;
+    return;
+}
+
+# Carries out a journal. Every step looks at what is already done, so that this also completes what an interrupted run left.
+sub _complete_journal
+{
+    my ($dir, $journal, $phase) = @_;
+    my $work = File::Spec->catfile($dir, $PUBLISH_WORK_DIR);
+    my $previous = File::Spec->catfile($dir, $PUBLISH_PREVIOUS_DIR);
+    mkdir $previous unless (-d $previous);
+    foreach my $entry (@{ $journal->{files} })
+    {
+        my $name = $entry->{name};
+        my ($current, $new, $before) = map { File::Spec->catfile($_, $name) } ($dir, $work, $previous);
+        if ($entry->{op} eq 'remove')
+        {
+            _rename_file($current, $before) if (-e $current);
+            _fault("$phase:removed:$name");
+            next;
+        }
+        # The digests of a publication were taken a moment ago; those of a recovery are checked again.
+        if ($phase ne 'publish')
+        {
+            next if (-e $current && (_file_digest($current) // '') eq $entry->{sha256});
+            die "PUBLICATION: cannot complete the publication of '$name': the new file is missing or changed.\n"
+                unless (-e $new && (_file_digest($new) // '') eq $entry->{sha256});
+        }
+        if (-e $current)
+        {
+            _rename_file($current, $before);
+            _fault("$phase:moved:$name");
+        }
+        _rename_file($new, $current);
+        _fault("$phase:placed:$name");
+    }
+    _sync_path($previous);
+    _sync_path($dir);
+    foreach my $name (@{ $journal->{invalidate} // [] })
+    {
+        my $path = File::Spec->catfile($dir, $name);
+        die "PUBLICATION: cannot remove '$path': $!\n" if (-e $path && !unlink $path);
+    }
+    _fault("$phase:invalidated");
+    my $path = File::Spec->catfile($dir, $PUBLISH_JOURNAL);
+    unlink $path or die "PUBLICATION: cannot remove '$path': $!\n";
+    _sync_path($dir);
+    _fault("$phase:journal_removed");
+    remove_tree($work) if (-d $work);
+    return;
+}
+
+# Before a directory is staged: completes a publication that was interrupted, or discards a work directory that was never
+# published. The caller holds the locks between staging runs.
+sub _recover_publication
+{
+    my ($dir) = @_;
+    my $path = File::Spec->catfile($dir, $PUBLISH_JOURNAL);
+    my $work = File::Spec->catfile($dir, $PUBLISH_WORK_DIR);
+    return unless (-e $path || -d $work);
+    my $lock = _publish_lock($dir);
+    if (-e $path)
+    {
+        my $journal = eval
+        {
+            open my $fh, '<:raw', $path or die;
+            local $/;
+            decode_json(<$fh>);
+        };
+        die "PUBLICATION: '$path' is unreadable; manual inspection needed.\n" unless (ref($journal) eq 'HASH' && ref($journal->{files}) eq 'ARRAY');
+        _complete_journal($dir, $journal, 'recover');
+        print STDERR "    - Completed an interrupted publication in $dir.\n";
+    }
+    else
+    {
+        remove_tree($work);
+        print STDERR "    - Discarded an uncommitted work generation in $dir.\n";
+    }
+    close $lock;
+    return;
+}
 
 # Whether a staging directory holds data nfit-stage-influxdb staged, in words, or undef: by its manifest, or by pool
 # observations, which this program never writes, where the manifest does not say.
@@ -505,11 +787,7 @@ sub process_nmon_source
             return unless /\.(nmon|nmon\.gz|nmon\.bz2|nmon\.bzip2)$/i;
             push @nmon_files, $File::Find::name;
         }, $source_directory );
-    unless (@nmon_files)
-    {
-        warn "Warning: No NMON files found in the filtered view directory '$source_directory'. No cache will be created for this system.\n";
-        return 0;
-    }
+    die "No NMON file of this system is in the selected period.\n" unless (@nmon_files);
     print "Found " . scalar(@nmon_files) . " NMON files to process.\n";
     my $file_counter = 0;
     foreach my $file_path (sort @nmon_files)
@@ -644,10 +922,18 @@ sub parse_nmon_file
 {
     my ($file_path, $temp_perf_file, $config_events_href, $coverage_href) = @_;
     my $fh;
-    # Corrected, robust pipe open syntax
-    if ($file_path =~ /\.nmon\.gz$/i) { open $fh, "gzip -dc < \Q$file_path\E |" or do { warn "Warning: Could not decompress '$file_path': $!. Skipping."; return; }; }
-    elsif ($file_path =~ /\.nmon\.(bz2|bzip2)$/i) { open $fh, "bzcat < \Q$file_path\E |" or do { warn "Warning: Could not bzcat '$file_path': $!. Skipping."; return; }; }
-    else { open $fh, '<:encoding(utf8)', $file_path or do { warn "Warning: Could not open '$file_path': $!. Skipping."; return; }; }
+    # A file that cannot be read to its end fails the system: a cache without it would look complete. gzip ends with 2 for a
+    # mere warning; bzip2 does so for a damaged file.
+    my $packed = ($file_path =~ /\.nmon\.gz$/i) ? 'gzip' : ($file_path =~ /\.nmon\.(?:bz2|bzip2)$/i) ? 'bzcat' : '';
+    my $unreadable = "'" . basename($file_path) . "' cannot be read to its end. Repair it, or move it out of the source directory.\n";
+    if ($packed)
+    {
+        open $fh, ($packed eq 'gzip' ? 'gzip -dc' : 'bzcat') . " < \Q$file_path\E |" or die $unreadable;
+    }
+    else
+    {
+        open $fh, '<:encoding(utf8)', $file_path or die $unreadable;
+    }
     open my $temp_fh, '>', $temp_perf_file or die "Error: Cannot write to temp file '$temp_perf_file': $!";
     my ($current_vm, %zzzz_map, %file_static_config, %perf_buffer);
     # Without a header, the first value of PROC and of LPAR is taken: the run queue and PhysC in every nmon layout for AIX
@@ -658,6 +944,8 @@ sub parse_nmon_file
     my ($lpar_records, %bbbl_config, @entitlement_events, @interval_config, %logical_at) = (0);
     while (my $line = <$fh>)
     {
+        # A last line without its end is still being written: a number in it can be cut short ("1" of "12.4").
+        last if $line !~ /\n\z/;
         chomp $line; $line =~ s/\r$//; my @fields = split ',', $line; my $key = $fields[0];
         if ($key eq 'AAA' && $fields[1] eq 'host') { $current_vm = $fields[2]; }
         elsif ($key eq 'AAA' && $fields[1] eq 'SerialNumber') { $file_static_config{serial_number} = $fields[2]; }
@@ -722,9 +1010,12 @@ sub parse_nmon_file
             }
         }
     }
-    close $fh;
+    unless (close $fh)
+    {
+        die $unreadable unless ($packed eq 'gzip' && $? == (2 << 8));
+    }
     foreach my $ts (sort keys %perf_buffer) { my $physc = $perf_buffer{$ts}{physc} // ''; my $runq  = $perf_buffer{$ts}{runq} // ''; if ($physc ne '' || $runq ne '') { print {$temp_fh} "$ts,$current_vm,$physc,$runq\n"; } }
-    close $temp_fh;
+    close $temp_fh or die "Could not write to '$temp_perf_file': $!\n";
     if (defined $current_vm)
     {
         my $seen = $coverage_href->{$current_vm} //= { files => 0, noColumn => 0, cpu => 0, missing => 0, noRecords => 0, noPhysC => 0, unknown => {} };
@@ -774,9 +1065,13 @@ sub create_sorted_performance_cache
     open my $sort_pipe, "-|", $sort_command or die "Error: Could not execute sort command: $!";
     open my $out_fh, '>', $output_file or die "Error: Could not write to data cache '$output_file': $!";
     print {$out_fh} "Timestamp,VMName,PhysC,RunQ\n";
-    while (my $line = <$sort_pipe>) { print {$out_fh} $line; }
-    close $sort_pipe; close $out_fh;
-    if ($? != 0) { die "Error: External sort command failed with exit status " . ($? >> 8) . ". Cache may be incomplete.\n"; }
+    while (my $line = <$sort_pipe>)
+    {
+        print {$out_fh} $line or die "Could not write to '$output_file': $!\n";
+    }
+    close $sort_pipe;
+    die "The external sort command failed with exit status " . ($? >> 8) . ".\n" if ($? != 0);
+    close $out_fh or die "Could not write to '$output_file': $!\n";
 }
 
 # ==============================================================================
@@ -895,8 +1190,8 @@ sub create_state_cache
 
     open my $fh, '>:encoding(utf8)', $output_file
         or die "Error: Could not write to state cache '$output_file': $!";
-    print $fh $json_text;
-    close $fh;
+    print {$fh} $json_text or die "Could not write to '$output_file': $!\n";
+    close $fh or die "Could not write to '$output_file': $!\n";
 }
 
 
@@ -937,7 +1232,8 @@ sub merge_csv_to_cache
             if ($physc ne '' || $runq ne '') { print {$out_fh} "$ts,$vm,$physc,$runq\n"; $last_sample{$vm} = $epoch if (!defined $last_sample{$vm} || $epoch > $last_sample{$vm}); }
         }
     }
-    close $pc_fh; close $rq_fh if $rq_fh; close $out_fh;
+    close $pc_fh; close $rq_fh if $rq_fh;
+    close $out_fh or die "Could not write to '$data_cache_path': $!\n";
     return (\%all_vms_found, $min_epoch, $max_epoch, \%last_sample);
 }
 
@@ -972,8 +1268,8 @@ sub create_static_state_cache
     }
     my $json = JSON->new->pretty->canonical; my $json_text = $json->encode(\%all_vm_states);
     open my $fh, '>:encoding(utf8)', $output_file or die "Error writing state cache '$output_file': $!";
-    print $fh $json_text;
-    close $fh;
+    print {$fh} $json_text or die "Could not write to '$output_file': $!\n";
+    close $fh or die "Could not write to '$output_file': $!\n";
 }
 
 # ==============================================================================
@@ -1051,11 +1347,15 @@ Cache Location:
                        '/my/path/<serial_number>/'.
 
 Other Options:
-  --cleanup            Performs a safe, selective cleanup of L1 data cache files
-                       before staging new data. Creates a backup of the history file.
+  --cleanup            Replaces the existing cache of a system. The new cache is built
+                       and checked first: if that fails, the existing one stays.
+                       Creates a backup of the history file.
   --preserve-results   Used with --cleanup. Prevents the L2 results cache
                        (.nfit.cache.results) from being deleted, which can speed up
                        subsequent analysis runs on overlapping time periods.
+  --publish-wait <s>   Seconds to wait for running analyses of a system to finish before
+                       its new cache is published (default: 1800). On timeout the
+                       existing cache stays and the exit status is 4.
   --verbose, -v        Enable verbose output to see detailed processing steps.
   --help, -h           Display this help message and exit.
   --version            Display the script version and exit.

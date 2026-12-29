@@ -169,11 +169,18 @@ class LayoutTests(StagingCase):
         self.assertEqual(self.settings(states[0], 'capped'), (0,))
 
     def test_a_layout_that_is_not_known(self):
-        states, said = self.read([['LPAR,0.6,2,4', QUEUE]] * 2, items(ITEMS_7), headers=(AIX_CPU, 'LPAR,Logical Partition demo01,cores_used,ec,vp', AIX_PROC))
-        self.assertEqual(self.staged('PhysC'), ['', ''])
+        # Such captures alone give no cache; beside others they are reported.
+        def refused(*args, **more):
+            self.read(*args, stage=False, **more)
+            r = self.stage()
+            self.assertEqual(r.returncode, 1)
+            self.assertIn('Error: DEMO001 was not staged: The input holds no CPU consumption (PhysC) for any LPAR.', r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(self.dir, 'stage', 'DEMO001')))
+            return [w for w in r.stderr.splitlines() if w.startswith('Warning')]
+        said = refused([['LPAR,0.6,2,4', QUEUE]] * 2, items(ITEMS_7), headers=(AIX_CPU, 'LPAR,Logical Partition demo01,cores_used,ec,vp', AIX_PROC))
         self.assertIn('Warning: demo01: the LPAR header of 1 of 1 files names no PhysicalCPU column. No CPU consumption is read from them.', said)
         self.setUp()
-        _, said = self.read([['CPU_ALL,10,5,0,85', QUEUE]] * 2, items(ITEMS_7), headers=(AIX_CPU, AIX_PROC))
+        said = refused([['CPU_ALL,10,5,0,85', QUEUE]] * 2, items(ITEMS_7), headers=(AIX_CPU, AIX_PROC))
         self.assertIn('Warning: demo01: 1 of 1 files have no LPAR records, and so no CPU consumption (PhysC). nmon writes them for shared processor partitions.', said)
 
     def test_files_of_different_layouts_give_one_timeline(self):
