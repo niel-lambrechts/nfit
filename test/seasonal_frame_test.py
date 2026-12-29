@@ -17,6 +17,7 @@
 # ==============================================================================
 import csv
 import glob
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,18 @@ from event_date_changes_test import DATES, Site, perl_ready
 
 EVENT_DAYS = ('01-28', '01-29', '01-30', '02-25', '02-26', '02-27', '03-25', '03-26', '03-27')
 SIZE = 4.0
+
+
+def restate(folder):
+    """Writes the revisions of the data and the states into the manifest after a test changed them: a cache is read by its manifest."""
+    path = os.path.join(folder, '.nfit.cache.manifest')
+    with open(path) as fh:
+        text = fh.read()
+    for key, name in (('data_revision', '.nfit.cache.data'), ('states_revision', '.nfit.cache.states')):
+        with open(os.path.join(folder, name), 'rb') as fh:
+            text = re.sub(rf'(?m)^{key}: .*$', f'{key}: sha256:{hashlib.sha256(fh.read()).hexdigest()}', text)
+    with open(path, 'w') as fh:
+        fh.write(text)
 
 
 def capture(site, name, last=None):
@@ -56,6 +69,7 @@ class Case:
             change({name: data[name][-1]['metadata'] for name in data})
         with open(states, 'w') as fh:
             json.dump(data, fh)
+        restate(os.path.dirname(states))
         with open(os.path.join(site.dir, 'etc', 'nfit.seasonality.cfg'), 'w') as fh:
             fh.write('[Global]\nmin_history_days = 21\nseasonal_lookback_days = 29\n\n[trend]\nmodel = predictive_peak\n'
                      f'dates = {DATES}\nbaseline_period_days = 10\nmin_historical_peaks = 2\n' + (f'vms = {vms}\n' if vms else ''))
@@ -64,6 +78,7 @@ class Case:
         site.profile('--seasonal', '--force')
         with open(states, 'w') as fh:
             fh.write(original)
+        restate(os.path.dirname(states))
         text = ''
         for path in glob.glob(os.path.join(site.dir, 'output', '*seasonal*.log')):
             with open(path) as fh:

@@ -31,7 +31,7 @@ import tempfile
 import unittest
 
 from event_date_changes_test import DATES, ROOT, Site, perl_ready
-from seasonal_frame_test import capture
+from seasonal_frame_test import capture, restate
 
 BEFORE = 'fe324f8'                      # the last commit whose event reports did not mark such an LPAR
 MODELS = {'sale': 'multiplicative_seasonal', 'trend': 'predictive_peak', 'recent': 'recency_decay'}
@@ -81,6 +81,7 @@ class Runs:
     def keep(self, wanted):
         with open(self.data, 'w') as fh:
             fh.write('\n'.join(l for l in self.lines if l.split(',')[1:2] != ['app2'] or wanted(l[:10])) + '\n')
+        restate(os.path.dirname(self.data))
 
     def run(self, *flags, program=None):
         """One seasonal run: log, rationale, and per event and month the rows of the CSV and the plan, the section and the proposal."""

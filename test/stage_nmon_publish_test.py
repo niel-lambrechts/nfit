@@ -247,7 +247,6 @@ class PublicationTests(StagingCase):
                 self.write(capture([[CPU, QUEUE]] * 300))
                 self.assertEqual(self.stage().returncode, 0)
                 old = json.loads(self.nfit().out)
-                time.sleep(1.1)                    # nfit knows such data by size and time in seconds
                 self.write(capture([[CPU.replace('0.6', '0.7'), QUEUE]] * 300))
                 p = self.at(step, 'wait', '--cleanup', wait=False)
                 reader = self.nfit(wait=False)

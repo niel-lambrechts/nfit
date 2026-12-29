@@ -359,23 +359,28 @@ sub _build_and_publish
 {
     my ($serial, $dir) = @_;
     my $work = _begin_work_dir($dir);
-    # The clock of the Timestamp column (v10 QA-1): the collecting host's local time, unless the captures say otherwise.
-    my $clock = 'host-local';
+    my $built;      # { data => { start, end, revision }, statesRevision, clock, source => [ manifest lines ] }
     if ($src_dir)
     {
-        $clock = process_nmon_source([ _selected_captures($serial, \%nmon_repo_inventory, \%target_vms, $filters_active) ], $work);
+        $built = process_nmon_source([ _selected_captures($serial, \%nmon_repo_inventory, \%target_vms, $filters_active) ], $work);
     }
     else
     {
         # --- CSV Mode: Process files directly ---
-        process_csv_source($physc_csv_file, $runq_csv_file, $vm_config_file, $work);
+        $built = process_csv_source($physc_csv_file, $runq_csv_file, $vm_config_file, $work);
     }
 
     # --- Write Final Identifier and Manifest Files ---
     _write_file(File::Spec->catfile($work, $IDENTIFIER_FILE), "Created by nfit-stage.pl v$VERSION for system $serial\n");
     my $timestamp = localtime->strftime('%Y-%m-%dT%H:%M:%S%z');
-    _write_file(File::Spec->catfile($work, $MANIFEST_FILE), "cache_build_status: success\nbuild_timestamp: $timestamp\n"
-        . "staged_by: nfit-stage-nmon v$VERSION\ntimestamp_clock: $clock\n");
+    die "The input holds no CPU consumption (PhysC) for any LPAR.\n" unless (defined $built->{data}{end});
+    # The keys nfit-stage-influxdb writes, with the same meaning; staged_by says whose data they are, whatever their clock.
+    # data_start is the day of the first reading, data_end the time of the last with CPU consumption. The revisions are digests
+    # of the two files, taken while they were written: nfit knows its stored results by them. The source_ and nmon_ lines
+    # describe the input; no program decides anything by them.
+    _write_file(File::Spec->catfile($work, $MANIFEST_FILE), join('', map { "$_\n" } ('cache_build_status: success', "build_timestamp: $timestamp",
+        "data_start: $built->{data}{start}", "data_end: $built->{data}{end}", "staged_by: nfit-stage-nmon v$VERSION", "timestamp_clock: $built->{clock}",
+        "data_revision: sha256:$built->{data}{revision}", "states_revision: sha256:$built->{statesRevision}", @{ $built->{source} })));
 
     if ($cleanup)
     {
@@ -697,6 +702,58 @@ sub _selected_captures
     return @selected;
 }
 
+# The manifest lines that describe the captures of a system: how many, a digest of what they hold (the same whatever their names,
+# order and copies), and how they were recorded: the intervals, the programs and the options, each with its number of captures.
+sub _source_of_captures
+{
+    my ($captures_aref) = @_;
+    my @read = grep { !$_->{copy} } @$captures_aref;
+    require Digest::SHA;
+    my %lpars = map { ($_->{vm} => 1) } @read;
+    my $counted = sub
+    {
+        my ($what, $order) = @_;
+        my %n;
+        $n{ $_->{$what} }++ foreach (grep { defined $_->{$what} && length $_->{$what} } @read);
+        my @values = sort { $order ? $a <=> $b : ($n{$b} <=> $n{$a} || $a cmp $b) } keys %n;
+        my $more = @values > 5 ? @values - 5 : 0;
+        return join('; ', (map { "$_ ($n{$_})" } @values[0 .. min(4, $#values)]), ($more ? "$more more" : ())) || '-';
+    };
+    return [ 'source_type: nmon', 'source_files: ' . scalar(@$captures_aref), 'source_copies: ' . (@$captures_aref - @read), 'source_lpars: ' . scalar(keys %lpars),
+             'source_revision: sha256:' . Digest::SHA::sha256_hex(join("\n", sort map { $_->{digest} } @read)),
+             'nmon_intervals_s: ' . $counted->('interval', 1), 'nmon_programs: ' . $counted->('program', 0), 'nmon_options: ' . $counted->('options', 0) ];
+}
+
+# The options an nmon recording was started with (AAA,command), without the values that name files, folders, processes or times.
+sub _recording_options
+{
+    my ($command) = @_;
+    my (undef, @words) = split ' ', $command // '';
+    my @out;
+    while (defined(my $word = shift @words))
+    {
+        if ($word =~ /^-([scwlIaZ])(.*)$/)
+        {
+            push @out, "-$1 " . (length $2 ? $2 : (shift(@words) // ''));
+        }
+        elsif ($word =~ /^-([FomrgkC])(.*)$/)
+        {
+            shift @words unless (length $2);
+            push @out, "-$1";
+        }
+        elsif ($word =~ /^-y(.*)$/)
+        {
+            my $value = length $1 ? $1 : (shift(@words) // '');
+            push @out, "-y $value" if ($value =~ /^(?:PCPU|SCPU|dfreq|sub|persistent|days_file)=\w+$/);
+        }
+        elsif ($word =~ /^-[\w^]+$/)
+        {
+            push @out, $word;
+        }
+    }
+    return join(' ', sort @out);
+}
+
 # A capture as messages name it: its path below the source directory.
 sub _capture_name
 {
@@ -792,6 +849,7 @@ sub process_nmon_source
     push @{ $files_of{ $nmon_repo_inventory{$_}{vm} } }, $_ foreach (@$captures_aref);
     my $file_counter = 0;
     my %overlap;             # LPAR => what _resolve_overlaps found
+    my @described;           # what the manifest says about the captures (see _source_of_captures)
     foreach my $vm (sort keys %files_of)
     {
         my @captures;
@@ -811,6 +869,7 @@ sub process_nmon_source
             my $events = _finish_capture($capture, $temp_perf_file, ($capture_coverage{$vm} //= { files => 0, noColumn => 0, cpu => 0, missing => 0, noRecords => 0, noPhysC => 0, unknown => {} }));
             push @temp_perf_files, $temp_perf_file if (-s $temp_perf_file);
             push @{ $config_events_by_vm{$vm} }, @$events if (@$events);
+            push @described, { vm => $vm, map { ($_ => $capture->{$_}) } qw(digest copy interval program options) };
             unlink $capture->{file};
         }
     }
@@ -819,11 +878,11 @@ sub process_nmon_source
     print "The captures were recorded in GMT (nmon -G): the staged times are UTC.\n" if ($clock eq 'UTC');
     print "Sub-Phase B: Sorting and creating performance data cache...\n";
     my $data_cache_path = File::Spec->catfile($destination_dir, $DATA_CACHE_FILE);
-    create_sorted_performance_cache(\@temp_perf_files, $data_cache_path);
+    my $data = create_sorted_performance_cache(\@temp_perf_files, $data_cache_path);
     print "Sub-Phase C: Analysing configuration changes and creating state cache...\n";
     my $states_cache_path = File::Spec->catfile($destination_dir, $STATES_CACHE_FILE);
-    create_state_cache(\%config_events_by_vm, $states_cache_path);
-    return $clock;
+    my $states_revision = create_state_cache(\%config_events_by_vm, $states_cache_path);
+    return { data => $data, statesRevision => $states_revision, clock => $clock, source => _source_of_captures(\@described) };
 }
 
 # A name as nmon writes it, without case, spaces and punctuation: "smt threads" and "Pool_id" as smtthreads and poolid.
@@ -1023,7 +1082,7 @@ sub parse_nmon_file
         chomp $line; $line =~ s/\r$//; my @fields = split ',', $line; my $key = $fields[0];
         if ($key eq 'AAA' && $fields[1] eq 'host') { $current_vm = $fields[2]; }
         elsif ($key eq 'AAA' && $fields[1] eq 'SerialNumber') { $file_static_config{serial_number} = $fields[2]; }
-        elsif ($key eq 'AAA' && ($fields[1] // '') =~ /^(gmt|command|time|interval)$/i)
+        elsif ($key eq 'AAA' && ($fields[1] // '') =~ /^(gmt|command|time|interval|progname|version|AIX|VIOS)$/i)
         {
             $clock_said{ lc($1) } //= join(',', map { $_ // '' } @fields[2 .. max(2, $#fields)]);
         }
@@ -1046,6 +1105,7 @@ sub parse_nmon_file
         elsif ($key eq 'AAA' && $fields[1] eq 'OS')
         {
             $clock_said{linux} = 1 if (($fields[2] // '') =~ /^\s*Linux/i);
+            $clock_said{os} //= join(' ', grep { defined && length } @fields[2, 3]);
             delete $lpar_column{entitlement} if ($clock_said{linux} && !$lpar_header);
         }
         elsif ($key eq 'BBBL')
@@ -1099,6 +1159,9 @@ sub parse_nmon_file
     my %capture = (name => _capture_name($file_path), vm => $current_vm, file => $temp_file, dropped => {}, conflicts => 0, lparRecords => $lpar_records,
                    noColumn => ($proc_header && !defined $proc_column{runq}) ? 1 : 0, noPhysC => ($lpar_records && !defined $lpar_column{physc}) ? 1 : 0);
     $capture{clock} = _recorded_in_gmt(\%clock_said, $capture{name}) ? 'gmt' : 'local' if (@snapshot);
+    $capture{program} = join(' ', grep { defined && length } (@clock_said{qw(progname version)}, (defined $clock_said{aix} ? "AIX $clock_said{aix}" : $clock_said{os}), (defined $clock_said{vios} ? "VIOS $clock_said{vios}" : ())));
+    $capture{program} =~ s/[^\w .:+\-]//g;
+    $capture{options} = _recording_options($clock_said{command});
     $capture{static} = \%file_static_config;
     $capture{stated} = \%bbbl_config;
     ($capture{start}, $capture{end}) = @snapshot ? (min(map { $_->{epoch} } @snapshot), max(map { $_->{epoch} } @snapshot)) : (0, 0);
@@ -1434,14 +1497,51 @@ sub create_sorted_performance_cache
     local $ENV{LC_ALL} = 'C';      # the same order everywhere
     open my $sort_pipe, '-|', 'sort', '-t,', '-k1,1', @$temp_files_aref or die "Error: Could not execute sort command: $!";
     open my $out_fh, '>', $output_file or die "Error: Could not write to data cache '$output_file': $!";
-    print {$out_fh} "Timestamp,VMName,PhysC,RunQ\n";
+    my $written = _data_writer($out_fh, $output_file);
     while (my $line = <$sort_pipe>)
     {
-        print {$out_fh} $line or die "Could not write to '$output_file': $!\n";
+        $written->($line);
     }
     close $sort_pipe;
     die "The external sort command failed with exit status " . ($? >> 8) . ".\n" if ($? != 0);
     close $out_fh or die "Could not write to '$output_file': $!\n";
+    return $written->();
+}
+
+# Writes the rows of the data cache, in the order of time, and keeps what the manifest says of them. RETURNS: a function that
+# writes the row it is given and, without one, returns { start, end, revision } (see the manifest in _build_and_publish).
+sub _data_writer
+{
+    my ($out_fh, $path) = @_;
+    require Digest::SHA;
+    my $sha = Digest::SHA->new(256);
+    my ($start, $end);
+    my $write = sub
+    {
+        my ($row) = @_;
+        return { start => $start, end => $end, revision => $sha->hexdigest } unless (defined $row);
+        utf8::encode($row) if (utf8::is_utf8($row));
+        $sha->add($row);
+        print {$out_fh} $row or die "Could not write to '$path': $!\n";
+        my ($ts, undef, $physc) = split /,/, $row, 4;
+        if ($ts ne 'Timestamp')
+        {
+            $start //= substr($ts, 0, 10);
+            $end = $ts if (length $physc);
+        }
+        return;
+    };
+    $write->("Timestamp,VMName,PhysC,RunQ\n");
+    return $write;
+}
+
+# The SHA-256 of a text as it is written to a file in UTF-8.
+sub _text_digest
+{
+    my ($text) = @_;
+    require Digest::SHA;
+    utf8::encode($text) if (utf8::is_utf8($text));
+    return Digest::SHA::sha256_hex($text);
 }
 
 # ==============================================================================
@@ -1455,7 +1555,7 @@ sub create_sorted_performance_cache
 #      values are array refs of event hashes ({ts, key, value}).
 #   2. $output_file (string): The full path to the output JSON cache file.
 # RETURNS:
-#   - None. Dies on file writing error.
+#   - The SHA-256 of the file. Dies on file writing error.
 # ==============================================================================
 sub create_state_cache
 {
@@ -1562,6 +1662,7 @@ sub create_state_cache
         or die "Error: Could not write to state cache '$output_file': $!";
     print {$fh} $json_text or die "Could not write to '$output_file': $!\n";
     close $fh or die "Could not write to '$output_file': $!\n";
+    return _text_digest($json_text);
 }
 
 
@@ -1571,10 +1672,12 @@ sub process_csv_source
     my $data_cache_path = File::Spec->catfile($destination_dir, $DATA_CACHE_FILE);
     my $states_cache_path = File::Spec->catfile($destination_dir, $STATES_CACHE_FILE);
     print "Sub-Phase A: Merging and caching performance data from CSV files...\n";
-    my ($all_vms_href, $min_epoch, $max_epoch, $last_sample_href) = merge_csv_to_cache($pc_file, $rq_file, $data_cache_path);
+    my ($all_vms_href, $min_epoch, $max_epoch, $last_sample_href, $data) = merge_csv_to_cache($pc_file, $rq_file, $data_cache_path);
     print "Sub-Phase B: Creating static configuration state cache...\n";
-    create_static_state_cache($all_vms_href, $cfg_file, $min_epoch, $max_epoch, $states_cache_path, $last_sample_href);
-    return 1;
+    my $states_revision = create_static_state_cache($all_vms_href, $cfg_file, $min_epoch, $max_epoch, $states_cache_path, $last_sample_href);
+    # The times of an export are taken as local time, as those of NMON files: the files do not say.
+    return { data => $data, statesRevision => $states_revision, clock => 'host-local',
+             source => [ 'source_type: csv', 'source_files: ' . (grep { defined } ($pc_file, $rq_file, $cfg_file)), 'source_lpars: ' . scalar(keys %$all_vms_href) ] };
 }
 
 # ==============================================================================
@@ -1586,7 +1689,7 @@ sub process_csv_source
 #             out. A value repeated for the same time and LPAR counts once. Different values are a conflict: neither is used,
 #             because nothing says which one holds. Zero is a reading; a blank is none.
 # RETURNS:    ({ LPAR => 1 } as the PhysC file names them, first and last time of the PhysC file as epochs,
-#             { LPAR => epoch of its last row with a value (D-025) })
+#             { LPAR => epoch of its last row with a value (D-025) }, { start, end, revision } of the rows (_data_writer))
 # ==============================================================================
 sub merge_csv_to_cache
 {
@@ -1596,7 +1699,7 @@ sub merge_csv_to_cache
     my $pc = _explode_csv($pc_file, 'PhysC', 'P', "$temp_dir/physc", \@vms, \%index, undef);
     my $rq = (defined $rq_file) ? _explode_csv($rq_file, 'run-queue', 'R', "$temp_dir/runq", \@vms, \%index, 1) : undef;
     open my $out_fh, '>', $data_cache_path or die "Error: Cannot write to data cache '$data_cache_path': $!";
-    print {$out_fh} "Timestamp,VMName,PhysC,RunQ\n";
+    my $written = _data_writer($out_fh, $data_cache_path);
 
     local $ENV{LC_ALL} = 'C';
     open my $sorted, '-|', 'sort', "$temp_dir/physc", ($rq ? "$temp_dir/runq" : ()) or die "Could not run sort: $!\n";
@@ -1624,7 +1727,7 @@ sub merge_csv_to_cache
             $use{$kind} = $given[0];
         }
         return unless (%use);
-        print {$out_fh} join(',', $ts, $vms[$i], $use{P} // '', $use{R} // '') . "\n" or die "Could not write to '$data_cache_path': $!\n";
+        $written->(join(',', $ts, $vms[$i], $use{P} // '', $use{R} // '') . "\n");
         $last_sample{ $vms[$i] } = _csv_epoch($ts);
         if (defined $use{P})
         {
@@ -1668,7 +1771,7 @@ sub merge_csv_to_cache
         $count{noRunq}, $count{consumption}, scalar(keys %without), _some_names(sort keys %without)) if ($count{noRunq});
     print STDERR "Warning: $_\n" foreach (@said);
 
-    return ({ map { ($_ => 1) } @vms }, $pc->{first}, $pc->{last}, \%last_sample);
+    return ({ map { ($_ => 1) } @vms }, $pc->{first}, $pc->{last}, \%last_sample, $written->());
 }
 
 # The first names of a list, for a message.
@@ -1786,6 +1889,7 @@ sub create_static_state_cache
     open my $fh, '>:encoding(utf8)', $output_file or die "Error writing state cache '$output_file': $!";
     print {$fh} $json_text or die "Could not write to '$output_file': $!\n";
     close $fh or die "Could not write to '$output_file': $!\n";
+    return _text_digest($json_text);
 }
 
 # ==============================================================================
