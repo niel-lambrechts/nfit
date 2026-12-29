@@ -76,6 +76,25 @@ class ClockTests(StagingCase):
         self.assertEqual(self.clock('AAA,gmt,1', 'AAA,time,23:59:50', start=datetime(2026, 6, 2, 0, 1)), 'UTC')
         self.assertEqual(self.clock('AAA,gmt,1', 'AAA,time,08:00:00', 'AAA,interval,3600'), 'UTC')
 
+    def test_a_clock_that_could_not_be_checked_is_said(self):
+        # IBM documents that the line is there with -G, not its value: another value is GMT too, but not unsaid. So is a
+        # capture without its start time, with which the intervals would be compared.
+        start = 'AAA,time,09:00:00'
+        for lines, why in (((start, 'AAA,gmt,+02:00'), "its AAA,gmt line says '+02:00', which nFit does not know"), ((start, 'AAA,gmt,2'), "its AAA,gmt line says '2', which nFit does not know"),
+                           (('AAA,gmt,1',), 'it states no start time to compare its intervals with'), (('AAA,gmt,1', 'AAA,time,morning'), 'it states no start time'), ((COMMAND + ' -G',), 'it states no start time'),
+                           ((start, 'AAA,gmt'), None), ((start, 'AAA,gmt,1'), None), ((start, COMMAND + ' -G'), None), ((start, COMMAND + ' -G', 'AAA,gmt,+02:00'), None)):
+            with self.subTest(lines=lines):
+                self.setUp()
+                self.write(said(capture([[CPU, QUEUE]] * 3), *lines))
+                r = self.stage()
+                self.assertEqual((r.returncode, self.manifest()['timestamp_clock']), (0, 'UTC'), r.stderr)
+                self.assertEqual('could not be checked' in r.stderr, why is not None, r.stderr)
+                self.assertIn(f"1 capture(s) are taken as recorded in GMT, which could not be checked (for example 'demo01.nmon': {why}" if why else '', r.stderr)
+        for lines in ((), (start,), ('AAA,gmt,0',)):                                    # nothing is said of a local recording
+            self.setUp()
+            self.write(said(capture([[CPU, QUEUE]] * 3), *lines))
+            self.assertNotIn('GMT', self.stage().stderr)
+
     def test_captures_on_two_clocks_are_refused(self):
         local, gmt = capture([[CPU, QUEUE]] * 3), said(capture([[CPU, QUEUE]] * 3, start=datetime(2026, 6, 2, 9)), 'AAA,gmt,1')
         for other in (gmt, gmt.replace('demo01', 'demo02')):                            # of one LPAR, or of two on one frame
