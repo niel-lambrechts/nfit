@@ -139,6 +139,8 @@ class HistoryRemeasureScopeTests(RemeasureCase):
                 self.rejected(site, f'takes one managed system, and --mgsys names 2: OTHER, {SYSTEM}', *run, '--mgsys', f'{SYSTEM},OTHER', nmondir=where)
                 self.rejected(site, '--mgsys was given more than once, with different values', *run, '--mgsys', 'OTHER', '--serial', SYSTEM, nmondir=where)
                 self.rejected(site, '--mgsys was given without a name', *run, '--mgsys', '', nmondir=where)
+                for value in (f'{SYSTEM},', f',{SYSTEM}', f'{SYSTEM}, SYNS002'):
+                    self.rejected(site, f"--mgsys '{value}' is not a list of managed systems", *run, '--mgsys', value, nmondir=where)
             self.rejected(site, 'No target managed systems', *run, '--mgsys', 'OTHER', nmondir='stage')
             self.rejected(site, 'takes one managed system: name it with --mgsys', *run, nmondir='stage')
         # An LPAR does not name the managed system for a repair, even where only one holds it.
@@ -224,8 +226,8 @@ class HistoryRemeasureScopeTests(RemeasureCase):
             for run in (repair, ('--remeasure-undo',)):
                 self.rejected(site, f'does not read --{name}: ', *run, f'--{name}', *value)
         self.rejected(site, 'does not read --startdate: ', *repair, '-s', '2026-02-10')
-        self.rejected(site, 'words that belong to no option: app2', *repair, '--vm', 'app1', 'app2')
-        self.rejected(site, 'words that belong to no option: 2026-03', '--remeasure-history', FEB, '2026-03')
+        self.rejected(site, "These words belong to no option: 'app2'", *repair, '--vm', 'app1', 'app2')
+        self.rejected(site, "These words belong to no option: '2026-03'", '--remeasure-history', FEB, '2026-03')
         self.rejected(site, '--remeasure-history was given more than once, with different values', *repair, '--remeasure-history', '2026-03')
         self.rejected(site, '--nmondir was given more than once, with different values', *repair, '--nmondir', 'stage')
         self.rejected(site, '--reset-seasonal-cache is not implemented: nothing was removed', '--reset-seasonal-cache')

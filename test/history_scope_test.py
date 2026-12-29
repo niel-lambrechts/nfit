@@ -14,7 +14,9 @@
 #                 all, one or both of its systems;
 #              3. the batch runner, with its history and seasonal steps;
 #              4. no script gives a selector to a run that writes history;
-#              5. nfit-forecast: --vm belongs to its queries, not to a forecast run.
+#              5. nfit-forecast: --vm belongs to its queries, not to a forecast run;
+#              6. any run: words that belong to no option (the rest of a list written
+#                 with spaces), and lists with an empty place or a space.
 # USAGE    : python3 test/history_scope_test.py
 #            (NFIT_FORECAST=<path> to test another copy of nfit-forecast)
 # ==============================================================================
@@ -37,6 +39,7 @@ ONE, TWO = 'DEMO001', 'DEMO002'
 LPARS = {ONE: ['app1', 'app2'], TWO: ['app3', 'app4']}
 FORECAST = os.environ.get('NFIT_FORECAST') or os.path.abspath(os.path.join(ROOT, '..', 'nfit-forecast', 'nfit-forecast'))
 UPDATE = (('--update-history',), ('--update-history', '--force'), ('--update-history', '--backfill-ceiling-evidence'))
+STANDARD = ((), ('--decay-over-states',), ('--enable-windowed-decay',))
 SEASONAL = (('--seasonal',), ('--seasonal', '--seasonal-scope', 'all', '--force'), ('--apply-seasonality', 'sale'))
 
 
@@ -49,6 +52,11 @@ class ScopeSite(Site):
     def files(self):
         """Everything under history, its lock files included."""
         root = pathlib.Path(self.dir, 'history')
+        return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(root.rglob('*')) if p.is_file()}
+
+    def everything(self):
+        """Every file of the site: history, reports, staged data with their proposals and locks, planning cycles."""
+        root = pathlib.Path(self.dir)
         return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(root.rglob('*')) if p.is_file()}
 
     def month(self, system, month='2026-02'):
@@ -127,12 +135,44 @@ class HistoryScopeTests(unittest.TestCase):
                 self.refused(site, f'stage/{ONE}', (*run, option, 'OTHER'), f'--mgsys names OTHER, and --nmondir is the staging directory of {ONE}')
             self.refused(site, f'stage/{ONE}/', (*run, '--mgsys', TWO), f'--mgsys names {TWO}, and --nmondir is the staging directory of {ONE}')
             self.refused(site, f'stage/{ONE}', (*run, '--mgsys', f'{ONE},{TWO}'), f'--mgsys names {TWO}, and --nmondir is')
-            self.refused(site, 'stage', (*run, '--mgsys', 'OTHER'), "--mgsys names 'OTHER', which the staging directory does not hold")
-            self.refused(site, 'stage', (*run, '--mgsys', f'{ONE},OTHER'), "--mgsys names 'OTHER', which the staging directory does not hold")
+            self.refused(site, 'stage', (*run, '--mgsys', 'OTHER'), '--mgsys names OTHER, which the staging directory does not hold')
+            self.refused(site, 'stage', (*run, '--mgsys', f'{ONE},OTHER'), '--mgsys names OTHER, which the staging directory does not hold')
             for where in (f'stage/{ONE}', 'stage'):
                 self.refused(site, where, (*run, '--mgsys', 'OTHER', '--serial', ONE), f'--mgsys was given more than once, with different values ({ONE}; OTHER)')
                 self.refused(site, where, (*run, '--mgsys', ''), '--mgsys was given without a name')
             self.refused(site, f'stage/{ONE}', (*run, '--nmondir', f'stage/{TWO}'), '--nmondir was given more than once, with different values')
+
+    def untouched(self, site, where, flags, *texts):
+        before = site.everything()
+        r = site.at(where, *flags)
+        self.assertNotEqual(r.returncode, 0, (where, flags))
+        for text in texts:
+            self.assertIn(text, r.stderr, (where, flags))
+        self.assertEqual(site.everything(), before, (where, flags))
+
+    def test_words_that_belong_to_no_option(self):
+        site = self.site(history=True)
+        said = ('Nothing was analysed or written.', 'A list is written with commas and no spaces')
+        for run in (*STANDARD, *UPDATE, *SEASONAL, ('--decay-over-states', '--cycle', 'cycle')):
+            self.untouched(site, 'stage', (*run, '--mgsys', f'{ONE},', TWO), f"These words belong to no option: '{TWO}'", *said)
+            self.untouched(site, f'stage/{ONE}', (*run, f'stage/{TWO}', 'more'), f"These words belong to no option: 'stage/{TWO}' 'more'", *said)
+        self.untouched(site, f'stage/{ONE}', ('--decay-over-states', '--vm', 'app1,', 'app2'), "These words belong to no option: 'app2'", *said)
+        r = subprocess.run(['./nfit-profile', '--finalise-cycle', 'cycle', 'more'], cwd=site.dir, env=site.env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("These words belong to no option: 'more'", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(site.dir, 'cycle')))
+
+    def malformed(self, site, run):
+        for value in (f'{ONE},', f',{ONE}', f'{ONE},,{TWO}', f'{ONE}, {TWO}', f' {ONE}'):
+            for where in (f'stage/{ONE}', 'stage'):
+                self.untouched(site, where, (*run, '--mgsys', value), f"--mgsys '{value}' is not a list of managed systems: write the names with commas")
+        for value in ('', ' ', ','):
+            self.untouched(site, 'stage', (*run, '--mgsys', value), '--mgsys was given without a name')
+
+    def test_malformed_lists_of_managed_systems(self):
+        site = self.site(history=True)
+        for run in (*UPDATE, *SEASONAL):
+            self.malformed(site, run)
 
     # -- as before --------------------------------------------------------------------
     def whole(self, site, *systems):
