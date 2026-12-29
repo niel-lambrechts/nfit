@@ -12,7 +12,8 @@
 #              the event or of one combined with it; which do not;
 #            - earlier records stay, being what says their results may not be read;
 #            - scores against a changed occurrence are to be made again;
-#            - the stored history itself is not touched.
+#            - the stored history itself is not touched;
+#            - the scope of a repair: the managed system and the LPARs it is given.
 # USAGE    : cd test && perl history_remeasure_plan.t
 # ==============================================================================
 use strict;
@@ -31,6 +32,7 @@ my $program = do { local $/; <$in> };
 my $code = "my %DAILY_COVERAGE_RANK = (complete => 3, 'complete-seeded' => 2, provisional => 1);\n";
 for my $name (qw(_remeasure_differ _remeasure_definition _remeasure_days _remeasure_differences _remeasure_unsupported_days _remeasure_days_text
     _remeasure_event_span _remeasure_event_lpars _remeasure_event_part _remeasure_event_replace _remeasure_plan _remeasure_report
+    _repair_system_refusal _remeasure_unknown_lpars
     _snapshot_observations_usable _stored_occurrence_start _month_measurement_definitions _safe_dig))
 {
     $program =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "Missing $name";
@@ -203,5 +205,29 @@ for my $case (@cases)
     $history->{'2026-02'}{SeasonalEventSnapshots}{e} = event(3, '2026-02-25', '2026-02-26', add => { ModelForecasts => { multiplicative_seasonal => record('2026-02-10', '2026-02-26', version => 1) } });
     my $plan = planned($history, { '2026-02' => month('2026-02', 1.5) });
     is_deeply([ $plan->{events}, $plan->{forecasts} ], [ [], [] ], 'results beside an earlier record: left as they are, with the record');
+}
+# --- the scope of a repair ---
+is(_repair_system_refusal('S1', 'S1'), undef, 'the managed system of the staging directory');
+is(_repair_system_refusal('S1', undef), undef, 'one named under the directory of all');
+is(_repair_system_refusal(undef, 'S1'), undef, 'the staging directory alone');
+is(_repair_system_refusal('S1,S1', 'S1'), undef, 'named twice is one');
+like(_repair_system_refusal('S2', 'S1'), qr/^--mgsys names S2, and --nmondir is the staging directory of S1$/, 'another one is refused');
+like(_repair_system_refusal('s1', 'S1'), qr/names s1/, 'in another case too');
+like(_repair_system_refusal($_, 'S1'), qr/takes one managed system, and --mgsys names 2: S1, S2/, "'$_' is two") foreach ('S1,S2', 'S2 , S1');
+like(_repair_system_refusal('S1,S2', undef), qr/names 2: S1, S2/, 'also under the directory of all');
+like(_repair_system_refusal(undef, undef), qr/name it with --mgsys/, 'none named');
+{
+    my $history = { '2026-01' => { MonthlyWorkloadAnalysis => { a => {}, old => {} } }, '2026-02' => { MonthlyWorkloadAnalysis => { a => {}, b => {} } }, '2026-03' => { SeasonalEventSnapshots => {} } };
+    is_deeply([ _remeasure_unknown_lpars($history, [ '2026-02' ], { a => 1, x => 1, old => 1 }) ], [ 'old', 'x' ], 'names the month does not hold');
+    is_deeply([ _remeasure_unknown_lpars($history, [ '2026-01', '2026-02' ], { b => 1, old => 1 }) ], [], 'one of the months is enough');
+    is_deeply([ _remeasure_unknown_lpars($history, [ '2026-03', '2025-01' ], { x => 1 }) ], [], 'months without an analysis are refused as months');
+    is_deeply([ _remeasure_unknown_lpars($history, [ '2026-02' ], undef) ], [], 'no filter');
+}
+{
+    my $fresh = month('2026-02', 1.5);
+    delete $fresh->{MonthlyWorkloadAnalysis}{b};
+    is($state->(planned({ '2026-02' => month('2026-02', 2) }, { '2026-02' => $fresh }), 'b'), 'not staged', 'an LPAR that is not staged is no refusal of a whole month');
+    my $plan = planned({ '2026-02' => month('2026-02', 2) }, { '2026-02' => $fresh }, only => { b => 1 });
+    is_deeply([ $state->($plan, 'b'), $state->($plan, 'a'), $plan->{dirty} ], [ 'refused', 'not named', {} ], 'and is one where it was asked for');
 }
 done_testing();
