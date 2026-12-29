@@ -392,6 +392,70 @@ class PoolCaptureTests(unittest.TestCase):
         rc, _, err = self.run_main('--mgsys', 'S1', '--pool-only', '--days', '2')
         self.assertEqual(rc, 2)
 
+    # -- data of the other stager ---------------------------------------------------------------
+    NMON = 'cache_build_status: success\nstaged_by: nfit-stage-nmon v10.26.355.0\ntimestamp_clock: host-local\n'
+
+    def nmon_cache(self, serial='S1', manifest=NMON, identifier=None):
+        """A cache as nfit-stage-nmon leaves it: the same four columns, the times of the collecting host."""
+        folder = os.path.join(self.stage, serial)
+        os.makedirs(folder)
+        for name, text in (('.nfit.cache.data', 'Timestamp,VMName,PhysC,RunQ\n2026-10-01 00:30:00,vmA,0.5000,1.0\n'),
+                           ('.nfit.cache.states', '{}\n'), ('.nfit.cache.manifest', manifest),
+                           ('.nfit_stage_id', (identifier or f'Created by nfit-stage.pl v10.26.355.0 for system {serial}') + '\n')):
+            with open(os.path.join(folder, name), 'w') as fh:
+                fh.write(text)
+
+    def contents(self, serial='S1'):
+        folder = os.path.join(self.stage, serial)
+        return {n: pathlib.Path(folder, n).read_bytes() for n in sorted(os.listdir(folder))}
+
+    def test_nothing_is_added_to_an_nmon_cache(self):
+        window = 'data_start: 2026-10-01\ndata_end: 2026-10-01 00:30:00\n'      # as a copied manifest could carry
+        for manifest in (self.NMON, self.NMON + window, 'cache_build_status: success\n' + window):     # the last: before v10, no program named
+            for option in (('--append', '--l1-schema', '1', '--endd', '2026-10-01'), ('--append', '--endd', '2026-10-01'), ('--pool-only',)):
+                with self.subTest(manifest=manifest, option=option):
+                    self.setUp()
+                    self.nmon_cache(manifest=manifest)
+                    before, queries = self.contents(), len(self.fake.queries)
+                    rc, _, err = self.run_main('--mgsys', 'S1', *option)
+                    self.assertEqual((rc, self.contents(), len(self.fake.queries)), (1, before, queries), err)
+                    self.assertIn(f'ERROR: {option[0]} would add InfluxDB data (UTC) to data staged from NMON files', err)
+                    self.assertIn('Nothing was changed.', err)
+
+    def test_an_append_by_lpar_looks_at_every_cache(self):
+        self.nmon_cache()
+        before = self.contents()
+        rc, _, err = self.run_main('--vms', 'vmA', '--append', '--l1-schema', '1', '--endd', '2026-10-01')
+        self.assertEqual((rc, self.contents()), (1, before))
+        self.assertIn('data staged from NMON files', err)
+
+    def test_an_nmon_cache_of_another_system_does_not_stop_an_append(self):
+        self.assertEqual(self.run_main('--mgsys', 'S1', '--startd', '2026-10-01', '--endd', '2026-10-01', '--l1-schema', '1', '--pool-capture', 'off')[0], 0)
+        self.nmon_cache('S2')
+        before = self.contents('S2')
+        rc, _, err = self.run_main('--mgsys', 'S1', '--append', '--l1-schema', '1', '--endd', '2026-10-01')
+        self.assertEqual((rc, self.contents('S2')), (0, before), err)
+
+    def test_a_full_run_replaces_an_nmon_cache_and_keeps_none_of_its_rows(self):
+        self.nmon_cache()
+        rc, _, err = self.run_main('--mgsys', 'S1', '--startd', '2026-10-01', '--endd', '2026-10-01')
+        self.assertEqual(rc, 0, err)
+        reference = os.path.join(self.tmp, 'reference')
+        self.assertEqual(self.run_main('--mgsys', 'S1', '--startd', '2026-10-01', '--endd', '2026-10-01', stage=reference)[0], 0)
+        self.assertEqual(self.cpu_bytes('S1'), self.cpu_bytes('S1', reference))
+        self.assertEqual((self.manifest('S1')['timestamp_clock'], self.manifest('S1')['pool_capture_status']), ('UTC', 'complete'))
+
+    def test_a_cache_that_names_no_stager_is_taken_as_before(self):
+        self.assertEqual(self.run_main('--mgsys', 'S1', '--startd', '2026-10-01', '--endd', '2026-10-01', '--l1-schema', '1', '--pool-capture', 'off')[0], 0)
+        path = self.path('S1', '.nfit.cache.manifest')
+        with open(path) as fh:
+            kept = [x for x in fh if not x.startswith(('staged_by', 'timestamp_clock'))]
+        with open(path, 'w') as fh:
+            fh.writelines(kept)
+        for option in (('--pool-only',), ('--append', '--l1-schema', '1', '--endd', '2026-10-01')):
+            rc, _, err = self.run_main('--mgsys', 'S1', *option)
+            self.assertEqual(rc, 0, err)
+
     # -- lifecycle with later CPU runs ------------------------------------------------------
     def test_later_run_without_pool_capture_keeps_pool_lines(self):
         self.assertEqual(self.stage_full('--pool-capture', 'optional')[0], 0)
