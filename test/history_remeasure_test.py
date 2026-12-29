@@ -14,16 +14,9 @@
 #              3. applied, months, coverage and occurrences are those of the control;
 #                 other LPARs and months are as they were, a repeat changes nothing,
 #                 and the forecasts made again are those of the control;
-#              4. what cannot be shown is refused by name: days without readings, cut
-#                 off, or without the hours after midnight or the day before; months
-#                 staged for fewer or more days, or not stored; other definitions;
-#              5. an occurrence that cannot be measured again is withheld, with its
-#                 recommendation, until its days are staged;
-#              6. run queues paired wrongly, a wrong clock, zeroes, excluded days;
-#              7. a run killed at every step, a failed write, and --remeasure-undo;
-#              8. a repair writes what it was asked for and no more: a managed system
-#                 or LPAR that does not match, an undo limited to an LPAR, and options
-#                 or words it would pass over are refused before anything is written.
+#              4. one LPAR named; run queues paired wrongly; a wrong clock; zeroes.
+#            What is refused or withheld is tested in history_remeasure_refused_test.py;
+#            interruption, undo and the scope of a repair in history_remeasure_scope_test.py.
 # USAGE    : python3 test/history_remeasure_test.py
 # ==============================================================================
 import copy
@@ -33,10 +26,8 @@ import json
 import os
 import pathlib
 import shutil
-import signal
 import subprocess
 import tempfile
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -154,7 +145,8 @@ def differing(a, b, path=''):
 
 
 @unittest.skipUnless(perl_ready(), 'perl with JSON and List::MoreUtils needed')
-class HistoryRemeasureTests(unittest.TestCase):
+class RemeasureCase(unittest.TestCase):
+    """The sites and the control the suites of --remeasure-history share. It has no tests itself."""
 
     maxDiff = None
 
@@ -203,7 +195,10 @@ class HistoryRemeasureTests(unittest.TestCase):
         self.assertEqual(r.returncode, status, r.stdout + r.stderr[-2000:])
         return site, r.stdout
 
-    # -- the defect, and the protection that stays ------------------------------------
+
+@unittest.skipUnless(perl_ready(), 'perl with JSON and List::MoreUtils needed')
+class HistoryRemeasureTests(RemeasureCase):
+
     def test_an_ordinary_and_a_forced_update_keep_the_stored_days(self):
         site = self.new(self.good, self.old)
         before = site.history()[FEB]['MonthlyWorkloadAnalysis']['app1']
@@ -218,7 +213,6 @@ class HistoryRemeasureTests(unittest.TestCase):
                 self.assertNotEqual(after[block], self.control[FEB]['MonthlyWorkloadAnalysis']['app1'][block], block)
         self.assertSame(after['ProfileValues'], self.control[FEB]['MonthlyWorkloadAnalysis']['app1']['ProfileValues'])
 
-    # -- the preview ------------------------------------------------------------------
     def test_the_preview_writes_nothing(self):
         site = self.new(self.good, self.old)
         before = site.files()
@@ -230,7 +224,6 @@ class HistoryRemeasureTests(unittest.TestCase):
                      'sale 2026-03: multiplicative_seasonal', 'trend 2026-03: predictive_peak', 'run the same command with --remeasure-apply'):
             self.assertIn(text, r.stdout)
 
-    # -- applied ----------------------------------------------------------------------
     def test_applied_the_history_is_that_of_a_clean_start(self):
         site, said = self.corrected()
         old, now = self.old.history(), site.history()
@@ -283,114 +276,6 @@ class HistoryRemeasureTests(unittest.TestCase):
         self.assertEqual((r.returncode, site.files()), (0, before))
         self.assertIn('2 LPARs not named with --vm, not looked at: app1, app3', r.stdout)
 
-    # -- what cannot be shown ---------------------------------------------------------
-    def refused(self, data, *texts, months=FEB):
-        site = self.new(data, self.old)
-        before = site.files()
-        r = site.remeasure('--remeasure-history', months, '--remeasure-apply')
-        self.assertEqual((r.returncode, site.files()), (1, before), r.stdout + r.stderr[-1500:])
-        for text in texts:
-            self.assertIn(text, r.stdout)
-        self.assertNotIn('delete', r.stdout)
-
-    def test_days_that_are_missing_or_cut_off(self):
-        def without(what):
-            return [r for r in self.good if not (r[1] == 'app1' and what(r[0]))]
-        self.refused(without(lambda t: f'{t:%m-%d}' == '02-12'), 'app1: refused, kept as stored: 2026-02-11 has 12 of 24 readings now (stored: complete); 2026-02-12 has no readings now; 2026-02-13 needs the readings of the day before it',
-                     'Nothing else to correct: the history stays as it is.')
-        self.refused(without(lambda t: f'{t:%m-%d}' == '02-12' and t.hour >= 9), 'app1: refused, kept as stored: 2026-02-12 has 2 of 18 readings now (stored: complete); 2026-02-13 needs')
-        self.refused(without(lambda t: 11 <= t.day <= 20 and t.month == 2), 'has no readings now; ', 'more days')
-
-    def test_the_hours_after_midnight_and_the_day_before(self):
-        # The night profiles' last day of February ends on 1 March; the smoothing of the first day needs 31 January.
-        self.refused([r for r in self.good if r[0] < datetime(2026, 3, 1)], 'app1: refused, kept as stored: 2026-02-28 has 12 of 24 readings now (stored: complete)')
-        self.refused([r for r in self.good if r[0] >= datetime(2026, 2, 1)], 'app1: refused, kept as stored: 2026-02-01 needs the readings of the day before it')
-
-    def test_months_that_are_not_staged_as_they_are_stored(self):
-        self.refused([r for r in self.good if r[0] >= datetime(2026, 2, 10)], '2026-02: refused: it is stored for 2026-02-01 to 2026-02-28, and staged for 2026-02-10 to 2026-02-28.')
-        self.refused([r for r in self.good if r[0] >= datetime(2026, 3, 1)], '2026-02: refused: it is not in the staged data (2026-03-01 to 2026-03-31).')
-        self.refused(self.good, '2025-12: refused: history holds no analysis of it.', months='2025-12')
-        site = self.new([r for r in self.wrong if r[0] < datetime(2026, 2, 25)])
-        site.measure()
-        site.put(self.good)
-        r = site.remeasure('--remeasure-history', FEB)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn('it is staged for more days (2026-02-01 to 2026-02-28) than it is stored for (2026-02-01 to 2026-02-24). Run --update-history first', r.stdout)
-
-    def test_an_lpar_that_is_not_staged_and_one_that_is_refused_stay(self):
-        # app3 had a second recording as well, and its own has a gap; app2 is not staged at all.
-        wrong = self.wrong + [(t + timedelta(minutes=10), vm, round(use + 0.35, 2), q) for t, vm, use, q in self.good if vm == 'app3' and f'{t:%m-%d}' == '02-20']
-        old = self.new(wrong)
-        old.measure()
-        site = self.new([r for r in self.good if r[1] == 'app1' or (r[1] == 'app3' and not (f'{r[0]:%m-%d}' == '02-20' and r[0].hour >= 9))], old)
-        r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply')
-        self.assertEqual(r.returncode, 1, r.stderr[-1500:])
-        self.assertIn('app3: refused, kept as stored: 2026-02-20 has', r.stdout)
-        self.assertIn('1 LPAR not in the staged data, kept as stored: app2', r.stdout)
-        was, now = (s.history()[FEB]['MonthlyWorkloadAnalysis'] for s in (old, site))
-        for vm in ('app2', 'app3'):
-            self.assertSame(was[vm], now[vm])
-        self.assertSame(measured(site.history()[FEB])['MonthlyWorkloadAnalysis']['app1'], measured(self.control[FEB])['MonthlyWorkloadAnalysis']['app1'])
-
-    def test_a_profile_that_is_defined_otherwise_now(self):
-        site = self.new(self.good, self.old)
-        path = pathlib.Path(site.dir, 'etc', 'nfit.profiles.cfg')
-        text = path.read_text()
-        start = text.index('[G3-95W15]')
-        path.write_text(text[:start] + text[start:].replace('-p 95', '-p 94', 1))
-        before = site.files()
-        r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply')
-        self.assertEqual((r.returncode, site.files()), (1, before), r.stderr[-1500:])
-        self.assertIn('app1: refused, kept as stored: G3-95W15 is defined otherwise now than when the month was measured', r.stdout)
-
-    # -- occurrences ------------------------------------------------------------------
-    def test_an_occurrence_that_cannot_be_measured_again_is_withheld(self):
-        # The occurrence of 4 March was compared with 28 February, a day of the corrected month; it is not staged itself.
-        site, said = self.corrected(data=[r for r in self.good if r[0] < datetime(2026, 3, 3)])
-        reason = 'it was measured from 2026-02-28 to 2026-03-05, and the staged data hold 2026-01-01 to 2026-03-02'
-        self.assertIn(f'early 2026-03: withheld for app1: {reason}', said)
-        self.assertIn('early 2026-02: measured again for app1', said)
-        old, now = (s.history()['2026-03']['SeasonalEventSnapshots']['early'] for s in (self.old, site))
-        self.assertSame(old['results'], now['results'])                # kept as it was measured
-        self.assertEqual((list(now['observationsWithheld']), now['observationsWithheld']['app1']['reason']), (['app1'], reason))
-        site.put(self.good)
-        plan = site.forecast()
-        row = plan['early', 'row']
-        self.assertEqual((row['app1']['Flags'], plan['early', 'plan']['app1']['Action']), ('[EVENT_DATA_CORRECTED]', 'withheld'))
-        self.assertIn('event data corrected', plan['early', 'plan']['app1']['Unresolved'])
-        self.assertIn('Withheld: readings the event was measured from were corrected after it was measured.', row['app1']['Action'])
-        self.assertIn('Run --remeasure-history 2026-02 with every reading from 2026-02-28 to 2026-03-05 staged, before changing the allocation.', row['app1']['Action'])
-        self.assertNotIn('EVENT_DATA_CORRECTED', row['app2']['Flags'])
-        self.assertNotEqual(plan['early', 'plan']['app2']['Action'], 'withheld')
-        self.assertNotIn('EVENT_DATA_CORRECTED', plan['sale', 'row']['app1']['Flags'])
-        # A repeat says so again.
-        self.assertIn('measured from readings that have been corrected since for 1 LPAR', site.forecast()['log'])
-        # With the days staged: measured again, and the plan is that of the control.
-        r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply')
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-        self.assertIn('early 2026-03: measured again for app1', r.stdout)
-        for month, data in site.history().items():
-            self.assertSame(measured(data), measured(self.control[month]))
-        plan = site.forecast()
-        self.assertEqual([plan['early', 'plan']['app1'][k] for k in ('Plan EC', 'Action')], [self.control_plan['early', 'plan']['app1'][k] for k in ('Plan EC', 'Action')])
-
-    def test_excluded_days(self):
-        # The same exclusions then and now: the occurrences are measured with them. Others now: withheld.
-        exclude = 'exclude_dates = app1:2026-02-25:2026-02-25\n'
-        old, clean = self.new(self.wrong), self.new(self.good)
-        for site in (old, clean):
-            site.calendar(exclude)
-            site.measure()
-        site = self.new(self.good, old)
-        site.calendar(exclude)
-        r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply')
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-        self.assertSame(measured(site.history()[FEB]), measured(clean.history()[FEB]))
-        site = self.new(self.good, old)
-        r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply')
-        self.assertIn('sale 2026-02: withheld for app1: its profiles or exclusions are defined otherwise now', r.stdout)
-
-    # -- other corrections ------------------------------------------------------------
     def test_run_queues_that_were_paired_wrongly(self):
         # The daily series hold no run queue: only the month's figures and the occurrences change.
         shifted = {}
@@ -428,211 +313,6 @@ class HistoryRemeasureTests(unittest.TestCase):
         r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply')
         self.assertEqual((r.returncode, site.files()), (1, before), r.stderr[-1500:])
         self.assertIn('has to be for all of its LPARs together, and app3 cannot be measured again', r.stdout)
-
-    # -- interruption, failure and undo -----------------------------------------------
-    def test_killed_at_every_step(self):
-        for step, changed in (('measured', False), ('saved', False), ('published', True)):
-            with self.subTest(step):
-                site = self.new(self.good, self.old)
-                before = site.partitions()
-                r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply', step=step)
-                self.assertEqual(r.returncode, -signal.SIGKILL, r.stderr[-1500:])
-                self.assertEqual(site.partitions() != before, changed)
-                if not changed:
-                    self.assertSame(measured(site.history()[FEB]), measured(self.old.history()[FEB]))
-                r = site.remeasure('--remeasure-undo')
-                if step == 'measured':
-                    self.assertNotEqual(r.returncode, 0)
-                    self.assertIn('has no remeasurement to undo', r.stderr)
-                else:
-                    self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-                    self.assertSame(measured(site.history()[FEB]), measured(self.old.history()[FEB]))
-                r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply')
-                self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-                self.assertSame(measured(site.history()[FEB]), measured(self.control[FEB]))
-
-    def test_an_update_that_was_interrupted_before(self):
-        site = self.new(self.good, self.old)
-        pending = pathlib.Path(site.dir, 'history', SYSTEM, '.nfit-rollback', 'pending')
-        os.makedirs(pending)
-        live = pathlib.Path(site.dir, 'history', SYSTEM, 'nfit.hist.2026-02.json')
-        shutil.copy2(live, pending / live.name)
-        was, half = live.read_bytes(), live.read_bytes().replace(b'"Hint"', b'"Hint"  ')
-        (pending / 'manifest.json').write_text(json.dumps({live.name: {'before': hashlib.sha256(was).hexdigest(), 'after': hashlib.sha256(half).hexdigest(), 'reason': 'test'}}))
-        live.write_bytes(half)
-        before = site.files()
-        r = site.remeasure('--remeasure-history', FEB)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn('An earlier history update was interrupted. The preview writes nothing', r.stderr)
-        self.assertEqual(site.files(), before)
-        r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply')
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-        self.assertSame(measured(site.history()[FEB]), measured(self.control[FEB]))
-
-    def test_a_write_that_fails(self):
-        site = self.new(self.good, self.old)
-        before = site.partitions()
-        blocked = pathlib.Path(site.dir, 'history', SYSTEM, '.nfit-remeasured')
-        blocked.write_text('')                                          # no directory can be made there
-        r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply')
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(site.partitions(), before)
-
-    def test_undo(self):
-        site, _ = self.corrected()
-        r = site.remeasure('--remeasure-undo')
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-        self.assertRegex(r.stdout, r'Repair \d{8}T\d{6}Z of managed system SYNS001 undone: months 2026-02, 2026-03 are as they were before it, for all LPARs')
-        old, now = self.old.history(), site.history()
-        for month in old:
-            for data in (old[month], now[month]):
-                data.pop('_metadata')
-            self.assertSame(old[month], now[month])                     # forecasts included
-        r = site.remeasure('--remeasure-undo')
-        self.assertNotEqual(r.returncode, 0)
-        # Not where something was written since.
-        site, _ = self.corrected()
-        site.forecast()
-        before = site.files()
-        r = site.remeasure('--remeasure-undo')
-        self.assertNotEqual(r.returncode, 0)
-        self.assertRegex(r.stderr, r'Repair \d{8}T\d{6}Z of managed system SYNS001 cannot be undone \(months 2026-02, 2026-03\): 2026-03 has been written since the remeasurement')
-        self.assertEqual(site.files(), before)
-
-    def test_what_the_options_refuse(self):
-        site = self.new(self.good, self.old)
-        before = site.files()
-        for flags, text in ((('--remeasure-history', '2026-2'), 'takes the months to measure again'), (('--remeasure-apply',), 'takes the months to measure again'),
-                            (('--remeasure-history', FEB, '--force'), 'are runs of their own'), (('--remeasure-history', FEB, '--seasonal'), 'are runs of their own'),
-                            (('--remeasure-undo', '--remeasure-apply'), 'takes back the latest remeasurement')):
-            r = site.remeasure(*flags)
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn(text, r.stderr)
-        shutil.copytree(os.path.join(site.dir, 'stage', SYSTEM), os.path.join(site.dir, 'stage', 'SYNS002'))
-        r = subprocess.run(['./nfit-profile', '--nmondir', 'stage', '--remeasure-history', FEB, '--remeasure-apply'], cwd=site.dir, env=site.env, capture_output=True, text=True)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn('takes one managed system', r.stderr)
-        self.assertEqual(site.files(), before)
-
-    # -- the scope that was asked for -------------------------------------------------
-    def rejected(self, site, text, *flags, **where):
-        """Refused before anything is measured or written: partitions, saved copies and undo markers as they were."""
-        before = site.files()
-        r = site.remeasure(*flags, **where)
-        self.assertNotEqual(r.returncode, 0, (flags, r.stdout))
-        self.assertIn(text, r.stderr, flags)
-        self.assertNotIn('Measuring', r.stderr, flags)
-        self.assertEqual(site.files(), before, flags)
-
-    def both(self):
-        """A site where app1 and app3 are to be corrected, and one with the history it had."""
-        old = self.new(self.wrong + [(t + timedelta(minutes=10), vm, round(use + 0.35, 2), q) for t, vm, use, q in self.good if vm == 'app3' and f'{t:%m-%d}' in ('02-20', '02-25')])
-        old.measure()
-        return self.new(self.good, old), old
-
-    def test_a_managed_system_that_does_not_match(self):
-        site = self.new(self.good, self.old)
-        shutil.copytree(os.path.join(site.dir, 'stage', SYSTEM), os.path.join(site.dir, 'stage', 'SYNS002'))
-        shutil.copytree(os.path.join(site.dir, 'history', SYSTEM), os.path.join(site.dir, 'history', 'SYNS002'))
-        repair = ('--remeasure-history', FEB)
-        for run in (repair, (*repair, '--remeasure-apply'), ('--remeasure-undo',)):
-            for name in ('--mgsys', '--system', '--serial', '--host'):
-                self.rejected(site, f'--mgsys names OTHER, and --nmondir is the staging directory of {SYSTEM}', *run, name, 'OTHER')
-            self.rejected(site, f'--mgsys names SYNS002, and --nmondir is the staging directory of {SYSTEM}', *run, '--mgsys', 'SYNS002')
-            for where in (f'stage/{SYSTEM}', 'stage'):
-                self.rejected(site, f'takes one managed system, and --mgsys names 2: OTHER, {SYSTEM}', *run, '--mgsys', f'{SYSTEM},OTHER', nmondir=where)
-                self.rejected(site, '--mgsys was given more than once, with different values', *run, '--mgsys', 'OTHER', '--serial', SYSTEM, nmondir=where)
-                self.rejected(site, '--mgsys was given without a name', *run, '--mgsys', '', nmondir=where)
-            self.rejected(site, 'No target managed systems', *run, '--mgsys', 'OTHER', nmondir='stage')
-            self.rejected(site, 'takes one managed system: name it with --mgsys', *run, nmondir='stage')
-        # An LPAR does not name the managed system for a repair, even where only one holds it.
-        self.rejected(site, 'takes one managed system: name it with --mgsys', *repair, '--remeasure-apply', '--vm', 'app1', nmondir='stage')
-        # Named rightly, in either form: that system is repaired and undone, and no other.
-        other = pathlib.Path(site.dir, 'history', 'SYNS002')
-        was = {p.name: p.read_bytes() for p in other.glob('nfit.hist.*')}
-        r = site.remeasure(*repair, '--remeasure-apply', '--serial', f'{SYSTEM},{SYSTEM}', nmondir='stage')
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-        self.assertSame(measured(site.history()[FEB]), measured(self.control[FEB]))
-        self.assertRegex(r.stdout, r'Written: repair \d{8}T\d{6}Z of managed system SYNS001, months 2026-02, 2026-03\.')
-        self.rejected(site, '--mgsys names OTHER', '--remeasure-undo', '--mgsys', 'OTHER')
-        r = site.remeasure('--remeasure-undo', '--mgsys', SYSTEM, nmondir=f'stage/{SYSTEM}/')
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-        self.assertSame(measured(site.history()[FEB]), measured(self.old.history()[FEB]))
-        self.assertEqual({p.name: p.read_bytes() for p in other.glob('nfit.hist.*')}, was)
-        self.assertFalse((other / '.nfit-remeasured').exists())
-
-    def test_an_lpar_that_history_does_not_hold(self):
-        site = self.new(self.good, self.old)
-        for run in (('--remeasure-history', FEB), ('--remeasure-history', FEB, '--remeasure-apply')):
-            self.rejected(site, 'does not hold in 2026-02. Nothing was measured or changed', *run, '--vm', 'absent')
-            self.rejected(site, '--vm names absent, which the stored history', *run, '--lpar', 'app1, absent')
-            self.rejected(site, '--vm was given without a name', *run, '--vm', ' ,')
-            self.rejected(site, '--vm was given more than once, with different values', *run, '--vm', 'app1', '--lpar', 'app2')
-        # A month without an analysis is refused as a month, whoever is named.
-        r = site.remeasure('--remeasure-history', '2025-12', '--vm', 'absent')
-        self.assertEqual(r.returncode, 1, r.stderr[-1500:])
-        self.assertIn('2025-12: refused: history holds no analysis of it', r.stdout)
-        # An LPAR that history holds is refused by its days, and one that is not staged at all is too where it was named.
-        gap = self.new([r for r in self.good if r[1] == 'app2' or (r[1] == 'app1' and f'{r[0]:%m-%d}' != '02-12')], self.old)
-        before = gap.files()
-        r = gap.remeasure('--remeasure-history', FEB, '--remeasure-apply', '--vm', 'app1,app3')
-        self.assertEqual((r.returncode, gap.files()), (1, before), r.stderr[-1500:])
-        self.assertIn('app1: refused, kept as stored: 2026-02-11 has', r.stdout)
-        self.assertIn('app3: refused, kept as stored: it has no readings in the staged data', r.stdout)
-
-    def test_a_repair_of_the_named_lpar_leaves_the_others(self):
-        site, old = self.both()
-        r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply', '--vm', 'app1')
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-        self.assertIn('2 LPARs not named with --vm, not looked at: app2, app3', r.stdout)
-        was, now = old.history(), site.history()
-        for month in was:
-            for vm in ('app1', 'app2', 'app3'):
-                source = self.control if vm == 'app1' else was
-                self.assertSame(measured(source[month])['MonthlyWorkloadAnalysis'][vm], measured(now[month])['MonthlyWorkloadAnalysis'][vm])
-                for event, snapshot in (was[month].get('SeasonalEventSnapshots') or {}).items():
-                    wanted, got = (s[month]['SeasonalEventSnapshots'][event]['results'] for s in (source, now))
-                    for block in wanted:
-                        self.assertSame(*([row for row in part[block] if row['vm'] == vm] if isinstance(part[block], list) else part[block].get(vm) for part in (wanted, got)))
-        self.assertNotEqual(was[FEB]['MonthlyWorkloadAnalysis']['app3'], self.control[FEB]['MonthlyWorkloadAnalysis']['app3'])
-        # The other one is repaired by itself afterwards: that is a second repair, and each is undone whole, the later first.
-        half = site.partitions()
-        time.sleep(1.1)                                                 # a repair is named by the second
-        r = site.remeasure('--remeasure-history', FEB, '--remeasure-apply', '--vm', 'app2, app3')
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-        for month in was:
-            self.assertSame(measured(site.history()[month]), measured(self.control[month]))
-        for vm in ('app1', 'app3', 'absent'):
-            for name in ('--vm', '--lpar'):
-                self.rejected(site, 'it takes no --vm. Nothing was changed', '--remeasure-undo', name, vm)
-        r = site.remeasure('--remeasure-undo')
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-        for name in half:
-            self.assertSame(measured(site.history()[name[10:17]])['MonthlyWorkloadAnalysis'], measured(now[name[10:17]])['MonthlyWorkloadAnalysis'])
-        # Cut off before it was noted as undone: the same command completes it, and does not go on to the one before.
-        for mark in pathlib.Path(site.dir, 'history', SYSTEM, '.nfit-remeasured').glob('*/undone'):
-            mark.unlink()
-        r = site.remeasure('--remeasure-undo')
-        self.assertEqual((r.returncode, 'nothing had been written' in r.stdout), (0, True), r.stderr[-1500:])
-        r = site.remeasure('--remeasure-undo')
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
-        for month in was:
-            self.assertSame(measured(site.history()[month]), measured(was[month]))
-        self.rejected(site, 'has no remeasurement to undo', '--remeasure-undo')
-
-    def test_what_a_repair_would_pass_over_is_refused(self):
-        site = self.new(self.good, self.old)
-        repair = ('--remeasure-history', FEB, '--remeasure-apply')
-        for name, *value in (('startdate', '2026-02-10'), ('enddate', '2026-02-20'), ('enddate-clamp', 'last-complete-month-end'), ('analysis-reference-date', '2026-02-20'),
-                             ('seasonal-scope', 'all'), ('min-history-days', '5'), ('decay-over-states',), ('normal-plan', 'state-based')):
-            for run in (repair, ('--remeasure-undo',)):
-                self.rejected(site, f'does not read --{name}: ', *run, f'--{name}', *value)
-        self.rejected(site, 'does not read --startdate: ', *repair, '-s', '2026-02-10')
-        self.rejected(site, 'words that belong to no option: app2', *repair, '--vm', 'app1', 'app2')
-        self.rejected(site, 'words that belong to no option: 2026-03', '--remeasure-history', FEB, '2026-03')
-        self.rejected(site, '--remeasure-history was given more than once, with different values', *repair, '--remeasure-history', '2026-03')
-        self.rejected(site, '--nmondir was given more than once, with different values', *repair, '--nmondir', 'stage')
-        self.rejected(site, '--reset-seasonal-cache is not implemented: nothing was removed', '--reset-seasonal-cache')
 
 
 if __name__ == '__main__':
