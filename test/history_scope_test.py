@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # NAME     : test/history_scope_test.py
-# PURPOSE  : The scope of the runs that write history (29 December 2026). A
-#            history update and a seasonal run cover whole managed systems. They
+# PURPOSE  : The scope of a run (29 December 2026): the managed systems and LPARs
+#            it is given are those it processes, or it is refused. A history update and a seasonal run cover whole managed systems. They
 #            passed over --vm, and over a --mgsys that contradicted --nmondir,
-#            and wrote every LPAR of the staged system with exit status 0. Two
+#            and wrote every LPAR of the staged system with exit status 0. Standard
+#            analyses passed over such a --mgsys too, and joined a planning cycle. Two
 #            synthetic managed systems of two LPARs, two months, one event.
 #              1. refused before anything is written, under every alias, with and
 #                 without --force: --vm with a known and an unknown LPAR; another
@@ -16,7 +17,9 @@
 #              4. no script gives a selector to a run that writes history;
 #              5. nfit-forecast: --vm belongs to its queries, not to a forecast run;
 #              6. any run: words that belong to no option (the rest of a list written
-#                 with spaces), and lists with an empty place or a space.
+#                 with spaces), and lists with an empty place or a space;
+#              7. standard analyses of the three models, alone and in a planning cycle:
+#                 refused before a report, proposal or registration is written.
 # USAGE    : python3 test/history_scope_test.py
 #            (NFIT_FORECAST=<path> to test another copy of nfit-forecast)
 # ==============================================================================
@@ -173,6 +176,58 @@ class HistoryScopeTests(unittest.TestCase):
         site = self.site(history=True)
         for run in (*UPDATE, *SEASONAL):
             self.malformed(site, run)
+
+    # -- standard analyses and planning cycles ----------------------------------------
+    def test_standard_analyses_of_a_managed_system_that_does_not_match(self):
+        # A site with reports, proposals, history and a finalised cycle of one system, and one with none of them.
+        used, bare = self.site(history=True), self.site()
+        r = used.at(f'stage/{ONE}', '--decay-over-states', '--cycle', 'cycle')
+        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+        used.run('./nfit-profile', '--finalise-cycle', 'cycle')
+        self.assertTrue(any('/proposals/' in name for name in used.everything()))
+        nothing = 'Nothing was analysed or written.'
+        for site in (used, bare):
+            for model in STANDARD:
+                for run in (model, (*model, '--cycle', 'cycle'), (*model, '--vm', 'app1')):
+                    single = f'and --nmondir is the staging directory of {ONE}'
+                    self.untouched(site, f'stage/{ONE}', (*run, '--mgsys', 'OTHER'), f'--mgsys names OTHER, {single}', nothing)
+                    self.untouched(site, f'stage/{ONE}', (*run, '--serial', f'{ONE},{TWO}'), f'--mgsys names {TWO}, {single}', nothing)
+                    self.untouched(site, 'stage', (*run, '--host', f'{ONE},OTHER'), '--mgsys names OTHER, which the staging directory does not hold', nothing)
+                    self.untouched(site, 'stage', (*run, '--system', 'OTHER'), '--mgsys names OTHER, which the staging directory does not hold', nothing)
+                    self.untouched(site, 'stage', (*run, '--mgsys', ONE, '--serial', TWO), '--mgsys was given more than once, with different values', nothing)
+        self.malformed(used, ('--decay-over-states', '--cycle', 'cycle'))
+        self.assertFalse(os.path.exists(os.path.join(bare.dir, 'cycle')))
+
+    def reports(self, site):
+        """The LPARs of every report, by managed system."""
+        out = {}
+        for path in glob.glob(os.path.join(site.dir, 'output', '*.csv')):
+            with open(path) as fh:
+                out[os.path.basename(path).split('.')[1]] = [line.split(',')[0].strip('"') for line in fh][1:]
+        return out
+
+    def test_standard_analyses_of_the_systems_named(self):
+        one, two = {ONE: LPARS[ONE]}, {TWO: LPARS[TWO]}
+        for model in STANDARD:
+            for where, flags, wanted in ((f'stage/{ONE}', (), one), (f'stage/{ONE}/', ('--mgsys', ONE), one), ('stage', ('--serial', TWO), two),
+                                         ('stage', ('--mgsys', f'{ONE},{TWO}'), {**one, **two}), ('stage', (), {**one, **two}),
+                                         (f'stage/{ONE}', ('--mgsys', ONE, '--vm', 'app2'), {ONE: ['app2']}), ('stage', ('--vm', 'app3'), {TWO: ['app3']}),
+                                         ('stage', ('--mgsys', f'{ONE},{TWO}', '--lpar', 'app1'), {ONE: ['app1']})):
+                with self.subTest(model=model, where=where, flags=flags):
+                    site = self.site()
+                    r = site.at(where, *model, *flags)
+                    self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+                    self.assertEqual(self.reports(site), wanted)
+
+    def test_a_planning_cycle_of_the_systems_named(self):
+        site = self.site()
+        for where, flags in ((f'stage/{ONE}', ('--mgsys', ONE)), ('stage', ('--mgsys', TWO))):
+            r = site.at(where, '--decay-over-states', '--cycle', 'cycle', *flags)
+            self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+        site.run('./nfit-profile', '--finalise-cycle', 'cycle')
+        with open(os.path.join(site.dir, 'cycle', 'cycle-summary.csv')) as fh:
+            summary = fh.read()
+        self.assertTrue(ONE in summary and TWO in summary, summary)
 
     # -- as before --------------------------------------------------------------------
     def whole(self, site, *systems):
