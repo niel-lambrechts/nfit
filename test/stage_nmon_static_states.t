@@ -21,12 +21,12 @@ open my $fh, '<', $SRC or die "cannot open $SRC: $!";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $name (qw(merge_csv_to_cache create_static_state_cache))
+for my $name (qw(_measured_value _some_names _csv_epoch _explode_csv merge_csv_to_cache create_static_state_cache))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";
 }
-eval "package UUT;\nuse Time::Piece;\nuse JSON;\nuse Scalar::Util qw(looks_like_number);\nour \$DEFAULT_SMT = 8;\n$code\n1;" or die "harness eval failed: $@\n";
+eval "package UUT;\nuse Time::Piece;\nuse JSON;\nuse Scalar::Util qw(looks_like_number);\nuse Time::Local qw(timegm);\nuse File::Temp qw(tempdir);\nour \$DEFAULT_SMT = 8;\n$code\n1;" or die "harness eval failed: $@\n";
 
 my $dir = tempdir(CLEANUP => 1);
 my $write = sub

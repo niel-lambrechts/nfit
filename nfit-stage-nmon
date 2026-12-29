@@ -25,6 +25,7 @@ use File::Basename qw(basename dirname);
 use Cwd qw(abs_path);
 use Time::Piece;
 use Time::Seconds;
+use Time::Local qw(timegm);
 use Fcntl qw(:flock O_WRONLY O_CREAT O_EXCL);
 use File::Temp qw(tempdir);
 use IO::Handle;
@@ -140,6 +141,10 @@ if ($src_dir && !-d $src_dir)
 if ($physc_csv_file && !-f $physc_csv_file)
 {
     die "Error: PhysC data file (--physc-data) '$physc_csv_file' not found.\n";
+}
+if (defined $runq_csv_file && !-f $runq_csv_file)
+{
+    die "Error: Run-queue data file (--runq-data) '$runq_csv_file' not found.\n";
 }
 if (defined($days) && ($startd || $endd))
 {
@@ -1207,34 +1212,180 @@ sub process_csv_source
     return 1;
 }
 
+# ==============================================================================
+# SUBROUTINE: merge_csv_to_cache
+# PURPOSE:    Merges the PhysC file and the run-queue file into the data cache by time and LPAR. Either file has the time in
+#             its first column and one column per LPAR, named in the first line; the order of rows and columns is free. The
+#             rows are matched by sort(1), so that no file is held in memory.
+#             The PhysC file gives the times: a run queue at a time it does not have, or of an LPAR it does not name, is left
+#             out. A value repeated for the same time and LPAR counts once. Different values are a conflict: neither is used,
+#             because nothing says which one holds. Zero is a reading; a blank is none.
+# RETURNS:    ({ LPAR => 1 } as the PhysC file names them, first and last time of the PhysC file as epochs,
+#             { LPAR => epoch of its last row with a value (D-025) })
+# ==============================================================================
 sub merge_csv_to_cache
 {
     my ($pc_file, $rq_file, $data_cache_path) = @_;
+    my $temp_dir = tempdir(CLEANUP => 1);
+    my (@vms, %index);
+    my $pc = _explode_csv($pc_file, 'PhysC', 'P', "$temp_dir/physc", \@vms, \%index, undef);
+    my $rq = (defined $rq_file) ? _explode_csv($rq_file, 'run-queue', 'R', "$temp_dir/runq", \@vms, \%index, 1) : undef;
     open my $out_fh, '>', $data_cache_path or die "Error: Cannot write to data cache '$data_cache_path': $!";
     print {$out_fh} "Timestamp,VMName,PhysC,RunQ\n";
-    open my $pc_fh, '<:encoding(utf8)', $pc_file or die "Error: Cannot open PhysC file '$pc_file': $!";
-    my $pc_header = <$pc_fh>; chomp $pc_header; my @pc_vm_names = split ',', $pc_header; shift @pc_vm_names;
-    my %all_vms_found = map { $_ => 1 } @pc_vm_names;
-    my ($rq_fh, %rq_vm_index);
-    if (defined $rq_file && -f $rq_file) { open $rq_fh, '<:encoding(utf8)', $rq_file or die "Error: Cannot open RunQ file '$rq_file': $!"; my $rq_header = <$rq_fh>; chomp $rq_header; my @rq_vm_names = split ',', $rq_header; shift @rq_vm_names; %all_vms_found = (%all_vms_found, map { $_ => 1 } @rq_vm_names); @rq_vm_index{ @rq_vm_names } = 0..$#rq_vm_names; }
-    my ($min_epoch, $max_epoch);
-    my %last_sample;      # VM => epoch of its last row with a value (D-025)
-    while (my $pc_line = <$pc_fh>)
+
+    local $ENV{LC_ALL} = 'C';
+    open my $sorted, '-|', 'sort', "$temp_dir/physc", ($rq ? "$temp_dir/runq" : ()) or die "Could not run sort: $!\n";
+    my (%last_sample, %count, %without);
+    my ($group, %value) = ('');
+    my $write = sub
     {
-        chomp $pc_line; my @pc_vals = split ',', $pc_line; my $ts = shift @pc_vals;
-        my $tp; eval { $tp = Time::Piece->strptime($ts, "%Y-%m-%d %H:%M:%S"); }; next if $@;
-        my $epoch = $tp->epoch; $min_epoch = $epoch if !defined $min_epoch || $epoch < $min_epoch; $max_epoch = $epoch if !defined $max_epoch || $epoch > $max_epoch;
-        my @rq_vals; if ($rq_fh) { my $rq_line = <$rq_fh>; if ($rq_line) { chomp $rq_line; @rq_vals = split ',', $rq_line; shift @rq_vals; } }
-        for my $i (0 .. $#pc_vm_names)
+        return if ($group eq '');
+        my ($ts, $i) = split /,/, $group;
+        if (!exists $value{P})
         {
-            my $vm = $pc_vm_names[$i]; my $physc = (defined $pc_vals[$i] && looks_like_number($pc_vals[$i])) ? $pc_vals[$i] : ''; my $runq = '';
-            if (%rq_vm_index && exists $rq_vm_index{$vm}) { my $rq_idx = $rq_vm_index{$vm}; $runq = (defined $rq_vals[$rq_idx] && looks_like_number($rq_vals[$rq_idx])) ? $rq_vals[$rq_idx] : ''; }
-            if ($physc ne '' || $runq ne '') { print {$out_fh} "$ts,$vm,$physc,$runq\n"; $last_sample{$vm} = $epoch if (!defined $last_sample{$vm} || $epoch > $last_sample{$vm}); }
+            $count{unmatched} += scalar(@{ $value{R} });
+            return;
+        }
+        my %use;
+        foreach my $kind (sort keys %value)
+        {
+            my @given = @{ $value{$kind} } or next;
+            if (grep { $_ != $given[0] } @given)
+            {
+                $count{"conflict$kind"}++;
+                next;
+            }
+            $count{repeated} += $#given;
+            $use{$kind} = $given[0];
+        }
+        return unless (%use);
+        print {$out_fh} join(',', $ts, $vms[$i], $use{P} // '', $use{R} // '') . "\n" or die "Could not write to '$data_cache_path': $!\n";
+        $last_sample{ $vms[$i] } = _csv_epoch($ts);
+        if (defined $use{P})
+        {
+            $count{consumption}++;
+            if (!defined $use{R})
+            {
+                $count{noRunq}++;
+                $without{ $vms[$i] } = 1;
+            }
+        }
+    };
+    while (my $line = <$sorted>)
+    {
+        chomp $line;
+        my ($ts, $i, $kind, $reading) = split /,/, $line, 4;
+        if ("$ts,$i" ne $group)
+        {
+            $write->();
+            ($group, %value) = ("$ts,$i");
+        }
+        $value{$kind} //= [];
+        push @{ $value{$kind} }, $reading if ($reading ne '');
+    }
+    $write->();
+    close $sorted or die "The external sort command failed with exit status " . ($? >> 8) . ".\n";
+    close $out_fh or die "Could not write to '$data_cache_path': $!\n";
+
+    my @said;
+    foreach my $file (grep { defined } ($pc, $rq))
+    {
+        push @said, sprintf('the %s file has %d row(s) whose first column is not a time (YYYY-MM-DD HH:MM:SS). They are left out.', $file->{what}, $file->{badTime}) if ($file->{badTime});
+        push @said, sprintf('the %s file has %d value(s) that are text or negative. They count as missing.', $file->{what}, $file->{badValue}) if ($file->{badValue});
+    }
+    push @said, sprintf('%d repeated value(s) for the same time and LPAR were counted once.', $count{repeated}) if ($count{repeated});
+    push @said, sprintf('%d time(s) of an LPAR have different PhysC values. No PhysC is taken for them.', $count{conflictP}) if ($count{conflictP});
+    push @said, sprintf('%d time(s) of an LPAR have different run-queue values. No run queue is taken for them.', $count{conflictR}) if ($count{conflictR});
+    push @said, sprintf('%d run-queue value(s) are left out: the PhysC file has no row at their time.', $count{unmatched}) if ($count{unmatched});
+    push @said, sprintf('%d LPAR(s) of the run-queue file are left out: the PhysC file does not name them (%s).', scalar(@{ $rq->{unknown} }), _some_names(@{ $rq->{unknown} }))
+        if ($rq && @{ $rq->{unknown} });
+    push @said, sprintf('%d of %d interval(s) with CPU consumption have no run queue, on %d LPAR(s) (%s). nfit leaves those intervals out.',
+        $count{noRunq}, $count{consumption}, scalar(keys %without), _some_names(sort keys %without)) if ($count{noRunq});
+    print STDERR "Warning: $_\n" foreach (@said);
+
+    return ({ map { ($_ => 1) } @vms }, $pc->{first}, $pc->{last}, \%last_sample);
+}
+
+# The first names of a list, for a message.
+sub _some_names
+{
+    my @names = @_;
+    return join(', ', @names) if (@names <= 5);
+    return join(', ', @names[0 .. 4]) . sprintf(' and %d more', @names - 5);
+}
+
+# The epoch of a time as _explode_csv writes it.
+sub _csv_epoch
+{
+    my ($ts) = @_;
+    my ($y, $mo, $d, $h, $mi, $s) = $ts =~ /^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)$/;
+    return timegm($s, $mi, $h, $d, $mo - 1, $y);
+}
+
+# Writes one "time,number of the LPAR,kind,value" line per cell of a CSV file, to be sorted. A blank cell is written where the
+# file gives the times ($known_only undefined), so that its row is known; elsewhere it says nothing. With $known_only the
+# LPARs are those in %$index_href already. RETURNS: { what, badTime, badValue, first, last, unknown => [ LPARs ] }.
+sub _explode_csv
+{
+    my ($path, $what, $kind, $target, $vms_aref, $index_href, $known_only) = @_;
+    my %seen = (what => $what, badTime => 0, badValue => 0, unknown => []);
+    open my $in, '<:encoding(utf8)', $path or die "Cannot open the $what file '$path': $!\n";
+    open my $out, '>:encoding(utf8)', $target or die "Could not write to '$target': $!\n";
+    my $header = <$in> // die "The $what file '$path' is empty.\n";
+    $header =~ s/^\x{FEFF}//;
+    $header =~ s/[\r\n]+\z//;
+    my (undef, @names) = map { s/^\s+|\s+$//gr } split /,/, $header, -1;
+    my (@column, %unknown);
+    foreach my $n (0 .. $#names)
+    {
+        my $vm = $names[$n];
+        next if ($vm eq '');
+        if (!exists $index_href->{$vm})
+        {
+            if ($known_only)
+            {
+                $unknown{$vm} = 1;
+                next;
+            }
+            push @$vms_aref, $vm;
+            $index_href->{$vm} = $#$vms_aref;
+        }
+        push @column, [ $n, sprintf('%06d', $index_href->{$vm}) ];
+    }
+    die "The first line of the $what file '$path' names no LPAR.\n" unless (@column || %unknown);
+    $seen{unknown} = [ sort keys %unknown ];
+
+    my %day;      # a date => whether the calendar has it
+    while (my $line = <$in>)
+    {
+        $line =~ s/[\r\n]+\z//;
+        next if ($line =~ /^[\s,]*\z/);
+        my ($time, @cells) = split /,/, $line, -1;
+        my ($y, $mo, $d, $h, $mi, $s) = $time =~ /^\s*(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})(?:\.\d*)?\s*\z/;
+        my $date = defined $s ? sprintf('%04d-%02d-%02d', $y, $mo, $d) : '';
+        $day{$date} //= ($date ne '' && eval { timegm(0, 0, 0, $d, $mo - 1, $y); 1 }) ? 1 : 0;
+        if (!$day{$date} || $h > 23 || $mi > 59 || $s > 59)
+        {
+            $seen{badTime}++;
+            next;
+        }
+        my $ts = sprintf('%s %02d:%02d:%02d', $date, $h, $mi, $s);
+        $seen{first} = $ts if (!defined $seen{first} || $ts lt $seen{first});
+        $seen{last}  = $ts if (!defined $seen{last} || $ts gt $seen{last});
+        foreach my $c (@column)
+        {
+            my $cell = $cells[ $c->[0] ] // '';
+            my $reading = _measured_value($cell);
+            $seen{badValue}++ if (!defined $reading && $cell =~ /\S/);
+            next if (!defined $reading && $known_only);
+            print {$out} "$ts,$c->[1],$kind," . ($reading // '') . "\n" or die "Could not write to '$target': $!\n";
         }
     }
-    close $pc_fh; close $rq_fh if $rq_fh;
-    close $out_fh or die "Could not write to '$data_cache_path': $!\n";
-    return (\%all_vms_found, $min_epoch, $max_epoch, \%last_sample);
+    close $in or die "The $what file '$path' cannot be read to its end.\n";
+    close $out or die "Could not write to '$target': $!\n";
+    die "The $what file '$path' has no row with a time.\n" unless (defined $seen{first} || $known_only);
+    $seen{$_} = _csv_epoch($seen{$_}) foreach (grep { defined $seen{$_} } qw(first last));
+    return \%seen;
 }
 
 sub create_static_state_cache
@@ -1326,7 +1477,11 @@ Data Source (choose one):
   --physc-data, -pc <file>
                        Path to an exported CSV file containing PhysC data. This mode is
                        for analysing pre-processed, offline data sets.
-      --runq-data, -rq <file>   : Optional. Path to a corresponding RunQ data CSV.
+                       The first column is the time (YYYY-MM-DD HH:MM:SS); each other
+                       column is an LPAR, named in the first line.
+      --runq-data, -rq <file>   : Optional. Path to a corresponding RunQ data CSV,
+                                  in the same form. The files are matched by time and
+                                  LPAR name; the order of rows and columns is free.
       --config <file>           : Optional. Path to a VM configuration CSV for metadata.
 
 Filtering Options (for NMON source):
