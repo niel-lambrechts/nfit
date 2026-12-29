@@ -1,0 +1,207 @@
+#!/usr/bin/env perl
+# ==============================================================================
+# NAME     : test/history_remeasure_plan.t
+# PURPOSE  : What --remeasure-history decides (_remeasure_plan, 29 December 2026),
+#            on small histories made here:
+#            - an LPAR is replaced, left or refused; what differs, and what does not
+#              count as a difference (growth figures, later fields, state times);
+#            - records the staged data cannot measure again (pool competition,
+#              PhysB) refuse the LPAR that has them, and no other;
+#            - which forecasts rest on a corrected month: by the days analysed, by
+#              the baseline (history, or all staged days), by a changed occurrence of
+#              the event or of one combined with it; which do not;
+#            - earlier records stay, being what says their results may not be read;
+#            - scores against a changed occurrence are to be made again;
+#            - the stored history itself is not touched.
+# USAGE    : cd test && perl history_remeasure_plan.t
+# ==============================================================================
+use strict;
+use warnings;
+use Test::More;
+use JSON;
+use Storable qw(dclone);
+use Time::Piece;
+use Time::Seconds;
+use List::Util qw(max min);
+use Scalar::Util qw(looks_like_number);
+
+my $source = $ENV{NFIT_PROFILE} // '../nfit-profile';
+open my $in, '<:encoding(utf8)', $source or die "$source: $!";
+my $program = do { local $/; <$in> };
+my $code = "my %DAILY_COVERAGE_RANK = (complete => 3, 'complete-seeded' => 2, provisional => 1);\n";
+for my $name (qw(_remeasure_differ _remeasure_definition _remeasure_days _remeasure_differences _remeasure_unsupported_days _remeasure_days_text
+    _remeasure_event_span _remeasure_event_lpars _remeasure_event_part _remeasure_event_replace _remeasure_plan _remeasure_report
+    _snapshot_observations_usable _stored_occurrence_start _month_measurement_definitions _safe_dig))
+{
+    $program =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "Missing $name";
+    $code .= "$1\n";
+}
+eval "$code\n1" or die $@;
+
+my %definition = (metric => 'PhysC', percentile => 95, calendar => { days => [ 0 .. 6 ], timeZone => 'recorded' }, clock => 'local', cadenceS => [ 60 ]);
+sub vm
+{
+    my ($value, %more) = @_;
+    return { ProfileValues => { G => $value }, Hint => 'G3', Pattern => 'Steady', Pressure => 0,
+             DailyProfileSeries => { G => { map { (sprintf('%s-%02d', $more{month} // '2026-02', $_) => $value) } 1 .. 28 } }, DailyProfileSeriesDefinition => { G => 'aa' },
+             DailyPeakSeries => { G => [ map { { date => sprintf('%s-%02d', $more{month} // '2026-02', $_), raw_peak_value => $value } } 1 .. 28 ] },
+             DailyCoverage => { G => { map { (sprintf('%s-%02d', $more{month} // '2026-02', $_) => [ 1440, 1440, 'complete' ]) } 1 .. 28 } }, %{ $more{add} // {} } };
+}
+sub month
+{
+    my ($key, $value, %more) = @_;
+    return { MonthlyWorkloadAnalysis => { a => vm($value, month => $key), b => vm(1, month => $key) },
+             Metadata => { ProcessedDays => 28, DateBasis => 'operating:recorded', MeasurementDefinitions => { aa => { %definition } } }, %more };
+}
+sub event
+{
+    my ($value, $start, $end, %more) = @_;
+    return { eventName => 'e', periodStartDate => $start, periodEndDate => $end, generatedOn => 'then', baselinePeriod => { startDate => $more{base} // $start },
+             definitions => { profile_definitions => 'p', exclusion_definitions => 'NONE' },
+             results => { HistoricPeak => { a => { G => $value }, b => { G => 1 } }, OccurrencePeaks => [ map { { vm => $_, profile => 'G', occurrence_start => $start, occurrence_end => $end, raw_peak_value => ($_ eq 'a' ? $value : 1) } } qw(a b) ] },
+             %{ $more{add} // {} } };
+}
+sub record
+{
+    my ($from, $to, %more) = @_;
+    return { _meta => { semantics => { version => $more{version} // 2 }, analysis_window => { start => $from, end => $to }, (map { ($_ => $more{$_}) } grep { exists $more{$_} } qw(baseline_span baseline_source AnalysisContext)) },
+             ($more{lpar} // 'a') => { forecast => { G => 2 } } };
+}
+sub planned
+{
+    my ($history, $fresh, %more) = @_;
+    my $before = JSON->new->canonical->encode($history);
+    my $plan = _remeasure_plan({ history => $history, fresh => $fresh, months => [ '2026-02' ], refused => {}, profiles => { G => 1 }, events => { e => {}, f => {} },
+                                 first => '2026-01-01', last => '2026-04-30', exposure => 0, stamp => 'now', id => 'ID', %more });
+    is(JSON->new->canonical->encode($history), $before, 'the stored history is not touched');
+    return $plan;
+}
+my $state = sub { my ($plan, $vm) = @_; return $plan->{lpars}{'2026-02'}{$vm}{state} };
+
+# --- replaced, left, refused ---
+{
+    my $plan = planned({ '2026-02' => month('2026-02', 2) }, { '2026-02' => month('2026-02', 1.5) });
+    is_deeply([ map { $state->($plan, $_) } qw(a b) ], [ 'corrected', 'unchanged' ], 'only what differs is replaced');
+    is($plan->{lpars}{'2026-02'}{a}{text}, 'DailyProfileSeries on 28 days, DailyPeakSeries on 28 days, ProfileValues', 'and what differs is said');
+    is($plan->{history}{'2026-02'}{MonthlyWorkloadAnalysis}{a}{ProfileValues}{G}, 1.5, 'the new value');
+    is_deeply($plan->{dirty}, { '2026-02' => 'remeasured' }, 'one month to write');
+    is($plan->{history}{'2026-02'}{_meta}{content_version}, 1, 'baselines read from it are told apart');
+}
+{
+    my $stored = month('2026-02', 1.5);
+    my $vm = $stored->{MonthlyWorkloadAnalysis}{a};
+    $vm->{growthRationale} = { G => 'x' };
+    $vm->{PhysBMetrics} = { x => 1 };
+    $vm->{Configuration} = { Configuration_States => [ { Start => 'a', End => 'b', DurationDays => 3, Platform => { Entitlement => 2 } } ] };
+    $vm->{DailyProfileSeries}{Old} = { '2026-02-01' => 9 };                       # of a profile that is no longer defined
+    my $new = month('2026-02', 1.5 + 1e-12);
+    $new->{MonthlyWorkloadAnalysis}{a}{Configuration} = { Configuration_States => [ { Start => 'a', End => 'c', DurationDays => 9, Platform => { Entitlement => 2 } } ] };
+    $new->{MonthlyWorkloadAnalysis}{a}{Later} = 1;
+    my $plan = planned({ '2026-02' => $stored }, { '2026-02' => $new });
+    is($state->($plan, 'a'), 'unchanged', 'growth figures, rounding, state times, later fields and retired profiles are no difference');
+    $new->{MonthlyWorkloadAnalysis}{a}{Configuration}{Configuration_States}[0]{Platform}{Entitlement} = 3;
+    is($state->(planned({ '2026-02' => $stored }, { '2026-02' => $new }), 'a'), 'refused', 'a corrected entitlement is one (and the PhysB record cannot be measured again)');
+    delete $vm->{PhysBMetrics};
+    is($state->(planned({ '2026-02' => $stored }, { '2026-02' => $new }), 'a'), 'corrected', 'and is replaced without such a record');
+}
+for my $block (qw(MemberExposure ContestedBusy))
+{
+    my $history = { '2026-02' => month('2026-02', 2, $block => { a => [ { x => 1 } ] }) };
+    my $plan = planned($history, { '2026-02' => month('2026-02', 1.5) });
+    is($state->($plan, 'a'), 'refused', "$block that cannot be measured again");
+    like($plan->{lpars}{'2026-02'}{a}{text}, qr/pool competition records, and the staged data cannot measure them again/, 'is the reason given');
+    is_deeply($plan->{dirty}, {}, 'and nothing is written');
+    is($state->(planned($history, { '2026-02' => month('2026-02', 1.5) }, exposure => 1), 'a'), 'corrected', 'where it can, the LPAR is corrected');
+}
+{
+    my $new = month('2026-02', 1.5);
+    my $c = $new->{MonthlyWorkloadAnalysis}{a}{DailyCoverage}{G};
+    $c->{'2026-02-05'} = [ 1400, 1440, 'complete' ];
+    is($state->(planned({ '2026-02' => month('2026-02', 2) }, { '2026-02' => $new }), 'a'), 'corrected', 'fewer readings of a day that is still complete');
+    my $stored = month('2026-02', 2);
+    $stored->{MonthlyWorkloadAnalysis}{a}{DailyCoverage}{G}{'2026-02-05'} = [ 2160, 1440, 'complete' ];
+    is($state->(planned({ '2026-02' => $stored }, { '2026-02' => $new }), 'a'), 'corrected', 'also where readings counted twice had made it more than whole');
+    $c->{'2026-02-05'} = [ 1300, 1440, 'provisional' ];
+    my $plan = planned({ '2026-02' => $stored }, { '2026-02' => $new });
+    is_deeply([ @{ $plan->{lpars}{'2026-02'}{a} }{qw(state text)} ], [ 'refused', '2026-02-05 has 1300 of 1440 readings now (stored: complete)' ], 'a day that is not');
+    $stored->{MonthlyWorkloadAnalysis}{a}{DailyCoverage}{G}{'2026-02-05'} = [ 1200, 1440, 'provisional' ];
+    is($state->(planned({ '2026-02' => $stored }, { '2026-02' => $new }), 'a'), 'corrected', 'a day that was not complete then either, with more readings now');
+    delete $stored->{MonthlyWorkloadAnalysis}{a}{DailyCoverage};
+    is($state->(planned({ '2026-02' => $stored }, { '2026-02' => $new }), 'a'), 'refused', 'a day stored without its coverage needs a complete one');
+}
+{
+    my $new = month('2026-02', 1.5);
+    $new->{Metadata}{MeasurementDefinitions}{aa}{cadenceS} = [ 30, 60 ];
+    $new->{Metadata}{MeasurementDefinitions}{aa}{clock} = 'UTC';
+    is($state->(planned({ '2026-02' => month('2026-02', 2) }, { '2026-02' => $new }), 'a'), 'corrected', 'another interval or clock is what a correction changes');
+    $new->{Metadata}{MeasurementDefinitions}{aa}{percentile} = 90;
+    is($state->(planned({ '2026-02' => month('2026-02', 2) }, { '2026-02' => $new }), 'a'), 'refused', 'another percentile is not');
+}
+
+# --- which forecasts rest on it ---
+my @cases = (
+    [ 'the days it analysed',              '2026-02', record('2026-02-10', '2026-02-20'), 1 ],
+    [ 'days after the month',              '2026-04', record('2026-04-01', '2026-04-20'), 0 ],
+    [ 'days before the month',             '2026-01', record('2026-01-10', '2026-01-31'), 0 ],
+    [ 'a baseline from history',           '2026-04', record('2026-04-01', '2026-04-20', baseline_span => '2026-01-21:2026-04-20'), 1 ],
+    [ 'a baseline after the month',        '2026-04', record('2026-04-01', '2026-04-20', baseline_span => '2026-03-01:2026-04-20'), 0 ],
+    [ 'a baseline from all staged days',   '2026-01', record('2026-01-10', '2026-01-30', baseline_source => 'l1_cache', AnalysisContext => { cache_start => '2026-01-01T00:00:00', cache_end => '2026-04-30T23:00:00' }), 1 ],
+    [ 'staged days without the month',     '2026-04', record('2026-04-01', '2026-04-20', baseline_source => 'l1_cache', AnalysisContext => { cache_start => '2026-03-01T00:00:00', cache_end => '2026-04-30T23:00:00' }), 0 ],
+    [ 'the LPAR is not in it',             '2026-02', record('2026-02-10', '2026-02-20', lpar => 'b'), 0 ],
+    [ 'a record of before the correction', '2026-02', record('2026-02-10', '2026-02-20', version => 1), 0 ],
+);
+for my $case (@cases)
+{
+    my ($name, $key, $record, $rests) = @$case;
+    my $history = { map { ($_ => month($_, ($_ eq '2026-02' ? 2 : 1))) } qw(2026-01 2026-02 2026-04) };
+    $history->{$key}{SeasonalEventSnapshots}{e} = event(1, "$key-27", "$key-28", add => { ModelForecasts => { recency_decay => $record } });
+    $history->{$key}{SeasonalEventSnapshots}{e}{results} = { HistoricPeak => {} };       # no occurrence of its own here
+    my $plan = planned($history, { '2026-02' => month('2026-02', 1.5) });
+    is_deeply([ map { "$_->{month} $_->{event} $_->{record}" } @{ $plan->{forecasts} } ], [ $rests ? "$key e recency_decay" : () ], "a forecast that rests on: $name");
+    next unless ($rests);
+    my $snapshot = $plan->{history}{$key}{SeasonalEventSnapshots}{e};
+    ok(!exists $snapshot->{ModelForecasts}, 'it is out of the place it is read from');
+    is_deeply($snapshot->{Superseded}[0]{ModelForecasts}, { recency_decay => $record }, 'and kept as it was');
+}
+{
+    # An occurrence of February has changed: later forecasts of the event trained on it, one of an event combined with
+    # it, and none of another event.
+    my $history = { map { ($_ => month($_, ($_ eq '2026-02' ? 2 : 1))) } qw(2026-02 2026-04) };
+    $history->{'2026-02'}{SeasonalEventSnapshots}{e} = event(3, '2026-02-25', '2026-02-26');
+    $history->{'2026-04'}{SeasonalEventSnapshots}{$_} = event(1, '2026-04-25', '2026-04-26', add => { ModelForecasts => { multiplicative_seasonal => record('2026-04-10', '2026-04-26'), recency_decay => record('2026-04-10', '2026-04-26') } }) foreach (qw(e f));
+    my $fresh = { '2026-02' => month('2026-02', 1.5) };
+    $fresh->{'2026-02'}{SeasonalEventSnapshots}{e} = event(2.5, '2026-02-25', '2026-02-26');
+    my $list = sub { return [ map { "$_->{event} $_->{record}" } @{ $_[0]{forecasts} } ] };
+    my $plan = planned($history, $fresh);
+    is_deeply($plan->{events}, [ { month => '2026-02', event => 'e', state => 'measured again', lpars => [ 'a' ] } ], 'the occurrence is measured again');
+    is($plan->{history}{'2026-02'}{SeasonalEventSnapshots}{e}{results}{OccurrencePeaks}[0]{raw_peak_value}, 2.5, 'its peaks too');
+    is_deeply($list->($plan), [ 'e multiplicative_seasonal' ], 'the later forecast trained on it');
+    is_deeply($list->(planned($history, $fresh, events => { e => {}, f => { interaction_policy => 'combined' } })), [ 'e multiplicative_seasonal', 'f multiplicative_seasonal' ], 'and that of an event combined with others');
+    delete $fresh->{'2026-02'}{SeasonalEventSnapshots};
+    $plan = planned($history, $fresh);
+    is_deeply([ map { "$_->{event} $_->{state}: $_->{text}" } @{ $plan->{events} } ], [ 'e withheld: the event is measured over other days now' ], 'an occurrence that cannot be measured again is withheld');
+    is($plan->{history}{'2026-02'}{SeasonalEventSnapshots}{e}{results}{HistoricPeak}{a}{G}, 3, 'and kept as it was measured');
+    is_deeply($list->($plan), [ 'e multiplicative_seasonal' ], 'its later forecast is set aside all the same');
+}
+{
+    # What nfit-forecast made from then on is one for all LPARs; an earlier score against a changed occurrence.
+    my $history = { map { ($_ => month($_, ($_ eq '2026-02' ? 2 : 1))) } qw(2026-01 2026-02 2026-04) };
+    $history->{$_}{SeasonalEventSnapshots}{c} = { eventName => 'c', AdaptiveForecast => { candidates => {}, scoring => { _meta => { scored_against_month => '2026-02' } } } } foreach (qw(2026-01 2026-04));
+    $history->{'2026-02'}{SeasonalEventSnapshots}{e} = event(3, '2026-02-25', '2026-02-26');
+    my $fresh = { '2026-02' => month('2026-02', 1.5) };
+    $fresh->{'2026-02'}{SeasonalEventSnapshots}{e} = event(2.5, '2026-02-25', '2026-02-26');
+    my $plan = planned($history, $fresh);
+    is_deeply([ map { "$_->{month} $_->{event} $_->{record}" } @{ $plan->{forecasts} } ], [ '2026-04 c AdaptiveForecast' ], 'the later candidates are set aside');
+    is_deeply($plan->{scores}, [ { month => '2026-01', event => 'c' } ], 'the earlier are scored again');
+    is($plan->{history}{'2026-01'}{SeasonalEventSnapshots}{c}{scores_valid}, 0, 'as nfit-forecast reads it');
+    my $said = join("\n", _remeasure_report($plan, [ '2026-02' ], {}, { '2026-02' => [ '2026-02-01', '2026-02-28' ] }, 'SYN', 1));
+    like($said, qr/Scores to be made again: c 2026-01/, 'and the report says so');
+}
+{
+    # An occurrence whose results may not be read stays out of it.
+    my $history = { '2026-02' => month('2026-02', 2) };
+    $history->{'2026-02'}{SeasonalEventSnapshots}{e} = event(3, '2026-02-25', '2026-02-26', add => { ModelForecasts => { multiplicative_seasonal => record('2026-02-10', '2026-02-26', version => 1) } });
+    my $plan = planned($history, { '2026-02' => month('2026-02', 1.5) });
+    is_deeply([ $plan->{events}, $plan->{forecasts} ], [ [], [] ], 'results beside an earlier record: left as they are, with the record');
+}
+done_testing();
