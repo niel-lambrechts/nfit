@@ -359,12 +359,14 @@ sub _build_and_publish
 {
     my ($serial, $dir) = @_;
     my $work = _begin_work_dir($dir);
+    # The clock of the Timestamp column (v10 QA-1): the collecting host's local time, unless the captures say otherwise.
+    my $clock = 'host-local';
     if ($src_dir)
     {
         # --- NMON Mode: Create filtered symlink view, then process it ---
         my $view = File::Spec->catfile(tempdir(CLEANUP => 1), 'nmon_view');
         create_nmon_view_directory($serial, $view, \%nmon_repo_inventory, \%target_vms, $filters_active);
-        process_nmon_source($view, $work);
+        $clock = process_nmon_source($view, $work);
     }
     else
     {
@@ -375,9 +377,8 @@ sub _build_and_publish
     # --- Write Final Identifier and Manifest Files ---
     _write_file(File::Spec->catfile($work, $IDENTIFIER_FILE), "Created by nfit-stage.pl v$VERSION for system $serial\n");
     my $timestamp = localtime->strftime('%Y-%m-%dT%H:%M:%S%z');
-    # The clock of the Timestamp column (v10 QA-1): the NMON ZZZZ time, the collecting host's local wall clock.
     _write_file(File::Spec->catfile($work, $MANIFEST_FILE), "cache_build_status: success\nbuild_timestamp: $timestamp\n"
-        . "staged_by: nfit-stage-nmon v$VERSION\ntimestamp_clock: host-local\n");
+        . "staged_by: nfit-stage-nmon v$VERSION\ntimestamp_clock: $clock\n");
 
     if ($cleanup)
     {
@@ -804,13 +805,15 @@ sub process_nmon_source
         parse_nmon_file($file_path, $temp_perf_file, \%config_events_by_vm, \%capture_coverage);
     }
     print STDERR "$_\n" foreach (_layout_warnings(\%capture_coverage), _runq_coverage_warnings(\%capture_coverage));
+    my $clock = _clock_of_captures(\%capture_coverage);
+    print "The captures were recorded in GMT (nmon -G): the staged times are UTC.\n" if ($clock eq 'UTC');
     print "Sub-Phase B: Sorting and creating performance data cache...\n";
     my $data_cache_path = File::Spec->catfile($destination_dir, $DATA_CACHE_FILE);
     create_sorted_performance_cache(\@temp_perf_files, $data_cache_path);
     print "Sub-Phase C: Analysing configuration changes and creating state cache...\n";
     my $states_cache_path = File::Spec->catfile($destination_dir, $STATES_CACHE_FILE);
     create_state_cache(\%config_events_by_vm, $states_cache_path);
-    return 1;
+    return $clock;
 }
 
 # A name as nmon writes it, without case, spaces and punctuation: "smt threads" and "Pool_id" as smtthreads and poolid.
@@ -881,6 +884,49 @@ sub _configuration_events
     return @events;
 }
 
+# Whether a capture was recorded in GMT, from what the capture itself says. "nmon -G" uses GMT instead of local time and then
+# writes an AAA,gmt line, which it does not write otherwise (IBM, nmon command and recording configuration details); IBM does
+# not document its value. The options are in AAA,command as well, and count where nmon is that of AIX. Nothing is taken from
+# the machine this runs on. IBM states GMT for the start time (AAA,time) and does not mention the interval times (ZZZZ): the
+# first of them must therefore be near the start time. In: { gmt, command, time, interval, linux, first }, texts as recorded.
+# RETURNS: 1 for GMT, 0 for the local time of the host. Dies where the capture contradicts itself.
+sub _recorded_in_gmt
+{
+    my ($said_href, $name) = @_;
+    my %said = %$said_href;
+    my $line = defined $said{gmt} ? (($said{gmt} =~ /^\s*(?:0|no|off|false|local.*)\s*$/i) ? 0 : 1) : undef;
+    # -G alone or among options without a value of their own, as in -ftG.
+    my $option = (!$said{linux} && grep { /^-[^\-FrscwlgomkCIZay]*G/ } split /\s+/, ($said{command} // '')) ? 1 : 0;
+    die "'$name' was started with the GMT option (-G) and says that GMT is off. The clock of its times is not known.\n" if ($option && defined $line && !$line);
+    return 0 unless ($line || $option);
+    my ($start, $first) = map { /^\s*(\d{1,2}):(\d\d)[:.](\d\d)/ ? $1 * 3600 + $2 * 60 + $3 : undef } map { $_ // '' } @said{qw(time first)};
+    if (defined $start && defined $first)
+    {
+        my $apart = abs($first - $start);
+        $apart = 86400 - $apart if ($apart > 43200);
+        my $interval = (($said{interval} // '') =~ /^\s*(\d+)/) ? $1 : 0;
+        die "'$name' says that it was recorded in GMT, and its first interval ($said{first}) is not near its start time ($said{time}). The clock of its times is not known.\n"
+            if ($apart > max(1800, $interval + 300));
+    }
+    return 1;
+}
+
+# The clock of the captures of one system: 'UTC' or 'host-local'. Dies where they differ: the times could not be compared, and
+# the cache has one clock.
+sub _clock_of_captures
+{
+    my ($coverage_href) = @_;
+    my %files;
+    foreach my $c (values %{ $coverage_href // {} })
+    {
+        push @{ $files{$_} }, @{ $c->{clock}{$_} // [] } foreach (qw(gmt local));
+    }
+    my ($gmt, $local) = map { [ sort @{ $files{$_} // [] } ] } qw(gmt local);
+    die sprintf("%d of its captures were recorded in GMT (nmon -G; for example '%s') and %d in local time (for example '%s'). The two cannot share a cache: stage them into different directories (--stagedir).\n",
+        scalar(@$gmt), $gmt->[0], scalar(@$local), $local->[0]) if (@$gmt && @$local);
+    return @$gmt ? 'UTC' : 'host-local';
+}
+
 # What could not be read from the captures of an LPAR, and what follows from it. In: LPAR => { files, noRecords (files with
 # intervals and no LPAR record), noPhysC (whose LPAR header names no PhysicalCPU), unknown => { setting => files } }.
 sub _layout_warnings
@@ -947,6 +993,7 @@ sub parse_nmon_file
     my %proc_column = (runq => 2);
     my %lpar_column = (physc => 2, entitlement => 6);
     my ($lpar_records, %bbbl_config, @entitlement_events, @interval_config, %logical_at) = (0);
+    my %clock_said;      # see _recorded_in_gmt
     while (my $line = <$fh>)
     {
         # A last line without its end is still being written: a number in it can be cut short ("1" of "12.4").
@@ -954,10 +1001,15 @@ sub parse_nmon_file
         chomp $line; $line =~ s/\r$//; my @fields = split ',', $line; my $key = $fields[0];
         if ($key eq 'AAA' && $fields[1] eq 'host') { $current_vm = $fields[2]; }
         elsif ($key eq 'AAA' && $fields[1] eq 'SerialNumber') { $file_static_config{serial_number} = $fields[2]; }
-        elsif ($key eq 'ZZZZ') { my ($t_num, $time, $date_str) = @fields[1..3]; my $tp_date; eval { $tp_date = Time::Piece->strptime($date_str, "%d-%b-%Y"); }; if ($@ || !$tp_date) { eval { $tp_date = Time::Piece->strptime($date_str, "%d-%B-%Y"); }; } next if ($@ || !$tp_date); $zzzz_map{$t_num} = $tp_date->ymd . " " . $time; }
+        elsif ($key eq 'AAA' && ($fields[1] // '') =~ /^(gmt|command|time|interval)$/i)
+        {
+            $clock_said{ lc($1) } //= join(',', map { $_ // '' } @fields[2 .. max(2, $#fields)]);
+        }
+        elsif ($key eq 'ZZZZ') { my ($t_num, $time, $date_str) = @fields[1..3]; $clock_said{first} //= $time; my $tp_date; eval { $tp_date = Time::Piece->strptime($date_str, "%d-%b-%Y"); }; if ($@ || !$tp_date) { eval { $tp_date = Time::Piece->strptime($date_str, "%d-%B-%Y"); }; } next if ($@ || !$tp_date); $zzzz_map{$t_num} = $tp_date->ymd . " " . $time; }
         elsif ($key eq 'AAA' && $fields[1] eq 'OS')
         {
-            delete $lpar_column{entitlement} if (($fields[2] // '') =~ /^\s*Linux/i && !$lpar_header);
+            $clock_said{linux} = 1 if (($fields[2] // '') =~ /^\s*Linux/i);
+            delete $lpar_column{entitlement} if ($clock_said{linux} && !$lpar_header);
         }
         elsif ($key eq 'BBBL')
         {
@@ -1025,6 +1077,7 @@ sub parse_nmon_file
     {
         my $seen = $coverage_href->{$current_vm} //= { files => 0, noColumn => 0, cpu => 0, missing => 0, noRecords => 0, noPhysC => 0, unknown => {} };
         $seen->{files}++;
+        push @{ $seen->{clock}{ _recorded_in_gmt(\%clock_said, basename($file_path)) ? 'gmt' : 'local' } }, basename($file_path) if (%zzzz_map);
         $seen->{noColumn}++ if ($proc_header && !defined $proc_column{runq});
         $seen->{noRecords}++ if (%zzzz_map && !$lpar_records);
         $seen->{noPhysC}++ if ($lpar_records && !defined $lpar_column{physc});
