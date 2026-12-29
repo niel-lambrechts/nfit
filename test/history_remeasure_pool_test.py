@@ -8,7 +8,9 @@
 #                 again by itself, and keeps the wrong days;
 #              2. remeasured, the month, with its PhysB, pool competition and pool
 #                 records, is that of a history made from the corrected data;
-#              3. where the staged data no longer hold the pool observations or
+#              3. repaired for one LPAR, or for those that can be, the pool records of
+#                 all others stay as stored, until the next history update;
+#              4. where the staged data no longer hold the pool observations or
 #                 PhysB, the LPAR is refused and the history stays as it is.
 # USAGE    : python3 test/history_remeasure_pool_test.py
 # ==============================================================================
@@ -23,6 +25,7 @@ import member_exposure_test as M
 from history_remeasure_test import differing, measured, perl_ready
 
 VM = 'vmA'
+OTHER = 'vmB'
 
 
 @unittest.skipUnless(perl_ready(), 'perl with JSON and List::MoreUtils needed')
@@ -109,6 +112,36 @@ class RemeasurePoolTests(unittest.TestCase):
             self.assertEqual((self.remeasure(root, '--remeasure-apply').returncode, pathlib.Path(root, 'history', M.SERIAL, f'nfit.hist.{M.MONTH}.json').read_bytes()), (0, again))
             self.update(root)                                           # and an update finds nothing more to correct
             self.assertEqual([d for d in differing(self.month(root), clean) if not d.startswith('/Metadata/')], [])
+
+    def test_the_pool_records_of_other_lpars_stay(self):
+        # The readings of a second LPAR are other ones now as well, or are cut short.
+        def staged(change):
+            root = self.copy(self.old)
+            rows = [line.split(',') for line in self.data.splitlines()]
+            out = []
+            for f in rows:
+                if f[1] == OTHER and f[0][8:13] in ('01 08', '01 09', '01 10', '01 11'):
+                    if change is None:
+                        continue
+                    f[2:] = [f'{float(v) * change:.4f}' if v and i < 3 else v for i, v in enumerate(f[2:])]
+                out.append(','.join(f))
+            self.put(root, '\n'.join(out) + '\n', 'synthetic-1')
+            return root
+        for change, flags, status in ((0.9, ('--vm', VM), 0), (None, (), 1)):
+            with self.subTest(change=change):
+                root = staged(change)
+                old, clean = self.month(self.old), self.month(self.clean)
+                r = self.remeasure(root, '--remeasure-apply', *flags)
+                self.assertEqual(r.returncode, status, r.stdout + r.stderr[-1500:])
+                self.assertIn(f'{VM}: corrected: ', r.stdout)
+                now = self.month(root)
+                for block in ('MonthlyWorkloadAnalysis', 'MemberExposure', 'ContestedBusy'):
+                    self.assertEqual({vm for vm in set(now[block]) | set(old[block]) if now[block].get(vm) != old[block].get(vm)}, {VM}, block)
+                    self.assertEqual([d for d in differing(now[block][VM], clean[block][VM])], [], block)
+                for name in ('MemberExposureEvidence', 'ContestedBusyEvidence', 'Features'):
+                    self.assertEqual(now['Metadata'][name], old['Metadata'][name])
+                self.update(root)                                       # finds the records out of date, as for any restaged month
+                self.assertNotEqual(self.month(root)['Metadata']['MemberExposureEvidence'], old['Metadata']['MemberExposureEvidence'])
 
     def test_records_that_cannot_be_measured_again(self):
         root = self.corrected()

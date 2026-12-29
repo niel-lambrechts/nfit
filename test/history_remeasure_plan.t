@@ -13,7 +13,8 @@
 #            - earlier records stay, being what says their results may not be read;
 #            - scores against a changed occurrence are to be made again;
 #            - the stored history itself is not touched;
-#            - the scope of a repair: the managed system and the LPARs it is given.
+#            - the scope of a repair: the managed system and the LPARs it is given, and
+#              the pool competition records of the LPARs it leaves.
 # USAGE    : cd test && perl history_remeasure_plan.t
 # ==============================================================================
 use strict;
@@ -32,7 +33,7 @@ my $program = do { local $/; <$in> };
 my $code = "my %DAILY_COVERAGE_RANK = (complete => 3, 'complete-seeded' => 2, provisional => 1);\n";
 for my $name (qw(_remeasure_differ _remeasure_definition _remeasure_days _remeasure_differences _remeasure_unsupported_days _remeasure_days_text
     _remeasure_event_span _remeasure_event_lpars _remeasure_event_part _remeasure_event_replace _remeasure_plan _remeasure_report
-    _repair_system_refusal _remeasure_unknown_lpars
+    _repair_system_refusal _remeasure_unknown_lpars _remeasure_pool_records
     _snapshot_observations_usable _stored_occurrence_start _month_measurement_definitions _safe_dig))
 {
     $program =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "Missing $name";
@@ -230,4 +231,38 @@ like(_repair_system_refusal(undef, undef), qr/name it with --mgsys/, 'none named
     my $plan = planned({ '2026-02' => month('2026-02', 2) }, { '2026-02' => $fresh }, only => { b => 1 });
     is_deeply([ $state->($plan, 'b'), $state->($plan, 'a'), $plan->{dirty} ], [ 'refused', 'not named', {} ], 'and is one where it was asked for');
 }
+{
+    my $stored = month('2026-02', 2, MemberExposure => { a => [ 'a then' ], b => [ 'b then' ], c => [ 'c then' ] }, ContestedBusy => { a => [ 'a then' ], b => [ 'b then' ] });
+    $stored->{Metadata}{$_} = { rulesHash => 'r1', dataRevision => 1 } foreach (qw(MemberExposureEvidence ContestedBusyEvidence));
+    $stored->{Metadata}{Features} = [ 'then' ];
+    my $fresh = { '2026-02' => month('2026-02', 1.5) };
+    is($state->(planned({ '2026-02' => $stored }, $fresh, exposure => 1, pool_rules => 'r1'), 'a'), 'corrected', 'pool records of the same rules');
+    my $plan = planned({ '2026-02' => $stored }, $fresh, exposure => 1, pool_rules => 'r2');
+    is($state->($plan, 'a'), 'refused', 'of earlier ones they cannot stand beside new ones');
+    like($plan->{lpars}{'2026-02'}{a}{text}, qr/earlier version. Run --update-history first/, 'and what to do is said');
+    my $built = sub
+    {
+        my $now = dclone($stored);
+        $now->{$_} = { a => [ 'a now' ], b => [ 'b now' ] } foreach (qw(MemberExposure ContestedBusy));
+        $now->{Metadata}{$_} = { rulesHash => 'r1', dataRevision => 2 } foreach (qw(MemberExposureEvidence ContestedBusyEvidence));
+        $now->{Metadata}{Features} = [ 'now' ];
+        return $now;
+    };
+    my $now = $built->();
+    _remeasure_pool_records($stored, $now, [ 'a' ]);
+    is_deeply($now->{MemberExposure}, { a => [ 'a now' ], b => [ 'b then' ], c => [ 'c then' ] }, 'the new records of the corrected LPAR beside the stored ones of the others');
+    is_deeply($now->{ContestedBusy}, { a => [ 'a now' ], b => [ 'b then' ] }, 'of the contested record too');
+    is_deeply([ map { $now->{Metadata}{$_}{dataRevision} } qw(MemberExposureEvidence ContestedBusyEvidence) ], [ 1, 1 ], 'under the revision that asks for an update');
+    is_deeply($now->{Metadata}{Features}, [ 'then' ], 'and the features they had');
+    my $all = $built->();
+    _remeasure_pool_records($stored, $all, [ qw(a b c) ]);
+    is_deeply($all, $built->(), 'where all LPARs were corrected, all is new');
+    my $earlier = dclone($stored);
+    delete $earlier->{ContestedBusy};
+    delete $earlier->{Metadata}{ContestedBusyEvidence};
+    $now = $built->();
+    _remeasure_pool_records($earlier, $now, [ 'a' ]);
+    ok(!exists $now->{ContestedBusy} && !exists $now->{Metadata}{ContestedBusyEvidence}, 'a record the month did not hold is not begun for one LPAR');
+}
+
 done_testing();
