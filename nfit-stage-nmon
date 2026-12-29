@@ -6,9 +6,7 @@
 #            a source of NMON files or exported CSV data and builds a
 #            standardised, persistent cache for fast, subsequent analysis.
 #            This version is multi-system aware, creating a separate cache
-#            for each managed system. For NMON sources, it first creates a
-#            time-filtered symbolic link view to optimise performance on
-#            large repositories.
+#            for each managed system.
 # REQUIRES : Perl, Time::Piece, Time::Seconds, Getopt::Long, File::Find,
 #            File::Path, File::Spec, File::Basename, Cwd, File::Temp,
 #            Fcntl, JSON, List::Util, Scalar::Util.
@@ -71,6 +69,8 @@ my %NMON_LPAR_COLUMN = (physicalcpu => 'physc', entitled => 'entitlement', parti
 my %NMON_BBBL_ITEM   = (virtualcpu => 'virtual_cpus', vp => 'virtual_cpus', smtthreads => 'smt', smt => 'smt', capped => 'capped', poolcpu => 'pool_cpu',
                         pool => 'pool_cpu', entitledcapacity => 'entitlement', poolid => 'pool_id');
 my %NMON_PROC_COLUMN = (runnable => 'runq', runqueue => 'runq');
+# The settings the LPAR record of an interval can state, as parse_nmon_file writes them.
+my @INTERVAL_SETTINGS = qw(entitlement virtual_cpus logical_cpus pool_cpu capped pool_id);
 # Default base directory for all staging activities.
 my $DEFAULT_BASE_STAGE_DIR = File::Spec->catfile(dirname(abs_path($0)), 'stage');
 
@@ -212,7 +212,7 @@ if ($src_dir)
     foreach my $path (keys %nmon_repo_inventory)
     {
         my $meta = $nmon_repo_inventory{$path};
-        $vm_to_serial_map{$meta->{vm}} = $meta->{serial};
+        $vm_to_serial_map{$meta->{vm}}{$meta->{serial}} = 1;      # an LPAR that moved has captures of both systems
     }
 }
 
@@ -230,7 +230,7 @@ if ($vms_filter_string || $vm_list_file)
         if (exists $vm_to_serial_map{$vm})
         {
             $target_vms{$vm} = 1;
-            $target_serials{$vm_to_serial_map{$vm}} = 1;
+            $target_serials{$_} = 1 foreach (keys %{ $vm_to_serial_map{$vm} });
         }
         else { warn "Warning: Specified VM '$vm' not found in NMON source. Ignoring.\n"; }
     }
@@ -243,13 +243,13 @@ if ($mgsys_filter)
     foreach my $serial (keys %serials_from_args) { $target_serials{$serial} = 1; }
     foreach my $vm (keys %vm_to_serial_map)
     {
-        $target_vms{$vm} = 1 if exists $serials_from_args{$vm_to_serial_map{$vm}};
+        $target_vms{$vm} = 1 if (grep { exists $serials_from_args{$_} } keys %{ $vm_to_serial_map{$vm} });
     }
 }
 
 if (!$filters_active && $src_dir)
 {
-    %target_serials = map { $_ => 1 } values %vm_to_serial_map;
+    %target_serials = map { ($_ => 1) } map { keys %$_ } values %vm_to_serial_map;
 }
 
 my @serials_to_process = sort keys %target_serials;
@@ -363,10 +363,7 @@ sub _build_and_publish
     my $clock = 'host-local';
     if ($src_dir)
     {
-        # --- NMON Mode: Create filtered symlink view, then process it ---
-        my $view = File::Spec->catfile(tempdir(CLEANUP => 1), 'nmon_view');
-        create_nmon_view_directory($serial, $view, \%nmon_repo_inventory, \%target_vms, $filters_active);
-        $clock = process_nmon_source($view, $work);
+        $clock = process_nmon_source([ _selected_captures($serial, \%nmon_repo_inventory, \%target_vms, $filters_active) ], $work);
     }
     else
     {
@@ -678,17 +675,14 @@ sub _staged_by_other
     return $pool_files ? 'holds pool observations staged from InfluxDB' : undef;
 }
 
-sub create_nmon_view_directory
+# The captures of one system, by the filters of the run. Files the list of the repository names and that are gone are left out
+# and said. Sorted, though nothing depends on their order.
+sub _selected_captures
 {
-    my ($current_serial, $view_dir, $inventory_href, $target_vms_href, $is_filtered) = @_;
-
-    print "Creating filtered NMON view for system '$current_serial'...\n";
-    make_path($view_dir) or die "Error: Could not create NMON view directory '$view_dir': $!";
-
+    my ($current_serial, $inventory_href, $target_vms_href, $is_filtered) = @_;
     my ($start_epoch, $end_epoch) = get_time_filter_epochs();
-    my $links_created = 0;
-
-    foreach my $path (keys %$inventory_href)
+    my (@selected, @gone);
+    foreach my $path (sort keys %$inventory_href)
     {
         my $meta = $inventory_href->{$path};
         next if $meta->{serial} ne $current_serial;
@@ -697,12 +691,17 @@ sub create_nmon_view_directory
         # Apply time-based filtering on the file's modification time.
         if (defined $start_epoch && $meta->{mtime} < $start_epoch) { next; }
         if (defined $end_epoch && $meta->{mtime} > $end_epoch) { next; }
-
-        my $link_name = File::Spec->catfile($view_dir, basename($path));
-        symlink($path, $link_name) or warn "Warning: Could not create symlink for '$path': $!\n";
-        $links_created++;
+        push @{ (-e $path) ? \@selected : \@gone }, $path;
     }
-    print "Created $links_created symbolic links in the view directory.\n";
+    print STDERR "Warning: " . scalar(@gone) . " file(s) of the list in $REPO_SCAN_CACHE no longer exist (for example '" . _capture_name($gone[0]) . "').\n" if (@gone);
+    return @selected;
+}
+
+# A capture as messages name it: its path below the source directory.
+sub _capture_name
+{
+    my ($path) = @_;
+    return (defined $src_dir && index($path, "$src_dir/") == 0) ? substr($path, length($src_dir) + 1) : basename($path);
 }
 
 sub get_time_filter_epochs
@@ -780,31 +779,42 @@ sub get_metadata_from_nmon_header
 
 sub process_nmon_source
 {
-    my ($source_directory, $destination_dir) = @_;
+    my ($captures_aref, $destination_dir) = @_;
     my $temp_dir = tempdir(CLEANUP => 1);
     print "Using temporary directory for intermediate files: $temp_dir\n" if $verbose;
     my %config_events_by_vm;
     my %capture_coverage;    # LPAR => what its files hold (see _runq_coverage_warnings and _layout_warnings)
     my @temp_perf_files;
-    print "Sub-Phase A: Parsing NMON files from view directory...\n";
-    my @nmon_files;
-    find( sub {
-            return unless -f;
-            return unless /\.(nmon|nmon\.gz|nmon\.bz2|nmon\.bzip2)$/i;
-            push @nmon_files, $File::Find::name;
-        }, $source_directory );
-    die "No NMON file of this system is in the selected period.\n" unless (@nmon_files);
-    print "Found " . scalar(@nmon_files) . " NMON files to process.\n";
+    print "Sub-Phase A: Parsing NMON files...\n";
+    die "No NMON file of this system is in the selected period.\n" unless (@$captures_aref);
+    print "Found " . scalar(@$captures_aref) . " NMON files to process.\n";
+    my %files_of;
+    push @{ $files_of{ $nmon_repo_inventory{$_}{vm} } }, $_ foreach (@$captures_aref);
     my $file_counter = 0;
-    foreach my $file_path (sort @nmon_files)
+    my %overlap;             # LPAR => what _resolve_overlaps found
+    foreach my $vm (sort keys %files_of)
     {
-        $file_counter++;
-        print "  - Processing file $file_counter/" . scalar(@nmon_files) . ": " . basename($file_path) . "\n" if $verbose;
-        my $temp_perf_file = File::Spec->catfile($temp_dir, "perf_data_$file_counter.csv");
-        push @temp_perf_files, $temp_perf_file;
-        parse_nmon_file($file_path, $temp_perf_file, \%config_events_by_vm, \%capture_coverage);
+        my @captures;
+        foreach my $file_path (@{ $files_of{$vm} })
+        {
+            $file_counter++;
+            print "  - Processing file $file_counter/" . scalar(@$captures_aref) . ": " . _capture_name($file_path) . "\n" if $verbose;
+            my $capture = parse_nmon_file($file_path, File::Spec->catfile($temp_dir, "capture_$file_counter"));
+            push @captures, $capture if (defined $capture);
+        }
+        # In an order that the captures themselves give, whatever their names.
+        @captures = sort { $a->{start} <=> $b->{start} || $a->{end} <=> $b->{end} || $a->{digest} cmp $b->{digest} } @captures;
+        $overlap{$vm} = _resolve_overlaps(\@captures);
+        foreach my $capture (@captures)
+        {
+            my $temp_perf_file = "$capture->{file}.csv";
+            my $events = _finish_capture($capture, $temp_perf_file, ($capture_coverage{$vm} //= { files => 0, noColumn => 0, cpu => 0, missing => 0, noRecords => 0, noPhysC => 0, unknown => {} }));
+            push @temp_perf_files, $temp_perf_file if (-s $temp_perf_file);
+            push @{ $config_events_by_vm{$vm} }, @$events if (@$events);
+            unlink $capture->{file};
+        }
     }
-    print STDERR "$_\n" foreach (_layout_warnings(\%capture_coverage), _runq_coverage_warnings(\%capture_coverage));
+    print STDERR "$_\n" foreach (_layout_warnings(\%capture_coverage), _overlap_warnings(\%overlap), _runq_coverage_warnings(\%capture_coverage));
     my $clock = _clock_of_captures(\%capture_coverage);
     print "The captures were recorded in GMT (nmon -G): the staged times are UTC.\n" if ($clock eq 'UTC');
     print "Sub-Phase B: Sorting and creating performance data cache...\n";
@@ -969,14 +979,25 @@ sub _runq_coverage_warnings
     return @out;
 }
 
+# ==============================================================================
+# SUBROUTINE: parse_nmon_file
+# PURPOSE:    Reads one capture. Its readings go to $temp_file, one line each in the order of time:
+#               time,LPAR,PhysC,run queue;epoch;settings of the interval (@INTERVAL_SETTINGS, separated by |)
+#             Everything else is in the hash it returns:
+#               name, vm, file, clock (gmt or local, undef without intervals), start and end (epochs), interval (seconds),
+#               static (what the file states once), ranges (stretches of complete readings, [from, to]), dropped ({ epoch => 1 }:
+#               readings not to be used, see _resolve_overlaps), conflicts, setBack, digest (of all it holds, not of its name),
+#               lparRecords, noColumn, noPhysC.
+#             undef for a file that names no host.
+# ==============================================================================
 sub parse_nmon_file
 {
-    my ($file_path, $temp_perf_file, $config_events_href, $coverage_href) = @_;
+    my ($file_path, $temp_file) = @_;
     my $fh;
     # A file that cannot be read to its end fails the system: a cache without it would look complete. gzip ends with 2 for a
     # mere warning; bzip2 does so for a damaged file.
     my $packed = ($file_path =~ /\.nmon\.gz$/i) ? 'gzip' : ($file_path =~ /\.nmon\.(?:bz2|bzip2)$/i) ? 'bzcat' : '';
-    my $unreadable = "'" . basename($file_path) . "' cannot be read to its end. Repair it, or move it out of the source directory.\n";
+    my $unreadable = "'" . _capture_name($file_path) . "' cannot be read to its end. Repair it, or move it out of the source directory.\n";
     if ($packed)
     {
         open $fh, ($packed eq 'gzip' ? 'gzip -dc' : 'bzcat') . " < \Q$file_path\E |" or die $unreadable;
@@ -985,14 +1006,15 @@ sub parse_nmon_file
     {
         open $fh, '<:encoding(utf8)', $file_path or die $unreadable;
     }
-    open my $temp_fh, '>', $temp_perf_file or die "Error: Cannot write to temp file '$temp_perf_file': $!";
-    my ($current_vm, %zzzz_map, %file_static_config, %perf_buffer);
+    my ($current_vm, %file_static_config);
+    # Snapshots are kept by their place in the file, not by their time: a time can occur twice.
+    my (@snapshot, %snapshot_of);      # [ { ts, epoch, physc, runq, set => { setting => value } } ]; T number => the latest with it
     # Without a header, the first value of PROC and of LPAR is taken: the run queue and PhysC in every nmon layout for AIX
     # and Linux. The entitlement is the fifth value of LPAR on AIX only, so not in a file that says it is from Linux.
     my ($proc_header, $lpar_header) = (0, 0);
     my %proc_column = (runq => 2);
     my %lpar_column = (physc => 2, entitlement => 6);
-    my ($lpar_records, %bbbl_config, @entitlement_events, @interval_config, %logical_at) = (0);
+    my ($lpar_records, %bbbl_config) = (0);
     my %clock_said;      # see _recorded_in_gmt
     while (my $line = <$fh>)
     {
@@ -1005,7 +1027,22 @@ sub parse_nmon_file
         {
             $clock_said{ lc($1) } //= join(',', map { $_ // '' } @fields[2 .. max(2, $#fields)]);
         }
-        elsif ($key eq 'ZZZZ') { my ($t_num, $time, $date_str) = @fields[1..3]; $clock_said{first} //= $time; my $tp_date; eval { $tp_date = Time::Piece->strptime($date_str, "%d-%b-%Y"); }; if ($@ || !$tp_date) { eval { $tp_date = Time::Piece->strptime($date_str, "%d-%B-%Y"); }; } next if ($@ || !$tp_date); $zzzz_map{$t_num} = $tp_date->ymd . " " . $time; }
+        elsif ($key eq 'ZZZZ')
+        {
+            my ($t_num, $time, $date_str) = map { $_ // '' } @fields[1..3];
+            $clock_said{first} //= $time;
+            my $date;
+            foreach my $format ('%d-%b-%Y', '%d-%B-%Y')
+            {
+                $date //= eval { Time::Piece->strptime($date_str, $format)->ymd };
+            }
+            my ($h, $mi, $sec) = $time =~ /^\s*(\d{1,2}):(\d{1,2}):(\d{1,2})\s*$/;
+            next unless (defined $date && defined $sec);
+            my $ts = sprintf('%s %02d:%02d:%02d', $date, $h, $mi, $sec);
+            my $epoch = eval { _csv_epoch($ts) } // next;
+            push @snapshot, { ts => $ts, epoch => $epoch, set => {} };
+            $snapshot_of{$t_num} = $snapshot[-1];
+        }
         elsif ($key eq 'AAA' && $fields[1] eq 'OS')
         {
             $clock_said{linux} = 1 if (($fields[2] // '') =~ /^\s*Linux/i);
@@ -1025,30 +1062,16 @@ sub parse_nmon_file
             {
                 ($lpar_header, %lpar_column) = (1, %{ _columns_by_name(\@fields, \%NMON_LPAR_COLUMN) });
             }
-            elsif (defined $zzzz_map{$t_num} && defined $current_vm)
+            elsif (defined $snapshot_of{$t_num} && defined $current_vm)
             {
                 $lpar_records++;
-                my $ts = $zzzz_map{$t_num};
+                my $reading = $snapshot_of{$t_num};
                 my $physc_val = defined $lpar_column{physc} ? _measured_value($fields[ $lpar_column{physc} ]) : undef;
-                $perf_buffer{$ts}{physc} = $physc_val if (defined $physc_val);
-                my $epoch = Time::Piece->strptime($ts, "%Y-%m-%d %H:%M:%S")->epoch;
+                $reading->{physc} = $physc_val if (defined $physc_val);
                 foreach my $setting (grep { $_ ne 'physc' } keys %lpar_column)
                 {
                     my $value = _configured_value($setting, $fields[ $lpar_column{$setting} ]);
-                    next unless (defined $value);
-                    if ($setting eq 'logical_cpus')
-                    {
-                        $logical_at{$epoch} = $value;
-                    }
-                    elsif ($setting eq 'entitlement')
-                    {
-                        # Of every interval: the last one is also the end of the LPAR's last configuration state.
-                        push @entitlement_events, { ts => $epoch, key => 'entitlement', value => $value };
-                    }
-                    elsif ($setting ne 'pool_cpu' || $value > 0)
-                    {
-                        push @interval_config, { ts => $epoch, key => $setting, value => $value };
-                    }
+                    $reading->{set}{$setting} = $value if (defined $value && ($setting ne 'pool_cpu' || $value > 0));
                 }
             }
         }
@@ -1060,10 +1083,10 @@ sub parse_nmon_file
             {
                 ($proc_header, %proc_column) = (1, %{ _columns_by_name(\@fields, \%NMON_PROC_COLUMN) });
             }
-            elsif (defined $zzzz_map{$t_num} && defined $current_vm && defined $proc_column{runq})
+            elsif (defined $snapshot_of{$t_num} && defined $current_vm && defined $proc_column{runq})
             {
                 my $runq_val = _measured_value($fields[ $proc_column{runq} ]);
-                $perf_buffer{ $zzzz_map{$t_num} }{runq} = $runq_val if (defined $runq_val);
+                $snapshot_of{$t_num}{runq} = $runq_val if (defined $runq_val);
             }
         }
     }
@@ -1071,56 +1094,345 @@ sub parse_nmon_file
     {
         die $unreadable unless ($packed eq 'gzip' && $? == (2 << 8));
     }
-    foreach my $ts (sort keys %perf_buffer) { my $physc = $perf_buffer{$ts}{physc} // ''; my $runq  = $perf_buffer{$ts}{runq} // ''; if ($physc ne '' || $runq ne '') { print {$temp_fh} "$ts,$current_vm,$physc,$runq\n"; } }
-    close $temp_fh or die "Could not write to '$temp_perf_file': $!\n";
-    if (defined $current_vm)
+    return undef unless (defined $current_vm);
+
+    my %capture = (name => _capture_name($file_path), vm => $current_vm, file => $temp_file, dropped => {}, conflicts => 0, lparRecords => $lpar_records,
+                   noColumn => ($proc_header && !defined $proc_column{runq}) ? 1 : 0, noPhysC => ($lpar_records && !defined $lpar_column{physc}) ? 1 : 0);
+    $capture{clock} = _recorded_in_gmt(\%clock_said, $capture{name}) ? 'gmt' : 'local' if (@snapshot);
+    $capture{static} = \%file_static_config;
+    $capture{stated} = \%bbbl_config;
+    ($capture{start}, $capture{end}) = @snapshot ? (min(map { $_->{epoch} } @snapshot), max(map { $_->{epoch} } @snapshot)) : (0, 0);
+
+    my @reading = grep { defined $_->{physc} || defined $_->{runq} || %{ $_->{set} } } @snapshot;
+    _withhold_repeated_hour(\%capture, \@reading);
+    @reading = _one_reading_per_time(\%capture, \@reading);
+
+    # The interval it was recorded at: as it says, or as its readings are apart.
+    my @apart = sort { $a <=> $b } map { $reading[$_]{epoch} - $reading[ $_ - 1 ]{epoch} } (1 .. $#reading);
+    $capture{interval} = (($clock_said{interval} // '') =~ /^\s*(\d+)\s*$/ && $1 > 0) ? $1 + 0 : @apart ? $apart[ int(@apart / 2) ] : 0;
+    foreach my $r (grep { defined $_->{physc} && defined $_->{runq} } @reading)
     {
-        my $seen = $coverage_href->{$current_vm} //= { files => 0, noColumn => 0, cpu => 0, missing => 0, noRecords => 0, noPhysC => 0, unknown => {} };
-        $seen->{files}++;
-        push @{ $seen->{clock}{ _recorded_in_gmt(\%clock_said, basename($file_path)) ? 'gmt' : 'local' } }, basename($file_path) if (%zzzz_map);
-        $seen->{noColumn}++ if ($proc_header && !defined $proc_column{runq});
-        $seen->{noRecords}++ if (%zzzz_map && !$lpar_records);
-        $seen->{noPhysC}++ if ($lpar_records && !defined $lpar_column{physc});
-        foreach my $sample (grep { defined $_->{physc} } values %perf_buffer)
+        my $range = $capture{ranges} && $capture{ranges}[-1];
+        if ($range && $r->{epoch} - $range->[1] <= 2 * max($capture{interval}, 1))
         {
+            $range->[1] = $r->{epoch};
+        }
+        else
+        {
+            push @{ $capture{ranges} }, [ $r->{epoch}, $r->{epoch} ];
+        }
+    }
+
+    require Digest::SHA;
+    my $sha = Digest::SHA->new(256);
+    $sha->add(JSON->new->canonical->encode({ static => \%file_static_config, stated => \%bbbl_config, map { ($_ => $capture{$_}) } qw(vm clock start end interval lparRecords noColumn noPhysC conflicts setBack) }));
+    open my $temp_fh, '>', $temp_file or die "Error: Cannot write to temp file '$temp_file': $!";
+    foreach my $r (@reading)
+    {
+        my $line = join(',', $r->{ts}, $current_vm, $r->{physc} // '', $r->{runq} // '') . ";$r->{epoch};" . join('|', map { $r->{set}{$_} // '' } @INTERVAL_SETTINGS) . "\n";
+        $sha->add($line);
+        print {$temp_fh} $line or die "Could not write to '$temp_file': $!\n";
+    }
+    close $temp_fh or die "Could not write to '$temp_file': $!\n";
+    $capture{digest} = $sha->hexdigest;
+    return \%capture;
+}
+
+# ==============================================================================
+# Readings of the same time
+# ==============================================================================
+# A reading must count once: percentiles, averages, coverage and history give every row the same weight. Within the captures of
+# an LPAR a time can occur twice because a file was copied, because recordings overlap, or because the local clock was set back.
+#   - The same readings count once.
+#   - Different readings for the same time and the same sampling interval are a conflict. Nothing says which one holds, so
+#     neither is used, whatever the order of the files.
+#   - Where recordings cover the same stretch at other moments or at another interval, one of them is used for it: the one with
+#     the interval this LPAR is mostly recorded at, then the one that started first.
+#   - A PhysC of one capture is not put together with a run queue of another: that they have the same time does not show that
+#     they describe the same interval.
+# The settings of a reading that is not used are not used either.
+
+# Whether reading $a holds no more than reading $b and agrees with it: they share a measurement, and nothing they share differs.
+sub _is_contained
+{
+    my ($a, $b) = @_;
+    my $shared = 0;
+    foreach my $what (qw(physc runq))
+    {
+        next unless (defined $a->{$what});
+        return 0 unless (defined $b->{$what} && $a->{$what} == $b->{$what});
+        $shared++;
+    }
+    foreach my $setting (keys %{ $a->{set} })
+    {
+        return 0 if (defined $b->{set}{$setting} && $a->{set}{$setting} != $b->{set}{$setting});
+    }
+    return $shared ? 1 : (defined $b->{physc} || defined $b->{runq}) ? 0 : 1;
+}
+
+# The reading that holds what all of these hold, or undef where they are in conflict.
+sub _common_reading
+{
+    my @readings = @_;
+    my $size = sub { my ($r) = @_; return 100 * (grep { defined $r->{$_} } qw(physc runq)) + keys %{ $r->{set} } };
+    my ($full) = sort { $size->($b) <=> $size->($a) } @readings;
+    return (grep { !_is_contained($_, $full) } @readings) ? undef : $full;
+}
+
+# The readings of one capture in the order of time, one per time.
+sub _one_reading_per_time
+{
+    my ($capture, $readings_aref) = @_;
+    my %at;
+    push @{ $at{ $_->{epoch} } }, $_ foreach (@$readings_aref);
+    my @out;
+    foreach my $epoch (sort { $a <=> $b } keys %at)
+    {
+        my $reading = (@{ $at{$epoch} } == 1) ? $at{$epoch}[0] : _common_reading(@{ $at{$epoch} });
+        if (defined $reading)
+        {
+            $capture->{repeated} += $#{ $at{$epoch} };
+            push @out, $reading;
+        }
+        else
+        {
+            $capture->{conflicts}++;
+        }
+    }
+    return @out;
+}
+
+# A local clock set back during a recording, as at the end of daylight saving time: the times between the two settings occur
+# twice, and local times do not say which is which. Both passes are withheld.
+sub _withhold_repeated_hour
+{
+    my ($capture, $readings_aref) = @_;
+    my @spans;
+    foreach my $i (1 .. $#$readings_aref)
+    {
+        my $back = $readings_aref->[ $i - 1 ]{epoch} - $readings_aref->[$i]{epoch};
+        push @spans, [ $readings_aref->[$i]{epoch}, $readings_aref->[ $i - 1 ]{epoch}, $readings_aref->[$i]{ts}, $readings_aref->[ $i - 1 ]{ts} ] if ($back >= 1500 && $back <= 7500);
+    }
+    return unless (@spans);
+    my @kept = grep { my $r = $_; !grep { $r->{epoch} >= $_->[0] && $r->{epoch} <= $_->[1] } @spans } @$readings_aref;
+    $capture->{setBack} = [ map { { from => $_->[2], to => $_->[3] } } @spans ];
+    $capture->{withheld} = @$readings_aref - @kept;
+    @$readings_aref = @kept;
+    return;
+}
+
+# Decides which readings of the captures of one LPAR are used where captures cover the same time. In: the captures in the order
+# of their start. Marks the others in { dropped }. RETURNS: { copies, repeated, superseded, conflicts, names => { name => 1 } of
+# captures in conflict, first (time of the first conflict), setBack => [ { name, from, to, count } ] }.
+sub _resolve_overlaps
+{
+    my ($captures_aref) = @_;
+    my %found = (copies => 0, repeated => 0, superseded => 0, conflicts => 0, names => {}, setBack => []);
+    my (%seen, @captures);
+    foreach my $c (@$captures_aref)
+    {
+        if ($seen{ $c->{digest} })
+        {
+            $c->{copy} = 1;
+            $found{copies}++;
+            next;
+        }
+        $seen{ $c->{digest} } = 1;
+        $found{repeated} += $c->{repeated} // 0;
+        if ($c->{conflicts})
+        {
+            $found{conflicts} += $c->{conflicts};
+            $found{names}{ $c->{name} } = 1;
+        }
+        push @{ $found{setBack} }, map { { name => $c->{name}, count => $c->{withheld}, %$_ } } @{ $c->{setBack} // [] };
+        push @captures, $c if (-s $c->{file});
+    }
+
+    # The interval this LPAR is mostly recorded at: the shortest one with at least half the recorded time of any other.
+    my %time_at;
+    $time_at{ $_->{interval} } += $_->{end} - $_->{start} foreach (@captures);
+    my $most = max(0, values %time_at);
+    my ($usual) = sort { $a <=> $b } grep { $time_at{$_} >= $most / 2 } keys %time_at;
+
+    my @group;
+    foreach my $c (@captures, undef)
+    {
+        if (defined $c && (!@group || $c->{start} <= max(map { $_->{end} } @group)))
+        {
+            push @group, $c;
+            next;
+        }
+        _resolve_group([ sort { ($b->{interval} == $usual) <=> ($a->{interval} == $usual) || $a->{interval} <=> $b->{interval} } @group ], \%found) if (@group > 1);
+        @group = defined $c ? ($c) : ();
+    }
+    return \%found;
+}
+
+# The same for captures that follow each other in time without a break, the one to be preferred first. Only the readings within
+# another capture of the group are held in memory.
+sub _resolve_group
+{
+    my ($group_aref, $found_href) = @_;
+    my %at;      # epoch => { place of the capture in the group => its reading }
+    foreach my $n (0 .. $#$group_aref)
+    {
+        my $c = $group_aref->[$n];
+        my @shared = grep { $_->[0] <= $_->[1] } map { [ max($c->{start}, $_->{start}), min($c->{end}, $_->{end}) ] } grep { $_ != $c } @$group_aref;
+        _each_reading($c, sub
+        {
+            my ($r) = @_;
+            $at{ $r->{epoch} }{$n} = $r if (grep { $_->[0] <= $r->{epoch} && $r->{epoch} <= $_->[1] } @shared);
+        });
+    }
+    foreach my $epoch (sort { $a <=> $b } keys %at)
+    {
+        my $held = $at{$epoch};
+        my @n = sort { $a <=> $b } keys %$held;
+        my @same = grep { $group_aref->[$_]{interval} == $group_aref->[ $n[0] ]{interval} } @n;
+        my @other = grep { $group_aref->[$_]{interval} != $group_aref->[ $n[0] ]{interval} } @n;
+        if (@same > 1)
+        {
+            my $reading = _common_reading(map { $held->{$_} } @same);
+            if (!defined $reading)
+            {
+                $found_href->{conflicts}++;
+                $found_href->{first} = $held->{ $same[0] }{ts} if (!defined $found_href->{first} || $held->{ $same[0] }{ts} lt $found_href->{first});
+                $found_href->{names}{ $group_aref->[$_]{name} } = 1 foreach (@same);
+                $group_aref->[$_]{dropped}{$epoch} = 1 foreach (@n);
+                next;
+            }
+            my ($keep) = grep { $held->{$_} == $reading } @same;
+            $group_aref->[$_]{dropped}{$epoch} = 1 foreach (grep { $_ != $keep } @same);
+            $found_href->{repeated} += $#same;
+        }
+        $group_aref->[$_]{dropped}{$epoch} = 1 foreach (@other);
+        $found_href->{superseded} += @other;
+        next if (@n > 1);
+        # A moment of its own, within a stretch of a capture that is preferred to this one.
+        if (grep { my $p = $_; grep { $_->[0] <= $epoch && $epoch <= $_->[1] } @{ $group_aref->[$p]{ranges} // [] } } (0 .. $n[0] - 1))
+        {
+            $group_aref->[ $n[0] ]{dropped}{$epoch} = 1;
+            $found_href->{superseded}++;
+        }
+    }
+    return;
+}
+
+# Calls $do with every reading of a capture, as parse_nmon_file wrote it.
+sub _each_reading
+{
+    my ($capture, $do) = @_;
+    open my $fh, '<', $capture->{file} or die "Could not read '$capture->{file}': $!\n";
+    while (my $line = <$fh>)
+    {
+        chomp $line;
+        my ($row, $epoch, $settings) = split /;/, $line, 3;
+        my ($ts, undef, $physc, $runq) = split /,/, $row, -1;
+        my @value = split /\|/, $settings, -1;
+        $do->({ row => $row, ts => $ts, epoch => $epoch, (length $physc ? (physc => $physc) : ()), (length $runq ? (runq => $runq) : ()),
+                set => { map { (length $value[$_] ? ($INTERVAL_SETTINGS[$_] => $value[$_]) : ()) } (0 .. $#INTERVAL_SETTINGS) } });
+    }
+    close $fh;
+    return;
+}
+
+# Writes the readings of a capture that are used, and counts them in the coverage of its LPAR. RETURNS: its configuration events.
+sub _finish_capture
+{
+    my ($capture, $temp_perf_file, $seen) = @_;
+    push @{ $seen->{clock}{ $capture->{clock} } }, $capture->{name} if (defined $capture->{clock});
+    return [] if ($capture->{copy});
+    $seen->{files}++;
+    $seen->{noColumn}  += $capture->{noColumn};
+    $seen->{noPhysC}   += $capture->{noPhysC};
+    $seen->{noRecords}++ if (defined $capture->{clock} && !$capture->{lparRecords});
+
+    open my $out, '>', $temp_perf_file or die "Error: Cannot write to temp file '$temp_perf_file': $!";
+    # Settings are kept where they change; of the entitlement the last reading as well, which is also the end of the last state.
+    my (@entitlement, @interval, %value, $last_entitlement, $last_physc, $threads);
+    my ($total, $used, $first_used, $first_dropped) = (0, 0);
+    _each_reading($capture, sub
+    {
+        my ($r) = @_;
+        $first_dropped = $capture->{dropped}{ $r->{epoch} } ? 1 : 0 unless ($total++);
+        return if ($capture->{dropped}{ $r->{epoch} });
+        $used++;
+        $first_used //= $r->{epoch};
+        if (defined $r->{physc} || defined $r->{runq})
+        {
+            print {$out} "$r->{row}\n" or die "Could not write to '$temp_perf_file': $!\n";
+        }
+        if (defined $r->{physc})
+        {
+            $last_physc = $r->{epoch};
             $seen->{cpu}++;
-            $seen->{missing}++ unless (defined $sample->{runq});
+            $seen->{missing}++ unless (defined $r->{runq});
         }
-    }
-    if (defined $current_vm && %file_static_config && %zzzz_map)
+        my $set = $r->{set};
+        $threads //= $set->{logical_cpus} / $set->{virtual_cpus} if ($set->{logical_cpus} && $set->{virtual_cpus});
+        foreach my $setting (grep { $_ ne 'logical_cpus' } keys %$set)
+        {
+            my $event = { ts => $r->{epoch}, key => $setting, value => ($setting eq 'pool_id') ? $set->{$setting} : $set->{$setting} + 0 };
+            $last_entitlement = $event if ($setting eq 'entitlement');
+            next if (defined $value{$setting} && $value{$setting} eq $set->{$setting});
+            $value{$setting} = $set->{$setting};
+            push @{ ($setting eq 'entitlement') ? \@entitlement : \@interval }, $event;
+        }
+    });
+    close $out or die "Could not write to '$temp_perf_file': $!\n";
+    return [] unless (%{ $capture->{static} } && defined $capture->{clock} && ($used || !$total));
+
+    push @entitlement, $last_entitlement if (@entitlement && $last_entitlement->{ts} != $entitlement[-1]{ts});
+    # What the file states once. Its entitlement counts only where no interval has one.
+    my %static = (%{ $capture->{stated} }, %{ $capture->{static} });
+    delete $static{entitlement} if (@entitlement);
+    # Without a stated SMT mode: logical processors are virtual processors times SMT threads.
+    $static{smt} = $threads if (!defined $static{smt} && defined $threads && grep { $_ == $threads } (1, 2, 4, 8));
+    my @events = (@entitlement, _configuration_events(\%static, \@interval, ($first_dropped ? $first_used : $capture->{start})));
+    # Without an entitlement in the intervals nothing else marks how long the configuration was seen.
+    push @events, { ts => $last_physc, key => 'serial_number', value => $static{serial_number} } if (!@entitlement && defined $last_physc && defined $static{serial_number});
+    if ($capture->{lparRecords})
     {
-        my ($file_start_ts) = sort { $a <=> $b } map { Time::Piece->strptime($_, "%Y-%m-%d %H:%M:%S")->epoch } values %zzzz_map;
-        # What the file states once. Its entitlement counts only where no interval has one.
-        my $entitlement = delete $bbbl_config{entitlement};
-        $bbbl_config{entitlement} = $entitlement if (defined $entitlement && !@entitlement_events);
-        %file_static_config = (%bbbl_config, %file_static_config);
-        # Without a stated SMT mode: logical processors are virtual processors times SMT threads.
-        my ($first) = grep { $_->{key} eq 'virtual_cpus' && $logical_at{ $_->{ts} } } @interval_config;
-        if (!defined $file_static_config{smt} && $first)
+        my %known = map { ($_->{key} => 1) } @events;
+        $seen->{unknown}{$_}++ foreach (grep { !$known{$_} } qw(entitlement virtual_cpus smt capped pool_cpu));
+    }
+    return \@events;
+}
+
+# What the planner has to know about captures that cover the same time, from _resolve_overlaps by LPAR. What was merely counted
+# once is said for all LPARs together; what was withheld, by LPAR.
+sub _overlap_warnings
+{
+    my ($overlap_href) = @_;
+    my (%sum, @concerned, @out);
+    foreach my $vm (sort keys %$overlap_href)
+    {
+        my $o = $overlap_href->{$vm};
+        $sum{$_} += $o->{$_} foreach (qw(copies repeated superseded));
+        push @concerned, $vm if ($o->{copies} || $o->{repeated} || $o->{superseded});
+        foreach my $b (@{ $o->{setBack} })
         {
-            my $threads = $logical_at{ $first->{ts} } / $first->{value};
-            $file_static_config{smt} = $threads if (grep { $_ == $threads } (1, 2, 4, 8));
+            push @out, sprintf("Warning: %s: the clock of '%s' was set back during the recording, so that the times from %s to %s occur twice. Its %d readings of those times are withheld: local times do not tell the two apart. nfit sees a gap there. Recordings in GMT (nmon -G) do not have this.",
+                $vm, $b->{name}, $b->{from}, $b->{to}, $b->{count});
         }
-        my @events = (@entitlement_events, _configuration_events(\%file_static_config, \@interval_config, $file_start_ts));
-        # Without an entitlement in the intervals nothing else marks how long the configuration was seen.
-        my ($last) = @entitlement_events ? () : sort { $b cmp $a } grep { defined $perf_buffer{$_}{physc} } keys %perf_buffer;
-        push @events, { ts => Time::Piece->strptime($last, "%Y-%m-%d %H:%M:%S")->epoch, key => 'serial_number', value => $file_static_config{serial_number} }
-            if (defined $last && defined $file_static_config{serial_number});
-        push @{ $config_events_href->{$current_vm} }, @events;
-        if ($lpar_records)
+        if ($o->{conflicts})
         {
-            my %known = map { ($_->{key} => 1) } @events;
-            $coverage_href->{$current_vm}{unknown}{$_}++ foreach (grep { !$known{$_} } qw(entitlement virtual_cpus smt capped pool_cpu));
+            my @names = sort keys %{ $o->{names} };
+            push @out, sprintf('Warning: %s: captures disagree about %d interval(s)%s (%s). No reading is taken for them: nfit sees a gap there. Remove the capture that does not hold, and stage again.',
+                $vm, $o->{conflicts}, (defined $o->{first} ? ", the first at $o->{first}" : ''), _some_names(@names));
         }
     }
+    unshift @out, sprintf('Warning: captures of %d LPAR(s) cover the same time (%s). %d capture(s) are copies and were read once; %d interval(s) with the same readings count once; %d interval(s) were left out because another capture covers their time.',
+        scalar(@concerned), _some_names(@concerned), @sum{qw(copies repeated superseded)}) if (@concerned);
+    return @out;
 }
 
 sub create_sorted_performance_cache
 {
     my ($temp_files_aref, $output_file) = @_;
-    return unless @$temp_files_aref;
-    my $sort_command = "sort -t, -k1,1 " . join(" ", @$temp_files_aref);
-    open my $sort_pipe, "-|", $sort_command or die "Error: Could not execute sort command: $!";
+    die "The input holds no CPU consumption (PhysC) for any LPAR.\n" unless (@$temp_files_aref);
+    local $ENV{LC_ALL} = 'C';      # the same order everywhere
+    open my $sort_pipe, '-|', 'sort', '-t,', '-k1,1', @$temp_files_aref or die "Error: Could not execute sort command: $!";
     open my $out_fh, '>', $output_file or die "Error: Could not write to data cache '$output_file': $!";
     print {$out_fh} "Timestamp,VMName,PhysC,RunQ\n";
     while (my $line = <$sort_pipe>)
