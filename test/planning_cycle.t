@@ -26,7 +26,7 @@ open my $fh, '<', $SRC or die "cannot read $SRC: $!\n";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT; use JSON; use File::Spec; our \$POOL_OBSERVATIONS_FILE = '.nfit.cache.pool.observations.csv.gz';\n";
-foreach my $name (qw(_resolved_options _option_differences _cycle_context_differences _capture_identity _cycle_canonical))
+foreach my $name (qw(_resolved_options _option_differences _cycle_context_differences _pool_evidence_mismatch _capture_identity _cycle_canonical))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n";
@@ -86,5 +86,7 @@ is(UUT::_capture_identity($cache)->{kind}, 'size and time (weaker)', 'pool obser
 $put->('.nfit.cache.manifest', "data_revision: sha256:aa\nstates_revision: sha256:bb\npool_revision: sha256:cc\n");
 is_deeply([ UUT::_capture_identity($cache)->{kind}, UUT::_capture_identity($cache)->{pool}{revision} ], [ 'content hash', 'sha256:cc' ],
           'the pool observations are part of the identity');
+$put->('.nfit.cache.manifest', "staged_by: nfit-stage-nmon v10.26.355.0\npool_revision: sha256:cc\n");
+is(UUT::_capture_identity($cache)->{pool}, 'absent', 'pool observations beside NMON data are not used and no part of it');
 
 done_testing();
