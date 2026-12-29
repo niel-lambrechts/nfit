@@ -632,6 +632,7 @@ class HistoryRemeasureTests(unittest.TestCase):
         self.rejected(site, 'words that belong to no option: 2026-03', '--remeasure-history', FEB, '2026-03')
         self.rejected(site, '--remeasure-history was given more than once, with different values', *repair, '--remeasure-history', '2026-03')
         self.rejected(site, '--nmondir was given more than once, with different values', *repair, '--nmondir', 'stage')
+        self.rejected(site, '--reset-seasonal-cache is not implemented: nothing was removed', '--reset-seasonal-cache')
 
 
 if __name__ == '__main__':
