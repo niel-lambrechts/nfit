@@ -8,11 +8,18 @@
 #                 bounds without both dates. The status is not zero and no file is
 #                 added, removed or changed: staged data, results cache, history,
 #                 reports and planning cycle;
-#              2. the valid forms beside them are accepted.
+#              2. the valid forms beside them are accepted;
+#              3. nfit --nmondir with the staging directory of one managed system
+#                 and --mgsys with the name of another. The staging root, the
+#                 directory of the named system, also with a final slash or by a
+#                 link, and the directory alone are accepted;
+#              4. the help of nfit names every option it reads and no other.
 # USAGE    : python3 test/engine_requests_test.py
 # ==============================================================================
 import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -121,6 +128,39 @@ class EngineRequestsTests(unittest.TestCase):
             with self.subTest(program='nfit-profile', request=request):
                 r = self.command('./nfit-profile', '--mgsys', SYSTEM, *request)
                 self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+
+    def test_another_managed_system_than_the_one_named(self):
+        stage = self.dir / 'stage'
+        for directory, words in ((f'stage/{SYSTEM}', f'staging directory of {SYSTEM}'), (f'stage/{SYSTEM}/', f'staging directory of {SYSTEM}'),
+                                 (str(stage / SYSTEM), f'staging directory of {SYSTEM}'), ('stage', 'does not hold it')):
+            with self.subTest(directory=directory):
+                self.refused(lambda: self.engine('--decay-over-states', system=('--nmondir', directory, '--mgsys', 'OTHER01')), words)
+        self.refused(lambda: self.engine(system=('--nmondir', f'stage/{SYSTEM}', '--mgsys', f'{SYSTEM},OTHER01')), f'staging directory of {SYSTEM}')
+        self.refused(lambda: self.engine(system=('--mgsys', 'OTHER01')), 'Could not find a valid cache directory')
+
+    def test_the_named_managed_system(self):
+        link = self.dir / 'current'
+        link.symlink_to(Path('stage') / SYSTEM)
+        control = json.loads(self.engine().stdout)
+        for system in (('--nmondir', 'stage', '--mgsys', SYSTEM), ('--nmondir', f'stage/{SYSTEM}', '--mgsys', SYSTEM), ('--nmondir', f'stage/{SYSTEM}/', '--mgsys', SYSTEM),
+                       ('--nmondir', 'current', '--mgsys', SYSTEM), ('--nmondir', f'stage/{SYSTEM}'), ('--nmondir', 'current')):
+            with self.subTest(system=system):
+                r = self.engine(system=system)
+                self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+                self.assertEqual(json.loads(r.stdout), control)
+
+    def test_the_help_and_the_parser_agree(self):
+        source = (self.dir / 'nfit').read_text()
+        block = re.search(r'^GetOptions\((.*?)^\) or die', source, re.M | re.S).group(1)
+        read = [spec.split('|') for spec in re.findall(r"^\s*'([a-z][\w|-]*)[=:!]?[a-z]*'\s*=>", block, re.M)]
+        self.assertGreater(len(read), 45)
+        r = self.command('./nfit', '--help')
+        self.assertEqual(r.returncode, 0)
+        said = set(re.findall(r'(?<![\w(-])--?([a-z][a-z-]*[a-z]|[a-z](?![\w-]))', r.stderr))
+        self.assertEqual([names for names in read if not said & set(names)], [], 'read, not in the help')
+        self.assertEqual(sorted(said - {name for names in read for name in names}), [], 'in the help, not read')
+        self.assertIn('--profile-label <name>', r.stderr)
+        self.assertNotEqual(self.command('./nfit').returncode, 0)
 
 
 if __name__ == '__main__':
