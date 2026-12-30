@@ -13,6 +13,7 @@
 #            - 0 is a name, and never stands for an option that was not given;
 #            - a replacement holds every LPAR that was asked for: it is refused if
 #              one of them has no recording in the time window, on any system;
+#            - an LPAR whose recordings hold no readings keeps the cache;
 #            - --startd and --endd take whole days of the host the program runs on.
 # USAGE    : python3 test/stage_nmon_selection_test.py
 # ==============================================================================
@@ -236,6 +237,38 @@ class PeriodTests(SelectionCase):
             self.modified('app2.nmon', time.time() - 86400 + 3)
             self.good('--cleanup', '--vms', 'app1,app2', '--days', '1')
         self.assertEqual(self.staged_lpars()['DEMO001'], ['app1', 'app2'])
+
+
+class ReadingTests(SelectionCase):
+
+    def test_a_recording_without_readings(self):
+        """It names its LPAR and stages nothing of it."""
+        self.names('app1\napp2\n')
+        self.good()
+        before = self.rows()
+        self.write(recording('app2', 1, readings=0), 'app2.nmon')
+        self.write(recording('app3', 2, 'DEMO002'), 'app3.nmon')
+        for flags in (('--vms', 'app1,app2,app3'), ('--vm-list', 'hosts', '--vms', 'app3')):
+            r = self.stage('--cleanup', *flags)                                         # known only once it is read: the other system is staged
+            self.assertEqual((r.returncode, self.rows(), sorted(self.rows('DEMO002'))), (1, before, [('app3', 2)]), r.stderr)
+            self.assertIn('Error: DEMO001 was not staged: The selected recordings hold no readings of these LPARs: app2. The new cache would be without them.\n       Its cache is as it was.', r.stderr)
+        said = 'Warning: The selected recordings hold no readings of these LPARs, and they are left out: app2.'
+        self.assertIn(said, self.good('--stagedir', 'fresh', '--vms', 'app1,app2').stderr)
+        for flags in (('--mgsys', 'DEMO001'), ()):
+            self.assertIn(said, self.good('--cleanup', *flags).stderr)
+            self.assertEqual(self.staged_lpars(), {'DEMO001': ['app1'], 'DEMO002': ['app3']})
+        self.write(recording('app2', 3), 'more.nmon')                                   # another recording has readings
+        self.assertEqual(self.good('--cleanup', '--vms', 'app1,app2').stderr, '')
+        self.assertEqual(sorted(self.rows()), [('app1', 1), ('app2', 3)])
+
+    def test_a_dedicated_lpar_stays_in_the_cache(self):
+        """nmon writes no LPAR records for it. Its run queue is staged, as before."""
+        text = '\n'.join(line for line in recording('app2', 1).splitlines() if not line.startswith('LPAR,')) + '\n'
+        self.write(text, 'app2.nmon')
+        self.good()
+        r = self.good('--cleanup', '--vms', 'app1,app2')
+        self.assertEqual(sorted(self.rows()), [('app1', 1), ('app2', 1)])
+        self.assertIn('Warning: app2: 1 of 1 files have no LPAR records', r.stderr)
 
 
 class DayTests(DiscoveryCase):
