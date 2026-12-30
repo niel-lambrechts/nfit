@@ -99,6 +99,14 @@ class RequestTests(StagerCase):
         with mock.patch.object(self.st, 'publish_generation', side_effect=self.st.PublicationError('refused here')):
             self.stager(f'--mgsys S1,MISSING {FULL}', 4)
 
+    def test_the_length_of_a_cache(self):
+        self.fake.points += self.points('vmA', hours=72)
+        run = '--mgsys S1 --startd 2026-10-01 --endd 2026-10-04 --max-cache-days'
+        _, err = self.stager(f'{run} 2')
+        self.assertIn('WARNING: Cache span for S1 is now 3 days, exceeding --max-cache-days=2.', err)
+        for days in (3, 0):
+            self.assertNotIn('Cache span', self.stager(f'{run} {days}')[1])
+
     def test_cache_info_lists_every_cache(self):
         self.stager(f'--mgsys S1,S2 {FULL}')
         out, _ = self.stager('--mgsys S1 --show-cache-info')
