@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# NAME     : test/stage_nmon_selection_test.py
+# PURPOSE  : Which systems and LPARs a command of nfit-stage-nmon stages (30
+#            December 2026), through the complete program, on synthetic captures.
+#            - a command that does not say one thing is refused before anything is
+#              written: systems together with LPARs, words that belong to no
+#              option, malformed lists, options without a value, a choice given
+#              twice, a time window that is none;
+#            - systems alone, LPARs alone and both sources of LPAR names together
+#              stage what they name, on a first run and with --cleanup;
+#            - an LPAR in no recording is said, and stops a replacement.
+# USAGE    : python3 test/stage_nmon_selection_test.py
+# ==============================================================================
+import os
+import shutil
+import unittest
+
+from stage_nmon_discovery_test import DiscoveryCase, recording
+
+BOTH = '--mgsys cannot be used with --vms or --vm-list: choose whole managed systems or single LPARs.'
+LIST = 'is not a list of names: write them with commas, without spaces and without empty places (NAME1,NAME2).'
+STRAY = "These words belong to no option: 'DEMO002'. A list is written with commas and no spaces (DEMO001,DEMO002)."
+
+
+class SelectionTests(DiscoveryCase):
+
+    def setUp(self):
+        super().setUp()
+        for host, serial in (('app1', 'DEMO001'), ('app2', 'DEMO001'), ('app3', 'DEMO002')):
+            self.write(recording(host, 1, serial), f'{host}.nmon')
+        self.names('app1\n')
+
+    def names(self, text):
+        with open(os.path.join(self.dir, 'hosts'), 'w') as fh:
+            fh.write(text)
+
+    def staged_lpars(self):
+        root = os.path.join(self.dir, 'stage')
+        return {name: sorted(vm for vm, _ in self.rows(name)) for name in sorted(os.listdir(root)) if name.startswith('DEMO')}
+
+    def test_commands_that_do_not_say_one_thing(self):
+        cases = [
+            (('--mgsys', 'DEMO001', '--vms', 'app3'), BOTH), (('--serial', 'DEMO001', '--vm-list', 'hosts'), BOTH), (('--host', 'DEMO001', '-l', 'hosts'), BOTH),
+            (('--mgsys', 'DEMO001', '--vms', 'app1'), BOTH),
+            (('--mgsys', 'DEMO001,', 'DEMO002'), STRAY), (('--system', 'DEMO001', 'DEMO002'), STRAY), (('--vms', 'app1', '--', 'DEMO002'), STRAY), (('DEMO002',), STRAY),
+            (('--mgsys', 'DEMO001,DEMO001', '--host', 'DEMO002'), "--mgsys was given more than once, with different values: 'DEMO001,DEMO001' and 'DEMO002'."),
+            (('--vms', 'app1', '--vms', 'app2'), "--vms was given more than once, with different values: 'app1' and 'app2'."),
+            (('--vm-list', 'hosts', '-l', 'more'), "--vm-list was given more than once, with different values: 'hosts' and 'more'."),
+            (('--srcdir', 'other'), "--srcdir was given more than once, with different values: 'demo' and 'other'."),
+            (('--days', '9', '--days', '90'), "--days was given more than once, with different values: '9' and '90'."),
+            (('--days', '0'), '--days must be 1 or more.'), (('--days', '-7'), '--days must be 1 or more.'),
+            (('--startd', '2026-02-31'), "--startd '2026-02-31' is not a date (YYYY-MM-DD)."), (('--end-date', '2026-02-01T10:00'), "--endd '2026-02-01T10:00' is not a date (YYYY-MM-DD)."),
+            (('--startd', 'yesterday'), "--startd 'yesterday' is not a date (YYYY-MM-DD)."),
+            (('--startd', '2026-06-02', '--endd', '2026-06-01'), "--startd '2026-06-02' is after --endd '2026-06-01'.")]
+        cases += [((option, value), LIST) for option in ('--mgsys', '--host', '--vms') for value in ('A,', ',A', 'A,,B', 'A, B', ' A', 'A B')]
+        cases += [((option, value), 'was given without a value.') for option in ('--mgsys', '--vms', '--vm-list', '--startd', '--endd', '--stagedir') for value in ('', ' ')]
+        for fresh in (True, False):
+            before = self.cache()
+            for flags, said in cases:
+                for more in ((), ('--cleanup',)):
+                    with self.subTest(flags=flags, more=more, fresh=fresh):
+                        r = self.stage(*more, *flags)
+                        self.assertEqual((r.returncode, self.cache(), os.path.isdir(os.path.join(self.dir, 'stage'))), (2, before, not fresh), r.stdout + r.stderr)
+                        self.assertIn(f'{said} Nothing was staged.', r.stderr)
+            self.good()
+
+    def test_what_a_selection_stages(self):
+        self.names('# the review\n\n  app1   # the first\napp3\n')
+        whole = {'DEMO001': ['app1', 'app2'], 'DEMO002': ['app3']}
+        for flags, expected in (((), whole), (('--mgsys', 'DEMO001'), {'DEMO001': ['app1', 'app2']}), (('--serial', 'DEMO001,DEMO002'), whole),
+                                (('--host', 'DEMO001', '--mgsys', 'DEMO001'), {'DEMO001': ['app1', 'app2']}), (('--vms', 'app1'), {'DEMO001': ['app1']}),
+                                (('--vms', 'app1,app3'), {'DEMO001': ['app1'], 'DEMO002': ['app3']}), (('-l', 'hosts'), {'DEMO001': ['app1'], 'DEMO002': ['app3']}),
+                                (('--vm-list', 'hosts', '--vms', 'app2'), whole), (('--startd', '2001-1-1', '--endd', '2099-12-31'), whole)):
+            with self.subTest(flags):
+                shutil.rmtree(os.path.join(self.dir, 'stage'), True)
+                self.good(*flags)
+                self.assertEqual(self.staged_lpars(), expected)
+                self.good('--cleanup')
+                r = self.good('--cleanup', *flags)                                      # systems that are not named stay
+                self.assertEqual((self.staged_lpars(), r.stderr), ({**whole, **expected}, ''))
+
+    def test_names_that_are_in_no_recording(self):
+        said = 'No recording under --srcdir names these LPARs'
+        r = self.good('--vms', 'app1,ap2')
+        self.assertIn(f'Warning: {said}, and they are left out: ap2.', r.stderr)
+        self.assertEqual(self.staged_lpars(), {'DEMO001': ['app1']})
+        self.good('--cleanup')
+        before = self.cache()
+        self.names('app1\nap2\nap9\n')
+        for flags, names in ((('--vms', 'app1,ap2'), 'ap2'), (('--vm-list', 'hosts'), 'ap2, ap9')):
+            r = self.stage('--cleanup', *flags)
+            self.assertEqual((r.returncode, self.cache()), (2, before), r.stderr)
+            self.assertIn(f'{said}: {names}. A cache replaced with --cleanup would be without them. Nothing was staged.', r.stderr)
+        self.names('# none\n')
+        for flags in (('--vms', 'ap2'), ('--vm-list', 'hosts')):
+            self.assertEqual((self.stage(*flags).returncode, self.cache()), (2, before))
+        # A system without a recording fails by itself; the others are staged.
+        self.write(recording('app1', 2), 'new.nmon')
+        r = self.stage('--cleanup', '--mgsys', 'DEMO001,DEMO009')
+        self.assertEqual((r.returncode, ('app1', 2) in self.rows(), sorted(self.staged_lpars())), (1, True, ['DEMO001', 'DEMO002']), r.stderr)
+        self.assertIn('Error: DEMO009 was not staged: No NMON file of this system is in the selected period.', r.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
