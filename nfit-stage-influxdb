@@ -693,20 +693,72 @@ def get_config_events_by_measurement(client, db_version, fields, measurement, en
 
     return events_by_field
 
-def load_fallback_config(config_path, verbose=False):
-    """Loads VM configuration from a CSV file for fallback."""
-    if not config_path or not os.path.exists(config_path):
-        if verbose and config_path: print(f"Info: Fallback config file not found at {config_path}")
-        return {}
-    config_data = {}
+def load_fallback_config(config_path):
+    """
+    The rows of the --config CSV file by host name: {hostname: [row, ...]}. Headings count whatever their case and the
+    spaces around them. Raises ValueError where the file cannot serve: missing, unreadable, or without a hostname column.
+    """
+    rows = defaultdict(list)
     try:
-        with open(config_path, mode='r', encoding='utf-8-sig') as infile:
-            reader = csv.DictReader(infile)
-            for row in reader:
-                if row.get('hostname'): config_data[row['hostname']] = row
-    except Exception as e:
-        print(f"WARNING: Could not read fallback config file {config_path}. Error: {e}", file=sys.stderr)
-    return config_data
+        with open(config_path, mode='r', encoding='utf-8-sig', newline='') as infile:
+            reader = csv.reader(infile)
+            headings = [h.strip().lower() for h in next(reader, [])]
+            if 'hostname' not in headings:
+                raise ValueError(f"{config_path} has no 'hostname' column")
+            for values in reader:
+                row = {h: v.strip() for h, v in zip(headings, values)}
+                if row.get('hostname'):
+                    rows[row['hostname']].append(row)
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        raise ValueError(f'{config_path} cannot be read: {getattr(exc, "strerror", None) or exc}') from exc
+    return dict(rows)
+
+
+# The settings of an LPAR without configuration in InfluxDB: metadata key, column of --config, value assumed without one.
+FALLBACK_SETTINGS = (('entitlement', 'entitledcpu', 0.1), ('smt', 'smt', 8), ('virtual_cpus', 'maxcpu', 1), ('capped', 'capped', 0),
+                     ('pool_id', 'procpool_id', 0), ('pool_cpu', 'pool_cpu', 0), ('proc_clock', 'proc_clock', 0.0),
+                     ('proc_type', 'model', 'Unknown'), ('proc_version', 'osversion', 'Unknown'))
+
+
+def fallback_metadata(rows, serial):
+    """
+    The static configuration of one LPAR from its rows of --config (none: every setting is assumed). Returns the state
+    metadata and the names of the settings that are assumed, in the order of FALLBACK_SETTINGS. Raises ValueError where
+    the file says something that cannot be used: it was given to be used, so nothing is assumed in its place.
+    """
+    rows = [row for i, row in enumerate(rows or []) if row not in rows[:i]]
+    here = [row for row in rows if row.get('serial') in (None, '', serial)]
+    if rows and not here:
+        raise ValueError(f"the file places it on {', '.join(sorted({row['serial'] for row in rows}))}, not on {serial}")
+    if len(here) > 1:
+        raise ValueError(f'the file has {len(here)} different rows for it')
+    row = here[0] if here else {}
+    metadata, assumed = {'serial_number': serial}, []
+    for key, column, default in FALLBACK_SETTINGS:
+        text = row.get(column) or ''
+        if not text:
+            metadata[key] = default
+            assumed.append(column)
+            continue
+        if isinstance(default, str):
+            metadata[key] = text
+            continue
+        try:
+            # SMT may be written as nfit-profile reads it (SMT8). Whole numbers may be written 4.0.
+            value = float(text.upper().removeprefix('SMT') if column == 'smt' else text)
+        except ValueError:
+            value = float('nan')
+        whole = isinstance(default, int)
+        valid = (0 <= value < 1e6 and (not whole or value.is_integer())
+                 and (column != 'smt' or value in (1, 2, 4, 8)) and (column != 'capped' or value in (0, 1))
+                 and (column not in ('entitledcpu', 'maxcpu') or value > 0))
+        if not valid:
+            raise ValueError(f"{column} '{text}' is not " + {
+                'smt': '1, 2, 4 or 8', 'capped': '0 or 1', 'entitledcpu': 'a positive number',
+                'maxcpu': 'a positive whole number (the virtual processors)'}.get(column, 'a whole number' if whole else 'a number'))
+        metadata[key] = int(value) if whole else value
+    return metadata, assumed
+
 
 def format_duration(seconds):
     """Formats a duration in seconds into a human-readable mm:ss.xxs string."""
@@ -3238,7 +3290,9 @@ def main():
              "study of some LPARs a directory of its own.")
     parser.add_argument("--cleanup", action="store_true", help="Delete existing cache files before running.")
     parser.add_argument("--preserve-results", action="store_true", help="When using --cleanup, do not delete the L2 results cache (.nfit.cache.results).")
-    parser.add_argument("--config", help="Optional path to a CSV configuration file for fallback data.")
+    parser.add_argument("--config", help="Optional path to a CSV file with the configuration of LPARs that have none in InfluxDB\n"
+             "(hostname, serial, entitledcpu, smt, maxcpu = virtual processors, capped, procpool_id,\n"
+             "pool_cpu, proc_clock, model, osversion). Used with one managed system.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose output.")
     parser.add_argument('--version', action='version', version=f'%(prog)s {VERSION}')
     parser.add_argument("--append", action="store_true",
@@ -3353,6 +3407,14 @@ def main():
             parser.error(f"--vmfile {args.vmfile} cannot be read: {exc.strerror}.")
     if not (mgsys_list or hosts) and not args.reanalyse:
         parser.error("the target option names no managed system or LPAR.")
+
+    # Read before the database is asked for anything: a file that was named and cannot serve ends the run.
+    fallback_config_data = {}
+    if args.config:
+        try:
+            fallback_config_data = load_fallback_config(args.config)
+        except ValueError as exc:
+            parser.error(f"--config: {exc}.")
 
     # --- Initial Setup & Timing ---
     script_start_time = time.time()
@@ -3620,14 +3682,14 @@ def main():
             # --- Phase 4: Writing Final Cache Files ---
             print("\n## Phase 4: Writing Final Cache Files")
             phase4_start_time = time.time()
-            fallback_config_data = load_fallback_config(args.config, args.verbose) if args.config else {}
-            if fallback_config_data and os.path.exists(args.config):
+            if args.config:
                 config_mtime = os.path.getmtime(args.config)
                 if config_mtime < datetime.strptime(startd_for_query, '%Y-%m-%d').timestamp():
                     print(f"WARNING: The provided config file ({args.config}) was last modified on {datetime.fromtimestamp(config_mtime).strftime('%Y-%m-%d')}, which is before the analysis start date.", file=sys.stderr)
 
             data_by_serial = defaultdict(lambda: {'states': {}})
             vm_to_serial_map = {}
+            assumed_config = {}       # VM -> what is assumed of its configuration, for the end of the run
             moved_vm_states = {}      # VM -> its whole state list, where it reported from more than one managed system
             for vm, states in all_states.items():
                 if states:
@@ -3650,19 +3712,30 @@ def main():
                 if args.mgsys and len(mgsys_list) == 1:
                     authoritative_serial = mgsys_list[0]
                     print(f"- Assigning {len(vms_with_missing_config)} VMs with missing config to system: {authoritative_serial}")
-                    for vm in vms_with_missing_config:
-                        fallback_data = fallback_config_data.get(vm)
-                        if fallback_data:
-                            print(f"  INFO: Configuration for '{vm}' not in InfluxDB. Using fallback from --config.", file=sys.stderr)
-                            metadata = { "entitlement": float(fallback_data.get('entitledcpu', 0.1)), "smt": int(fallback_data.get('smt', 8)), "virtual_cpus": int(fallback_data.get('maxcpu', 1)), "serial_number": fallback_data.get('serial', authoritative_serial), "capped": int(fallback_data.get('capped', 0)), "pool_id": int(fallback_data.get('procpool_id', 0)), "pool_cpu": int(fallback_data.get('pool_cpu', 0)), "proc_clock": float(fallback_data.get('proc_clock', 0.0)), "proc_type": fallback_data.get('model', 'Unknown'), "proc_version": fallback_data.get('osversion', 'Unknown')}
+                    unusable = []
+                    for vm in sorted(vms_with_missing_config):
+                        try:
+                            metadata, assumed = fallback_metadata(fallback_config_data.get(vm), authoritative_serial)
+                        except ValueError as exc:
+                            unusable.append(f'  - {vm}: {exc}')
+                            continue
+                        if vm in fallback_config_data:
+                            print(f"  INFO: Configuration for '{vm}' not in InfluxDB. Using fallback from --config"
+                                  + (f"; assumed, as the file gives none: {', '.join(assumed)}" if assumed else '') + '.', file=sys.stderr)
                         else:
-                            print(f"  WARNING: Configuration for '{vm}' not found. Creating synthetic state.", file=sys.stderr)
-                            metadata = { "entitlement": 0.1, "smt": 8, "virtual_cpus": 1, "pool_id": 0, "pool_cpu": 0, "proc_clock": 0.0, "serial_number": authoritative_serial, "capped": 0, "proc_type": "Unknown", "proc_version": "Unknown"}
+                            print(f"  WARNING: Configuration for '{vm}' not found"
+                                  + (' in InfluxDB or in --config' if args.config else '') + '. Creating synthetic state.', file=sys.stderr)
+                        if set(assumed) & {'entitledcpu', 'smt', 'maxcpu', 'capped'}:
+                            assumed_config[vm] = assumed if vm in fallback_config_data else ['all settings']
                         # Add the synthetic state to the main data structure
                         synthetic_state = [{'start_epoch': int(min_ts.timestamp()),
                                             'end_epoch': min(int(max_ts.timestamp()), vm_last_epoch.get(vm, int(max_ts.timestamp()))),
                                             'metadata': metadata}]
                         data_by_serial[authoritative_serial]['states'][vm] = synthetic_state
+                    if unusable:
+                        print(f"ERROR: --config cannot be used for {len(unusable)} LPAR(s) without configuration in InfluxDB. "
+                              "Nothing was changed.\n" + '\n'.join(unusable), file=sys.stderr)
+                        sys.exit(1)
                 elif vms_with_missing_config:
                     print(f"WARNING: Found {len(vms_with_missing_config)} VMs with performance data but no configuration. These will be skipped as they cannot be reliably assigned to a multi-system target.", file=sys.stderr)
                     if args.verbose:
@@ -3904,6 +3977,9 @@ def main():
                 print()
                 print('\n'.join(collection_summary_lines(collection, args.l1_schema, args.pool_capture,
                                                          pool_results, args.append)))
+            if assumed_config:
+                print(f"\nWARNING: the configuration of {len(assumed_config)} LPAR(s) is assumed, at least in part. Confirm it "
+                      "before their sizing is used:\n" + '\n'.join(f"  - {vm}: {', '.join(what)}" for vm, what in assumed_config.items()), file=sys.stderr)
             unstaged = [h for h in hosts if h not in staged_vms] if hosts else [s for s in mgsys_list if s not in collection]
             if unstaged:
                 print('\n' + unstaged_message(unstaged, hosts, cache_dir), file=sys.stderr)
