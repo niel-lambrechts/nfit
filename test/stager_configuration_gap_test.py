@@ -185,8 +185,11 @@ class SingleSystemTests(GapCase):
         self.assertEqual((self.rows(), [m['entitlement'] for m in self.states('vmB')]), (EVERY['S1'], [0.1]))
         with open(site, 'w') as fh:
             fh.write('hostname,entitledcpu,smt,maxcpu,capped\nvmB,2.50,8,4,0\n')
-        self.stager(f'--mgsys S1 {APPEND} --config {site}')
-        self.assertEqual(self.states('vmB')[-1]['entitlement'], 2.5)
+        _, err = self.stager(f'--mgsys S1 {APPEND} --config {site}')               # nothing to add: the states of these readings stay
+        self.assertIn("WARNING: the cache holds every reading of 'vmB' already", err)
+        self.assertEqual([m['entitlement'] for m in self.states('vmB')], [0.1])
+        self.stager(f'--mgsys S1 {FULL} --config {site}')
+        self.assertEqual([m['entitlement'] for m in self.states('vmB')], [2.5])
         before = self.tree()
         self.stager(f'--mgsys S1 {APPEND}', 1)                                   # now the cache knows one
         self.assertEqual(self.tree(), before)

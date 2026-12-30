@@ -3056,15 +3056,42 @@ def cached_lpar_ends(serial_dir):
         return {}
 
 
-def cached_configurations(serial_dir):
-    """{LPAR: its last configuration in an existing cache, without the derived max_capacity}; {} without a cache."""
+# The settings that size an LPAR. A replacement of a cache does not drop them, nor put assumed ones in their place.
+SIZING_SETTINGS = ('entitlement', 'virtual_cpus', 'smt', 'capped')
+
+
+def cached_timelines(serial_dir):
+    """{LPAR: its configuration states} of an existing cache; {} without one."""
     try:
         with open(os.path.join(serial_dir, '.nfit.cache.states'), encoding='utf-8') as fh:
-            states = json.load(fh)
-        last = {vm: timeline[-1]['metadata'] for vm, timeline in states.items() if timeline}
-        return {vm: {k: v for k, v in metadata.items() if k != 'max_capacity'} for vm, metadata in last.items()}
-    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+            return {vm: timeline for vm, timeline in json.load(fh).items() if timeline and all('metadata' in st for st in timeline)}
+    except (OSError, ValueError, AttributeError, TypeError):
         return {}
+
+
+def without_derived(metadata):
+    return {k: v for k, v in metadata.items() if k != 'max_capacity'}
+
+
+def states_after(states, epoch):
+    """The part of a timeline after an epoch: what an append adds to a cache that ends there."""
+    return [{**st, 'start_epoch': max(st['start_epoch'], epoch + 1)} for st in states if st['end_epoch'] > epoch]
+
+
+def settings_lost(timeline, states):
+    """
+    The sizing settings that a full capture would drop from a cache: InfluxDB gives none (states), and the cache has one,
+    for the same time or for the last configuration. A time at which the cache has none either is no loss.
+    """
+    lost = set()
+    for key in SIZING_SETTINGS:
+        having = [st for st in timeline if st['metadata'].get(key) is not None]
+        for st in states:
+            if st['metadata'].get(key) is None and (
+                    st is states[-1] and having
+                    or any(c['start_epoch'] <= st['end_epoch'] and st['start_epoch'] <= c['end_epoch'] for c in having)):
+                lost.add(key)
+    return sorted(lost)
 
 
 def systems_of_readings(client, database, serials, hosts, window, chunk_size):
@@ -3082,16 +3109,27 @@ def systems_of_readings(client, database, serials, hosts, window, chunk_size):
 
 
 def held_back_message(held_back, hosts, cache_dir):
-    """What a run says of the systems it left alone: {system: (LPARs without configuration, its other LPARs in this run)}."""
-    lines = [f'ERROR: {len(held_back)} managed system(s) not staged: InfluxDB has readings of an LPAR and no usable configuration for it. '
-             'A cache without these readings would never get them, because an append continues after them.']
+    """
+    What a run says of the systems it left alone: {system: ({LPAR: why}, its other LPARs in this run)}. Why is None for
+    readings without a usable configuration, or what a replacement of the cache would lose.
+    """
+    reasons = {why for without, _ in held_back.values() for why in without.values()}
+    lines = [f'ERROR: {len(held_back)} managed system(s) not staged: InfluxDB has readings of an LPAR and no usable configuration for it.'
+             + (' A cache without these readings would never get them, because an append continues after them.' if None in reasons else '')
+             + (' A new cache would not have settings that the present one has.' if reasons - {None} else '')]
     for serial, (without, others) in sorted(held_back.items()):
         end = find_last_valid_physc_timestamp(os.path.join(cache_dir, serial, '.nfit.cache.data'))
-        lines.append(f"  - {serial}: no usable configuration for {', '.join(sorted(without))}"
+        plain = sorted(vm for vm, why in without.items() if why is None)
+        lines.append(f'  - {serial}: ' + '; '.join(([f"no usable configuration for {', '.join(plain)}"] if plain else [])
+                                                   + [f'{why} for {vm}' for vm, why in sorted(without.items()) if why])
                      + (f"; so not staged either: {', '.join(sorted(others))}" if others else '')
                      + (f'. Its cache is as it was and ends at {end}' if end else ''))
     lines.append('Run the same command again when InfluxDB has the configuration'
-                 + ('.' if hosts else ', or stage one system at a time (--mgsys) and give the configuration of these LPARs with --config.'))
+                 + (', or stage one system at a time (--mgsys) and give the complete configuration of these LPARs with --config.'
+                    if not hosts and any(why is None or '--config' in why for why in reasons) else '.'))
+    if reasons - {None}:
+        lines.append('Settings that the cache has: --append continues it and keeps their last values. A full capture into another '
+                     'directory (--datadir) replaces nothing.')
     return '\n'.join(lines)
 
 
@@ -3785,26 +3823,52 @@ def main():
             # Handle VMs discovered from performance data that have no configuration in InfluxDB.
             # This logic can only reliably assign these 'orphan' VMs if a single managed system is the target.
             vms_with_missing_config = discovered_vms - set(vm_to_serial_map.keys())
-            without_configuration = defaultdict(set)     # system -> LPARs with readings that cannot be staged
+            without_configuration = defaultdict(dict)    # system -> LPAR with readings that cannot be staged -> why (see held_back_message)
             if vms_with_missing_config:
                 if args.mgsys and len(mgsys_list) == 1:
                     authoritative_serial = mgsys_list[0]
                     print(f"- Assigning {len(vms_with_missing_config)} VMs with missing config to system: {authoritative_serial}")
                     unusable = []
-                    known = cached_configurations(os.path.join(cache_dir, authoritative_serial))
+                    cached = cached_timelines(os.path.join(cache_dir, authoritative_serial))
+                    nothing_given, _ = fallback_metadata(None, authoritative_serial)
                     for vm in sorted(vms_with_missing_config):
                         try:
                             metadata, assumed = fallback_metadata(fallback_config_data.get(vm), authoritative_serial)
                         except ValueError as exc:
                             unusable.append(f'  - {vm}: {exc}')
                             continue
-                        # The cache knows this LPAR's configuration, and InfluxDB does not give it now: nothing is assumed over it.
-                        if vm not in fallback_config_data and known.get(vm, metadata) != metadata:
-                            without_configuration[authoritative_serial].add(vm)
+                        # The cache knows this LPAR's configuration, and InfluxDB does not give it now: nothing is assumed over
+                        # it. An append keeps what the row of --config leaves out. A full capture has no such value for the
+                        # whole of its period, and is held back.
+                        timeline = cached.get(vm, [])
+                        known = [without_derived(st['metadata']) for st in timeline]
+                        if args.append:
+                            known = known[-1:]
+                        if vm not in fallback_config_data and any(st != metadata for st in known):
+                            without_configuration[authoritative_serial][vm] = None
+                            continue
+                        kept = []
+                        if args.append and known and known[-1] != nothing_given:
+                            kept = [column for key, column, _ in FALLBACK_SETTINGS if column in assumed and known[-1].get(key) is not None]
+                            metadata.update({key: known[-1][key] for key, column, _ in FALLBACK_SETTINGS if column in kept})
+                            assumed = [column for column in assumed if column not in kept]
+                        over = [column for key, column, _ in FALLBACK_SETTINGS if key in SIZING_SETTINGS and column in assumed
+                                and any(st.get(key, metadata[key]) != metadata[key] for st in known)]
+                        if over:
+                            without_configuration[authoritative_serial][vm] = f"no {', '.join(over)} in --config, which the cache has,"
                             continue
                         if vm in fallback_config_data:
-                            print(f"  INFO: Configuration for '{vm}' not in InfluxDB. Using fallback from --config"
+                            sizing = any(key in SIZING_SETTINGS and column in kept for key, column, _ in FALLBACK_SETTINGS)
+                            print(f"  {'WARNING' if sizing else 'INFO'}: Configuration for '{vm}' not in InfluxDB. Using fallback from --config"
+                                  + (f"; the cache's last value kept, as the file gives none: {', '.join(kept)}" if kept else '')
                                   + (f"; assumed, as the file gives none: {', '.join(assumed)}" if assumed else '') + '.', file=sys.stderr)
+                            if not args.append and len({json.dumps(st, sort_keys=True) for st in known}) > 1:
+                                print(f"  WARNING: the cache has {len(known)} configuration states for '{vm}'. The row of --config takes their place "
+                                      "for the whole period.", file=sys.stderr)
+                            if (args.append and timeline and known[-1] != metadata
+                                    and vm_last_epoch.get(vm, int(max_ts.timestamp())) <= timeline[-1]['end_epoch']):
+                                print(f"  WARNING: the cache holds every reading of '{vm}' already, with the configuration of their time, and an append "
+                                      "adds none. The row of --config is not used; a full capture applies it to the whole period.", file=sys.stderr)
                         else:
                             print(f"  WARNING: Configuration for '{vm}' not found"
                                   + (' in InfluxDB or in --config' if args.config else '') + '. Creating synthetic state.', file=sys.stderr)
@@ -3824,7 +3888,7 @@ def main():
                     for vm in sorted(vms_with_missing_config):
                         systems = reading_systems.get(vm) or {''}
                         for serial in systems - {''}:
-                            without_configuration[serial].add(vm)
+                            without_configuration[serial][vm] = None
                         if '' in systems:
                             placed_nowhere.append(vm)
                     if placed_nowhere:
@@ -3832,11 +3896,28 @@ def main():
                               f"{', '.join(placed_nowhere)}. Any system can be theirs. Nothing was changed.", file=sys.stderr)
                         sys.exit(1)
 
+            # A single setting that InfluxDB does not give. A full capture must not drop one that the cache has; an append
+            # keeps it (carry_known_settings). An LPAR that has none anywhere is named at the end.
+            not_given = {}
+            for serial, data in data_by_serial.items():
+                cached = cached_timelines(os.path.join(cache_dir, serial))
+                for vm, states in data['states'].items():
+                    if vm not in vm_last_epoch or not states or vm in vms_with_missing_config:
+                        continue
+                    timeline = cached.get(vm, [])
+                    lost = [] if args.append else settings_lost(timeline, states)
+                    if lost:
+                        without_configuration[serial][vm] = f"no {', '.join(lost)} in InfluxDB, which the cache has,"
+                    absent = [key for key in SIZING_SETTINGS if states[-1]['metadata'].get(key) is None
+                              and not (timeline and timeline[-1]['metadata'].get(key) is not None)]
+                    if absent:
+                        not_given[vm] = absent
+
             # A system with readings that cannot be staged is left alone: its cache keeps its data, its pool evidence and
             # the point its next append continues from. The other systems are staged.
             held_back = {}
             for serial, vms in without_configuration.items():
-                held_back[serial] = (vms, set(data_by_serial.pop(serial, {'states': {}})['states']) & set(vm_last_epoch) - vms)
+                held_back[serial] = (vms, set(data_by_serial.pop(serial, {'states': {}})['states']) & set(vm_last_epoch) - set(vms))
 
             # Configuration reaches back further than the period. A system none of whose LPARs has a reading in it is not
             # staged: an empty cache would take the place of its data.
@@ -3974,7 +4055,10 @@ def main():
                             existing_states = json.load(f)
                         # A VM without a sample in this run says nothing new about itself: its states stay as
                         # they were, so that an anchor value does not extend a VM that has left (D-025).
-                        new_states = {vm: st for vm, st in data['states'].items() if vm in vm_last_epoch}
+                        # Of the others only the time after their cached states counts: the period starts with a whole day,
+                        # and what the cache has for the first part of it stays.
+                        new_states = {vm: states_after(st, existing_states[vm][-1]['end_epoch']) if existing_states.get(vm) else st
+                                      for vm, st in data['states'].items() if vm in vm_last_epoch}
                         for vm, settings in sorted(carry_known_settings(existing_states, new_states).items()):
                             print(f"    WARNING: InfluxDB gives no {', '.join(settings)} for '{vm}'. The last known value is kept.", file=sys.stderr)
                         states_to_write = _merge_config_states(existing_states, new_states)
@@ -4079,10 +4163,14 @@ def main():
             if assumed_config:
                 print(f"\nWARNING: the configuration of {len(assumed_config)} LPAR(s) is assumed, at least in part. Confirm it "
                       "before their sizing is used:\n" + '\n'.join(f"  - {vm}: {', '.join(what)}" for vm, what in assumed_config.items()), file=sys.stderr)
+            not_given = {vm: absent for vm, absent in not_given.items() if vm in staged_vms}
+            if not_given:
+                print(f"\nWARNING: InfluxDB gives no complete configuration for {len(not_given)} LPAR(s). Confirm it before their sizing "
+                      "is used:\n" + '\n'.join(f"  - {vm}: no {', '.join(absent)}" for vm, absent in sorted(not_given.items())), file=sys.stderr)
             if held_back:
                 print('\n' + held_back_message(held_back, hosts, cache_dir), file=sys.stderr)
                 acquisition_exit_status = 1
-            said = set(held_back).union(*(without | others for without, others in held_back.values()))
+            said = set(held_back).union(*(set(without) | others for without, others in held_back.values()))
             unstaged = [name for name in (hosts or mgsys_list) if name not in said and name not in (staged_vms if hosts else collection)]
             if unstaged:
                 print('\n' + unstaged_message(unstaged, hosts, cache_dir), file=sys.stderr)
