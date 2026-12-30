@@ -2948,6 +2948,85 @@ def append_layout_conflicts(cache_dir, serials, schema):
     return problems
 
 
+# --- The selection a cache was staged with ----------------------------------------
+# An append has one cutoff for all LPARs of a cache, the end of its data. A run for some LPARs of a system moves it on, and the
+# readings of the others up to there are never read again. A full run for some LPARs replaces the others' data. The manifest
+# therefore names the selection (cpu_scope), and a cache is only continued or replaced with the same one.
+SCOPE_SYSTEM = 'managed system'
+APPEND_LAG_TOLERANCE_S = 3600        # readings that reach InfluxDB this much later than others do not show a changed selection
+
+
+def staging_scope(hosts):
+    """The manifest's cpu_scope: the whole managed system (hosts is None), or a digest of the selected host names."""
+    import hashlib
+    if hosts is None:
+        return SCOPE_SYSTEM
+    names = sorted(set(hosts))
+    digest = hashlib.sha256('\n'.join(names).encode('utf-8')).hexdigest()
+    return f'hosts sha256:{digest}; count={len(names)}'
+
+
+def cached_lpar_ends(serial_dir):
+    """{LPAR: epoch at which its last configuration state ends, its last sample} of an existing cache; {} without one."""
+    try:
+        with open(os.path.join(serial_dir, '.nfit.cache.states'), encoding='utf-8') as fh:
+            states = json.load(fh)
+        return {vm: max(int(st.get('end_epoch', 0)) for st in timeline) for vm, timeline in states.items() if timeline}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def scope_conflict(serial_dir, hosts, append, cleanup):
+    """
+    Why a run with this selection (hosts, or None for whole systems) must not continue or replace the cache in
+    serial_dir, or None. A cache that names no selection (staged before v10 recorded it) counts as a whole system,
+    unless every LPAR in it is selected; lpars_left_out() then looks at what it holds.
+    """
+    if not os.path.isfile(os.path.join(serial_dir, '.nfit.cache.data')):
+        return None
+    recorded = read_cache_manifest(os.path.join(serial_dir, '.nfit.cache.manifest')).get('cpu_scope')
+    if recorded == staging_scope(hosts):
+        return None
+    if hosts is None:
+        if recorded is None or (cleanup and not append):
+            return None
+        return ('it holds selected LPARs only, and this run is for the whole system'
+                + ('' if append else ' (--cleanup replaces it)'))
+    if recorded is None:
+        return None if set(cached_lpar_ends(serial_dir)) <= set(hosts) else 'it holds LPARs that this run does not select'
+    if recorded == SCOPE_SYSTEM:
+        return 'it holds the whole system, and this run selects LPARs'
+    return None if cleanup and not append else ('it was staged with another list of LPARs'
+                                                + ('' if append else ' (--cleanup replaces it)'))
+
+
+def scope_conflict_message(conflicts):
+    return ('ERROR: the selection does not fit the existing cache. Nothing was changed.\n'
+            + ''.join(f'  - {serial}: {reason}\n' for serial, reason in sorted(conflicts.items()))
+            + 'Use the selection the cache was staged with, or stage into another directory (--datadir).')
+
+
+def lpars_left_out(client, serial, serial_dir, run_vms, data_start, cutoff):
+    """
+    For an append to a cache that does not name its selection: the LPARs with readings in InfluxDB that the cache should
+    hold and does not, because an earlier run did not select them. Asked is only for LPARs that end well before the cache
+    does, and for LPARs of this run (run_vms) that are not in it; one that left or is new has no such readings.
+    """
+    ends = cached_lpar_ends(serial_dir)
+    limit = _row_epoch(cutoff) - APPEND_LAG_TOLERANCE_S
+    since = {vm: end + 1 for vm, end in ends.items() if end < limit}
+    since.update({vm: _row_epoch(data_start[:10] + ' 00:00:00') for vm in run_vms if vm not in ends})
+    left_out = []
+    for vm, start in sorted(since.items()):
+        if start >= limit:
+            continue
+        query = (f'SELECT "physical_consumed" FROM "cpu_util" WHERE {build_entity_filter([serial], [vm])} '
+                 f'AND time >= {start * NS_PER_SECOND} AND time < {limit * NS_PER_SECOND} LIMIT 1')
+        if any(True for _ in client.query(query).get_points()):
+            left_out.append(vm)
+    return left_out
+
+
 def nmon_staged_cache(serial_dir):
     """
     Whether a cache directory holds data of nfit-stage-nmon. Its timestamps are
@@ -3131,7 +3210,9 @@ def main():
     parser.add_argument("--startd", "--start-date", help="Start date (YYYY-MM-DD).")
     parser.add_argument("--endd", "--end-date", help="End date (YYYY-MM-DD).")
     parser.add_argument("--days", type=int, help="Number of recent days to query.")
-    parser.add_argument("--datadir", help="Optional path to a cache directory.")
+    parser.add_argument("--datadir", help="Optional path to a cache directory. A cache is continued or replaced only with the\n"
+             "selection it was staged with: whole systems (--mgsys), or the same LPARs. Give a\n"
+             "study of some LPARs a directory of its own.")
     parser.add_argument("--cleanup", action="store_true", help="Delete existing cache files before running.")
     parser.add_argument("--preserve-results", action="store_true", help="When using --cleanup, do not delete the L2 results cache (.nfit.cache.results).")
     parser.add_argument("--config", help="Optional path to a CSV configuration file for fallback data.")
@@ -3234,6 +3315,21 @@ def main():
         parser.error("--pool-capture is not yet available with --append; append, then run --pool-only.")
     resolve_staging_defaults(args)
 
+    # The selection: managed systems, or host names (hosts is None for whole systems).
+    mgsys_list, hosts = [], None
+    if args.mgsys:
+        mgsys_list = list(dict.fromkeys(s.strip() for s in args.mgsys.split(',') if s.strip()))
+    elif args.vms:
+        hosts = list(dict.fromkeys(s.strip() for s in args.vms.split(',') if s.strip()))
+    elif args.vmfile:
+        try:
+            with open(args.vmfile, encoding='utf-8') as fh:
+                hosts = list(dict.fromkeys(line.strip() for line in fh if line.strip()))
+        except OSError as exc:
+            parser.error(f"--vmfile {args.vmfile} cannot be read: {exc.strerror}.")
+    if not (mgsys_list or hosts) and not args.reanalyse:
+        parser.error("the target option names no managed system or LPAR.")
+
     # --- Initial Setup & Timing ---
     script_start_time = time.time()
 
@@ -3286,6 +3382,17 @@ def main():
         parser.error("--days cannot be used with --startd or --endd.")
     if not args.append and not args.days and not (args.startd and args.endd):
         parser.error("Must specify a time window using --days, both --startd and --endd, or --append.")
+
+    # Refuse before any query where the existing caches already show it; all systems are looked at again before anything
+    # is written, because those of an LPAR selection are known only then.
+    looked_at = mgsys_list if hosts is None else [
+        entry.name for entry in (os.scandir(cache_dir) if os.path.isdir(cache_dir) else ())
+        if entry.is_dir() and set(hosts) & set(cached_lpar_ends(entry.path))]
+    conflicts = {s: reason for s in looked_at
+                 for reason in [scope_conflict(os.path.join(cache_dir, s), hosts, args.append, args.cleanup)] if reason}
+    if conflicts:
+        print(scope_conflict_message(conflicts), file=sys.stderr)
+        sys.exit(1)
 
     # --- Resolve effective time window ---
     # serial_append_cutoffs: per-serial row-level cutoff date used in Phase 4 to
@@ -3389,11 +3496,9 @@ def main():
 
             # Define the entity filter based on user input
             if args.mgsys:
-                mgsys_list = [s.strip() for s in args.mgsys.split(',')]
                 entity_filter = "(" + " OR ".join([f"\"serial_no\" = '{s}'" for s in mgsys_list]) + ")"
             else:
-                vm_list = [s.strip() for s in args.vms.split(',')] if args.vms else [line.strip() for line in open(args.vmfile) if line.strip()]
-                entity_filter = "(" + " OR ".join([f"host = '{vm}'" for vm in vm_list]) + ")"
+                entity_filter = "(" + " OR ".join([f"host = '{vm}'" for vm in hosts]) + ")"
 
             # Half-open acquisition window in exact integer nanoseconds. Its coverage
             # is identical to the former inclusive filter
@@ -3530,6 +3635,24 @@ def main():
                     print(f"WARNING: Found {len(vms_with_missing_config)} VMs with performance data but no configuration. These will be skipped as they cannot be reliably assigned to a multi-system target.", file=sys.stderr)
                     if args.verbose:
                         for vm in sorted(list(vms_with_missing_config)): print(f"  - Skipped VM: {vm}")
+
+            # Every system is checked before the first is written: a refused run changes nothing.
+            conflicts = {}
+            for serial, data in data_by_serial.items():
+                serial_dir = os.path.join(cache_dir, serial)
+                reason = scope_conflict(serial_dir, hosts, args.append, args.cleanup)
+                if (not reason and args.append and serial in serial_append_cutoffs
+                        and 'cpu_scope' not in read_cache_manifest(os.path.join(serial_dir, '.nfit.cache.manifest'))):
+                    left_out = lpars_left_out(client, serial, serial_dir, set(data['states']) & set(vm_last_epoch),
+                                              serial_original_starts[serial], serial_append_cutoffs[serial])
+                    if left_out:
+                        reason = (f"earlier readings of {', '.join(left_out)} are in InfluxDB and not in the cache, "
+                                  "which a run for other LPARs has continued or replaced")
+                if reason:
+                    conflicts[serial] = reason
+            if conflicts:
+                print(scope_conflict_message(conflicts), file=sys.stderr)
+                sys.exit(1)
 
             print("- Writing cache files for each discovered serial number.")
             if not data_by_serial:
@@ -3691,6 +3814,7 @@ def main():
                         f"staged_by: nfit-stage-influxdb.py v{VERSION}\n"
                         # The clock of the Timestamp column (v10 QA-1): written from InfluxDB instants in UTC.
                         f"timestamp_clock: UTC\n"
+                        f"cpu_scope: {staging_scope(hosts)}\n"
                     )
                     for manifest_line in schema2_lines + pool_lines:
                         f.write(manifest_line + "\n")
