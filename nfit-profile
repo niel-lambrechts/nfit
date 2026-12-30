@@ -3421,7 +3421,10 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         # months in the data cache and save the results to the new history file.
         # It does not produce a CSV output.
         # Call the new subroutine to handle the history generation.
-        update_monthly_history($current_cache_path, $system_identifier, $seasonality_config, $min_days_for_history, $adaptive_runq_saturation_thresh, $force_update);
+        # Dates that were asked for (--enddate-clamp included) limit the months it writes; without them it takes the whole cache.
+        my $requested_dates = (defined $start_date_str || defined $end_date_str)
+            ? { from => $start_date_str, to => $end_date_str } : undef;
+        update_monthly_history($current_cache_path, $system_identifier, $seasonality_config, $min_days_for_history, $adaptive_runq_saturation_thresh, $force_update, $requested_dates);
 
         # After updating the history, we skip the rest of the processing for this system.
         print STDERR "✓ History update complete for system $system_identifier\n";
@@ -32785,13 +32788,42 @@ sub _generate_seasonal_snapshot_for_period {
 }
 
 # ==============================================================================
+# SUBROUTINE: _history_month_open
+# PURPOSE:    Whether an update that was given dates may write a month: the month has days within them, and what is
+#             stored of it lies within them too, since a stored month is not cut down to the dates of a run. Readings
+#             outside the dates are still read, for smoothing, overnight work, baselines and occurrences. Pure.
+# ARGS:       the month (YYYY-MM), what is stored of it (hash ref or undef), the dates ({ from, to }, YYYY-MM-DD, each
+#             undef where not limited) or undef.
+# RETURNS:    (1, undef), or (0, reason).
+# ==============================================================================
+sub _history_month_open
+{
+    my ($month_key, $month, $dates) = @_;
+    return (1, undef) unless (ref($dates) eq 'HASH');
+    my ($from, $to) = ($dates->{from} // '0000-00-00', $dates->{to} // '9999-99-99');
+    my $first = "$month_key-01";
+    my $last  = (Time::Piece->strptime($first, '%Y-%m-%d')->add_months(1) - ONE_DAY)->ymd;
+    return (0, 'outside these dates') if ($last lt $from || $first gt $to);
+    return (1, undef) unless (ref(_safe_dig($month, 'MonthlyWorkloadAnalysis')) eq 'HASH');
+    my ($stored_first) = (_safe_dig($month, 'Metadata', 'ProcessedStartDate') // '') =~ /^(\d{4}-\d{2}-\d{2})/;
+    my ($stored_last)  = (_safe_dig($month, 'Metadata', 'ProcessedEndDate') // '') =~ /^(\d{4}-\d{2}-\d{2})/;
+    $stored_first //= $first;
+    $stored_last  //= $last;
+    return (0, "stored for $stored_first to $stored_last, and these dates hold only a part of that")
+        if ($stored_first lt $from || $stored_last gt $to);
+    return (1, undef);
+}
+
+# ==============================================================================
 # SUBROUTINE: update_monthly_history (PRODUCTION FIX - Unified In-Memory)
 # PURPOSE:    Orchestrates a robust, multi-phase strategy to create and update
 #             the unified monthly history cache using a single in-memory hash
 #             to prevent data corruption from conflicting file writes.
+#             With $requested_dates ({ from, to }), only the months they hold
+#             are written (_history_month_open), each for its days within them.
 # ==============================================================================
 sub update_monthly_history {
-    my ($system_cache_dir, $system_identifier, $seasonality_config, $min_days_for_history, $adaptive_runq_saturation_thresh, $force_flag) = @_;
+    my ($system_cache_dir, $system_identifier, $seasonality_config, $min_days_for_history, $adaptive_runq_saturation_thresh, $force_flag, $requested_dates) = @_;
 
     print STDERR "▶ Updating Unified History for system: $system_identifier\n";
 
@@ -32810,6 +32842,10 @@ sub update_monthly_history {
         return;
     }
     print STDERR "  ⧗ Data cache time range: " . $cache_start_obj->date . " - " . $cache_end_obj->date . "\n";
+    my ($from_obj, $to_obj) = map { defined $_ ? Time::Piece->strptime($_, '%Y-%m-%d') : undef } @{ $requested_dates // {} }{qw(from to)};
+    print STDERR "  ⧗ Dates of this update: " . ($from_obj && $from_obj > $cache_start_obj ? $from_obj : $cache_start_obj)->ymd . " - "
+        . ($to_obj && $to_obj < $cache_end_obj ? $to_obj : $cache_end_obj)->ymd . "\n"
+        if ($requested_dates);
 
     # --- PhysB history (automatic when the cache declares PhysB; --[no-]physb-history) ---
     my $physb;
@@ -32855,6 +32891,14 @@ sub update_monthly_history {
     my $date_basis = _history_date_basis($system_cache_dir);
     my $data_end   = gmtime($cache_end_obj->epoch)->datetime . 'Z';
     my (@months_converted, @months_legacy);
+    # Whether the dates of this update leave a month open to it, and a result made from given days of the month.
+    my $is_open = sub
+    {
+        my ($month, $first, $last) = @_;
+        return 0 if (defined $first && $first lt (_safe_dig($requested_dates, 'from') // $first));
+        return 0 if (defined $last && $last gt (_safe_dig($requested_dates, 'to') // $last));
+        return (_history_month_open($month, $history_data->{$month}, $requested_dates))[0];
+    };
     my @missing_physb_months;  # record explicit absence once, without running the paired engine
     my @physb_months;      # stored months whose PhysC analysis is kept; PhysB blocks only
 
@@ -32870,6 +32914,18 @@ sub update_monthly_history {
         my $month_end_obj   = $month_start_obj->add_months(1) - ONE_DAY;
         my $effective_start_obj = ($cache_start_obj > $month_start_obj) ? $cache_start_obj : $month_start_obj;
         my $effective_end_obj   = ($cache_end_obj   < $month_end_obj)   ? $cache_end_obj   : $month_end_obj;
+        if ($requested_dates)
+        {
+            my ($open, $why_not) = _history_month_open($month_key, $history_data->{$month_key}, $requested_dates);
+            if (!$open)
+            {
+                print STDERR "  ↳  $month_key is $why_not: not changed\n";
+                $iterator_month = $iterator_month->add_months(1);
+                next;
+            }
+            $effective_start_obj = $from_obj if (defined $from_obj && $from_obj > $effective_start_obj);
+            $effective_end_obj   = $to_obj   if (defined $to_obj   && $to_obj   < $effective_end_obj);
+        }
         my $days_in_period = ($effective_start_obj <= $effective_end_obj) ? (int(($effective_end_obj->epoch - $effective_start_obj->epoch) / 86400) + 1) : 0;
 
         my $should_process = 0;
@@ -32927,6 +32983,8 @@ sub update_monthly_history {
         } elsif ($days_in_period >= $min_days_for_history) {
             # New month detected
             $should_process = 1;
+        } elsif ($requested_dates && $days_in_period > 0) {
+            print STDERR "  ↳  $month_key has $days_in_period staged day(s) within these dates, and a new month needs $min_days_for_history: not added\n";
         }
 
         if ($should_process) {
@@ -32981,7 +33039,7 @@ sub update_monthly_history {
     if ($backfill_ceiling_evidence_flag)
     {
         ($evidence_jobs, $evidence_skipped) = _plan_ceiling_evidence_backfill(
-            $history_data, { map { ($_->{key} => 1) } @months_to_process }, $seasonality_config,
+            $history_data, { (map { ($_->{key} => 1) } @months_to_process), (map { ($_ => 1) } grep { /^\d{4}-\d{2}$/ && !$is_open->($_) } keys %$history_data) }, $seasonality_config,
             gmtime($cache_start_obj->epoch)->ymd, gmtime($cache_end_obj->epoch)->ymd, _profile_definitions_fingerprint(\@profiles));
         print STDERR "  ↳  Ceiling evidence: $evidence_skipped->{$_} stored occurrence(s) near their ceiling not measured again ($_)\n"
             foreach (sort keys %$evidence_skipped);
@@ -33011,10 +33069,10 @@ sub update_monthly_history {
         _generate_monthly_and_seasonal_history(
             $system_cache_dir, \@months_to_process, $seasonality_config,
             \@all_historical_peaks, $history_data, $adaptive_runq_saturation_thresh,
-            $cache_start_obj, $physb
+            $cache_start_obj, $physb, $requested_dates
         );
     } else {
-        print STDERR "  ✓ No new months to process. History is up to date\n";
+        print STDERR '  ✓ No new months to process' . ($requested_dates ? ' within these dates' : '. History is up to date') . "\n";
     }
     foreach my $month (@missing_physb_months)
     {
@@ -33034,10 +33092,10 @@ sub update_monthly_history {
     print STDERR "  ↳  --backfill-ceiling-evidence: no stored occurrence near its ceiling can be given ceiling evidence\n"
         if ($backfill_ceiling_evidence_flag && !@$evidence_jobs);
     # The pool's state in the minutes each stored occurrence spent at its ceiling (D-049), where the record holds it.
-    my $pool_state_written = _annotate_occurrence_pool_state($history_data, _exposure_profile_populations(), \%dirty);
+    my $pool_state_written = _annotate_occurrence_pool_state($history_data, _exposure_profile_populations(), \%dirty, undef, $is_open);
     print STDERR "  ↳  Pool state at the ceiling stated for $pool_state_written stored occurrence(s)\n" if $pool_state_written;
 
-    _enrich_history_with_growth_rationale($system_cache_dir, $history_data, \%dirty);
+    _enrich_history_with_growth_rationale($system_cache_dir, $history_data, \%dirty, $is_open);
     my $changed = _write_full_history($system_cache_dir, $history_data, \%dirty, $history_lock);
     print $changed ? "  ✓ History cache successfully updated.\n" : "  ✓ History cache is already up to date.\n";
 }
@@ -33048,7 +33106,7 @@ sub update_monthly_history {
 #             modifying a single in-memory hash to prevent data corruption.
 # ==============================================================================
 sub _generate_monthly_and_seasonal_history {
-    my ($system_cache_dir, $months_to_process_aref, $seasonality_config, $all_historical_peaks_aref, $history_data_href, $adaptive_runq_saturation_thresh, $cache_start_obj, $physb) = @_;
+    my ($system_cache_dir, $months_to_process_aref, $seasonality_config, $all_historical_peaks_aref, $history_data_href, $adaptive_runq_saturation_thresh, $cache_start_obj, $physb, $requested_dates) = @_;
 
     # How this run's series were made (Metadata.Derivation): the sampling interval(s) of the cache.
     my $derivation_file     = File::Spec->catfile($system_cache_dir, $DATA_CACHE_FILE);
@@ -33222,6 +33280,19 @@ sub _generate_monthly_and_seasonal_history {
                 my $others = scalar(grep { $_->[1]->strftime('%Y-%m') eq $month_key } _explicit_event_windows($event_config)) - 1;
                 print "    - NOTE: '$event_name' has $others other occurrence(s) ending in $month_key: history holds one "
                     . 'observation per event and month, the first one listed (' . $peak_start->ymd . ' to ' . $peak_end->ymd . ")\n" if ($others > 0);
+            }
+
+            # The dates of the update end inside this month, before the occurrence does: it is measured when the month is
+            # completed, and not from readings of later days now. What an earlier update stored of it is kept.
+            my $dates_end = _safe_dig($requested_dates, 'to');
+            if (defined $dates_end && $peak_start && $peak_end && $peak_end->ymd gt $dates_end && substr($dates_end, 0, 7) eq $month_key
+                && $dates_end lt (Time::Piece->strptime("$month_key-01", '%Y-%m-%d')->add_months(1) - ONE_DAY)->ymd)
+            {
+                print "    - NOTE: '$event_name' " . $peak_start->ymd . ' to ' . $peak_end->ymd . " ends after the dates of this update ($dates_end): not measured\n"
+                    if ($peak_start->ymd le $dates_end);
+                my $stored = _safe_dig($previous_month, 'SeasonalEventSnapshots', $event_name);
+                $seasonal_snapshots_for_month{$event_name} = $stored if (ref($stored) eq 'HASH');
+                next;
             }
 
             # Parse Exclusions
@@ -33588,15 +33659,16 @@ sub _backfill_ceiling_evidence
 #             otherwise nothing is written, and a later run tries again. Only pool_minutes is written.
 # ARGS:       the unified history (changed in place); profile name => population key (_exposure_profile_populations),
 #             which also places the profiles a contested record does not list (the peak helper, profiles not in
-#             the CSV); without it, the populations the contested record lists; { month => reason }, filled; and
-#             { LPAR => 1 } to limit it to those (a repair), or undef.
+#             the CSV); without it, the populations the contested record lists; { month => reason }, filled;
+#             { LPAR => 1 } to limit it to those (a repair), or undef; and a sub that says whether a month may be
+#             changed (an update that was given dates), or undef.
 # RETURNS:    the number of occurrences given pool minutes.
 # ==============================================================================
 sub _annotate_occurrence_pool_state
 {
-    my ($history_href, $population_of, $dirty, $only) = @_;
+    my ($history_href, $population_of, $dirty, $only, $is_open) = @_;
     my $written = 0;
-    my @months = sort grep { /^\d{4}-\d{2}$/ && ref($history_href->{$_}) eq 'HASH' } keys %{ $history_href // {} };
+    my @months = sort grep { /^\d{4}-\d{2}$/ && ref($history_href->{$_}) eq 'HASH' && (!$is_open || $is_open->($_)) } keys %{ $history_href // {} };
     foreach my $month (@months)
     {
         my $snapshots = _safe_dig($history_href, $month, 'SeasonalEventSnapshots');
@@ -37185,10 +37257,12 @@ sub _add_lightweight_metadata {
 #             writes each month's 'growthRationale' and 'TacticalValues' from the
 #             analysis of that month alone, chosen the same way whatever order the
 #             cache is read in; a block is replaced only where it differs, so a run
-#             on unchanged inputs writes nothing (v10 D-050).
+#             on unchanged inputs writes nothing (v10 D-050). An update that was given
+#             dates passes a sub that says whether a month may be changed, and
+#             whether an analysis was made from days within them.
 # ==============================================================================
 sub _enrich_history_with_growth_rationale {
-    my ($system_cache_dir, $history_data, $dirty) = @_;
+    my ($system_cache_dir, $history_data, $dirty, $is_open) = @_;
 
     print "\n--- Phase 3: Enriching History with Growth Rationale from L2 Cache ---\n";
 
@@ -37278,6 +37352,7 @@ sub _enrich_history_with_growth_rationale {
     };
     foreach my $month_key (sort keys %$history_data) {
         next unless (ref($history_data->{$month_key}) eq 'HASH' && ref($history_data->{$month_key}{MonthlyWorkloadAnalysis}) eq 'HASH');
+        next if ($is_open && !$is_open->($month_key));      # outside the dates the update was given
         my $workload_analysis = $history_data->{$month_key}{MonthlyWorkloadAnalysis};
         my $month_written = 0;
 
@@ -37288,6 +37363,8 @@ sub _enrich_history_with_growth_rationale {
             foreach my $profile_name (sort keys %{ $growth_data_found{$vm_name} }) {
                 foreach my $model_type (sort keys %{ $growth_data_found{$vm_name}{$profile_name} }) {
                     my $candidates = $growth_data_found{$vm_name}{$profile_name}{$model_type}{$month_key} or next;
+                    $candidates = [ grep { $is_open->($month_key, $_->{first}, $_->{last}) } @$candidates ] if ($is_open);
+                    next unless (@$candidates);
                     # The results cache keeps the entries of earlier formats: one of the corrected significance test
                     # (significance_test, 25 December 2026) comes before one of the test it replaced.
                     my ($chosen) = sort { ($b->{rationale}{significance_test} // 1) <=> ($a->{rationale}{significance_test} // 1)
@@ -47928,6 +48005,10 @@ The batch runner (scripts/run-nfit-cycle-parallel --update-history) runs it afte
   --update-history                          : Add the completed months and event occurrences found in the staged data to the history.
                                               A stored day is kept, unless the staged data now support it better (more of its
                                               readings, or a day that is complete since).
+                                              With --startdate, --enddate or --enddate-clamp, only months with days within these
+                                              dates are written, for those days. A stored month is not cut down to them: it is
+                                              kept where they hold only a part of what is stored, with --force too. Readings
+                                              outside the dates still serve smoothing, overnight work, baselines and occurrences.
 
   --force                                   : With --update-history: also analyse again the months already stored. Figures of the
                                               month as a whole are replaced. Its stored daily values can still be kept (the rule
