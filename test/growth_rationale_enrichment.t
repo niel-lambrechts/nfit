@@ -10,7 +10,8 @@
 #            other than the default (one week) is written nowhere (23 December 2026); _history_model_of_result, which
 #            the pre-update validation shares, decides which results are the history's.
 #            An analysis of the significance test before its correction gives way to one of the current test (25
-#            December 2026).
+#            December 2026). One with the pooled estimator gives way to one with the legacy estimator, which history
+#            uses (30 December 2026).
 # USAGE    : perl growth_rationale_enrichment.t      (from test/; or via dev/run-tests)
 # ==============================================================================
 use strict;
@@ -113,6 +114,22 @@ foreach my $order ([qw(k1 k6 k2)], [qw(k6 k2 k1)])
     is_deeply($h5->{'2026-09'}{MonthlyWorkloadAnalysis}{vmA}{growthRationale}{P}{windowed_decay}, { sen_slope => 0.02, significance_test => 2 },
               'the analysis of the current significance test is written, whatever the order');
 }
+
+# An analysis with the pooled estimator beside one with the legacy estimator, which the cache can hold together: history
+# uses the legacy one, also where the pooled one ends later. Shadow values change nothing.
+$cache{k7} = analysis('vmA', '2026-09-01', '2026-09-30', 0.04, 2.4);
+$cache{k7}[0]{metrics}{physc}{P}{Estimator} = { applied => 1 };
+$cache{k8} = analysis('vmA', '2026-09-01', '2026-09-29', 0.03, 1.2);
+$cache{k8}[0]{metrics}{physc}{P}{Estimator} = { applied => 0 };
+foreach my $order ([qw(k7 k8)], [qw(k8 k7)])
+{
+    my $h6 = $history->();
+    run_once($order, $h6);
+    is($h6->{'2026-09'}{MonthlyWorkloadAnalysis}{vmA}{TacticalValues}{P}{windowed_decay}{BaseValue}, 1.2,
+       'the legacy estimator is written, whatever the order');
+}
+my $h7 = $history->();
+is(run_once([qw(k7)], $h7), 1, 'with only the pooled analysis, that one is written, as before');
 
 # The results the history uses, shared with the pre-update validation.
 is(UUT::_history_model_of_result({ analysisType => 'hybrid_decay_aggregated' }), 'decay_over_states', 'hybrid');
