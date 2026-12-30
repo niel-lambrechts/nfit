@@ -11,6 +11,8 @@
 #              stage what they name, on a first run and with --cleanup;
 #            - an LPAR in no recording is said, and stops a replacement;
 #            - 0 is a name, and never stands for an option that was not given;
+#            - a replacement holds every LPAR that was asked for: it is refused if
+#              one of them has no recording in the time window, on any system;
 #            - --startd and --endd take whole days of the host the program runs on.
 # USAGE    : python3 test/stage_nmon_selection_test.py
 # ==============================================================================
@@ -163,6 +165,77 @@ class ZeroTests(SelectionCase):
 
     def systems(self):
         return sorted(name for name in os.listdir(os.path.join(self.dir, 'stage')) if not name.startswith('.'))
+
+
+class PeriodTests(SelectionCase):
+    """LPARs asked for by name, and the time window. Each LPAR has one recording, of a file modified on the day given."""
+
+    def setUp(self):
+        super().setUp()
+        self.names('app1\napp2\n')
+        self.good()
+
+    def modified(self, name, moment):
+        stamp = moment.timestamp() if isinstance(moment, datetime) else moment
+        os.utime(os.path.join(self.dir, 'demo', name), (stamp, stamp))
+
+    def test_a_replacement_holds_every_lpar_that_was_asked_for(self):
+        now = time.time()
+        before = self.cache()
+        for period, inside, outside in ((('--startd', '2026-02-01', '--endd', '2026-02-28'), datetime(2026, 2, 10), datetime(2026, 1, 9)),
+                                        (('--startd', '2026-02-01'), datetime(2026, 2, 10), datetime(2026, 1, 9)), (('--endd', '2026-02-28'), datetime(2026, 2, 10), datetime(2026, 3, 1, 12)),
+                                        (('--days', '7'), now - 86400, now - 40 * 86400)):
+            for names in (('--vms', 'app1,app2'), ('--vm-list', 'hosts'), ('-l', 'hosts', '--vms', 'app1,app3')):
+                with self.subTest(period=period, names=names):
+                    self.modified('app1.nmon', inside)
+                    self.modified('app2.nmon', outside)
+                    self.modified('app3.nmon', inside)
+                    r = self.stage('--cleanup', *names, *period)
+                    self.assertEqual((r.returncode, self.cache()), (2, before), r.stderr)
+                    where = f'No recording modified in the selected period ({" ".join(period)}) names these LPARs'
+                    self.assertIn(f'Error: {where}: app2. A cache replaced with --cleanup would be without them. Nothing was staged.', r.stderr)
+                    r = self.stage('--cleanup', *period, '--vms', 'app2,ap9')
+                    self.assertIn(f'Error: No recording under --srcdir names these LPARs: ap9. {where}: app2. A cache', r.stderr)
+                    r = self.good('--stagedir', 'fresh', *names, *period)               # a first run says what it leaves out
+                    self.assertIn(f'Warning: {where}, and they are left out: app2.', r.stderr)
+                    shutil.rmtree(os.path.join(self.dir, 'fresh'))
+                    self.modified('app2.nmon', inside)
+                    r = self.good('--cleanup', *names, *period)
+                    self.assertEqual((self.staged_lpars(), r.stderr), ({'DEMO001': ['app1', 'app2'], 'DEMO002': ['app3']}, ''))
+                    self.good('--cleanup')
+                    before = self.cache()
+
+    def test_whole_systems_take_what_the_period_holds(self):
+        for name, day in (('app1', datetime(2026, 2, 10)), ('app2', datetime(2026, 1, 9)), ('app3', datetime(2026, 2, 10))):
+            self.modified(f'{name}.nmon', day)
+        for flags in ((), ('--mgsys', 'DEMO001')):
+            r = self.good('--cleanup', '--startd', '2026-02-01', *flags)
+            self.assertEqual((self.staged_lpars(), r.stderr), ({'DEMO001': ['app1'], 'DEMO002': ['app3']}, ''))
+            self.good('--cleanup')
+
+    def test_an_lpar_that_moved_counts_wherever_it_is_recorded(self):
+        self.write(recording('app1', 5, 'DEMO002'), 'moved.nmon')
+        self.modified('app1.nmon', datetime(2026, 1, 9))
+        for name in ('app2', 'app3', 'moved'):
+            self.modified(f'{name}.nmon', datetime(2026, 2, 10))
+        r = self.good('--cleanup', '--vms', 'app1,app2,app3', '--startd', '2026-02-01')
+        self.assertEqual((self.staged_lpars(), r.stderr), ({'DEMO001': ['app2'], 'DEMO002': ['app1', 'app3']}, ''))
+        self.good('--cleanup', '--vms', 'app1,app2,app3')
+        self.assertEqual(self.staged_lpars(), {'DEMO001': ['app1', 'app2'], 'DEMO002': ['app1', 'app3']})
+
+    def test_a_rolling_window_does_not_move_during_the_run(self):
+        """gzip takes four seconds here: app2 was in the window when the run began, and would not be when it is staged."""
+        os.unlink(os.path.join(self.dir, 'demo', 'app1.nmon'))
+        self.write(recording('app1', 1), 'app1.nmon.gz')
+        program = os.path.join(self.dir, 'bin', 'gzip')
+        os.mkdir(os.path.dirname(program))
+        with open(program, 'w') as fh:
+            fh.write(f'#!/bin/sh\nsleep 4\nexec {shutil.which("gzip")} "$@"\n')
+        os.chmod(program, 0o755)
+        with mock.patch.dict(os.environ, PATH=os.path.dirname(program) + ':' + os.environ['PATH']):
+            self.modified('app2.nmon', time.time() - 86400 + 3)
+            self.good('--cleanup', '--vms', 'app1,app2', '--days', '1')
+        self.assertEqual(self.staged_lpars()['DEMO001'], ['app1', 'app2'])
 
 
 class DayTests(DiscoveryCase):
