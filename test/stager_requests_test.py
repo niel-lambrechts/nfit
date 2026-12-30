@@ -58,11 +58,11 @@ class RequestTests(StagerCase):
         _, err = self.stager(f'--vms vmA,vmB {FULL}', 1)
         self.assertIn(f'ERROR: 1 requested LPAR(s) {GONE}\n  - vmB\n', err)
         self.assertEqual(self.rows(), {'vmA': 120})
-        # Without configuration it belongs to no system.
+        # With readings and no configuration, the system is not staged at all: stager_configuration_gap_test.py.
         self.fake.points = self.points('vmA', 'vmB')
         with mock.patch.object(pool, 'SERIAL_OF', {'vmA': 'S1'}):
             _, err = self.stager(f'--vms vmA,vmB {FULL}', 1, os.path.join(self.tmp, 'other'))
-        self.assertIn('  - vmB\n', err)
+        self.assertIn('  - S1: no usable configuration for vmB; so not staged either: vmA\n', err)
 
     def test_a_replacement_keeps_every_selected_lpar(self):
         self.stager(f'--vms vmA,vmB,vmD {FULL}')

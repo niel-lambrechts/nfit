@@ -1049,6 +1049,23 @@ def _merge_config_states(existing_states, new_states):
 
     return merged
 
+def carry_known_settings(existing_states, new_states):
+    """
+    For an append: a setting that InfluxDB gives no value for, neither in the period nor in the year before it, keeps the
+    last one of the cache. Fills new_states in place, and returns {VM: [settings kept]}.
+    """
+    kept = {}
+    for vm, incoming in new_states.items():
+        known = {k: v for k, v in (existing_states.get(vm) or [{'metadata': {}}])[-1]['metadata'].items() if k != 'max_capacity'}
+        for state in incoming:
+            absent = {k: v for k, v in known.items() if k not in state['metadata']}
+            if absent:
+                state['metadata'].update(absent)
+                state['metadata']['max_capacity'] = _calculate_max_capacity(state['metadata'])
+                kept[vm] = sorted(set(kept.get(vm, [])) | set(absent))
+    return kept
+
+
 def find_last_valid_physc_timestamp(filepath, chunk_size=65536):
     """
     Scans a sorted CSV file (Timestamp,VMName,PhysC,RunQ) in reverse using
@@ -2924,6 +2941,11 @@ def run_pool_only(args, script_root, cache_dir):
     tmp_dir = os.path.join(script_root, 'tmp')
     os.makedirs(tmp_dir, exist_ok=True)
     print("\n## Pool-only capture (data and states files are not changed)")
+    for serial, (serial_dir, _) in targets.items():
+        recorded = read_cache_manifest(os.path.join(serial_dir, '.nfit.cache.manifest')).get('cpu_scope')
+        if recorded and recorded != SCOPE_SYSTEM:
+            print(f"NOTE: the CPU data of {serial} hold selected LPARs only. The pool observations are of the whole system, and do "
+                  "not make them complete.")
     all_complete = True
     with FcntlLock(os.path.join(cache_dir, '.nfit.cache.lock')):
         for serial, (serial_dir, window) in targets.items():
@@ -3032,6 +3054,45 @@ def cached_lpar_ends(serial_dir):
         return {vm: max(int(st.get('end_epoch', 0)) for st in timeline) for vm, timeline in states.items() if timeline}
     except (OSError, ValueError, AttributeError, TypeError):
         return {}
+
+
+def cached_configurations(serial_dir):
+    """{LPAR: its last configuration in an existing cache, without the derived max_capacity}; {} without a cache."""
+    try:
+        with open(os.path.join(serial_dir, '.nfit.cache.states'), encoding='utf-8') as fh:
+            states = json.load(fh)
+        last = {vm: timeline[-1]['metadata'] for vm, timeline in states.items() if timeline}
+        return {vm: {k: v for k, v in metadata.items() if k != 'max_capacity'} for vm, metadata in last.items()}
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return {}
+
+
+def systems_of_readings(client, database, serials, hosts, window, chunk_size):
+    """
+    {LPAR: the managed systems that its readings in the window name themselves (tag serial_no)}, to hold against its
+    configuration. '' stands for readings that name none.
+    """
+    found = defaultdict(set)
+    for _, measurement, field in PERF_SOURCES:
+        query = (f'SELECT {influxql_ident(field)} FROM {influxql_ident(measurement)} WHERE {build_entity_filter(serials, hosts)} '
+                 f'AND time >= {window[0]} AND time < {window[1]} GROUP BY * LIMIT 1')
+        for tags, _ in iter_influxql_points(client, database, query, chunk_size):
+            found[tags.get('host')].add(tags.get('serial_no') or '')
+    return found
+
+
+def held_back_message(held_back, hosts, cache_dir):
+    """What a run says of the systems it left alone: {system: (LPARs without configuration, its other LPARs in this run)}."""
+    lines = [f'ERROR: {len(held_back)} managed system(s) not staged: InfluxDB has readings of an LPAR and no usable configuration for it. '
+             'A cache without these readings would never get them, because an append continues after them.']
+    for serial, (without, others) in sorted(held_back.items()):
+        end = find_last_valid_physc_timestamp(os.path.join(cache_dir, serial, '.nfit.cache.data'))
+        lines.append(f"  - {serial}: no usable configuration for {', '.join(sorted(without))}"
+                     + (f"; so not staged either: {', '.join(sorted(others))}" if others else '')
+                     + (f'. Its cache is as it was and ends at {end}' if end else ''))
+    lines.append('Run the same command again when InfluxDB has the configuration'
+                 + ('.' if hosts else ', or stage one system at a time (--mgsys) and give the configuration of these LPARs with --config.'))
+    return '\n'.join(lines)
 
 
 def scope_conflict(serial_dir, hosts, append, cleanup):
@@ -3675,8 +3736,22 @@ def main():
             phase3_start_time = time.time()
             all_states = {}
             vm_last_epoch = last_sample_epochs(acq_stats)
+            # The systems that the readings name. With one system selected, all of them are of that system.
+            reading_systems = {vm: set(mgsys_list) for vm in vm_last_epoch} if len(mgsys_list) == 1 else systems_of_readings(
+                client, db_config['DATABASE'], mgsys_list, hosts, (start_ns, end_exclusive_ns), args.chunk_size)
             for vm_name, events in all_config_events.items():
                 if not events: continue
+                # Configuration that names the managed system late, or not at all: the readings name it. An LPAR whose
+                # readings name several, or none, has no configuration that can be used, and neither has one whose readings
+                # name a system that its configuration does not: it moved, and that of the new system is not there.
+                systems = sorted(reading_systems.get(vm_name, ()))
+                first = min(event['ts'] for event in events)
+                if vm_name in vm_last_epoch and not any(e['key'] == 'serial_number' and e['ts'] == first for e in events):
+                    if len(systems) != 1 or not systems[0]:
+                        continue
+                    events.append({'ts': first, 'key': 'serial_number', 'value': systems[0]})
+                if len(mgsys_list) != 1 and set(systems) - {''} - {e['value'] for e in events if e['key'] == 'serial_number'}:
+                    continue
                 all_states[vm_name] = build_vm_states(events, int(max_ts.timestamp()), vm_last_epoch.get(vm_name))
 
             # --- Phase 4: Writing Final Cache Files ---
@@ -3708,16 +3783,22 @@ def main():
             # Handle VMs discovered from performance data that have no configuration in InfluxDB.
             # This logic can only reliably assign these 'orphan' VMs if a single managed system is the target.
             vms_with_missing_config = discovered_vms - set(vm_to_serial_map.keys())
+            without_configuration = defaultdict(set)     # system -> LPARs with readings that cannot be staged
             if vms_with_missing_config:
                 if args.mgsys and len(mgsys_list) == 1:
                     authoritative_serial = mgsys_list[0]
                     print(f"- Assigning {len(vms_with_missing_config)} VMs with missing config to system: {authoritative_serial}")
                     unusable = []
+                    known = cached_configurations(os.path.join(cache_dir, authoritative_serial))
                     for vm in sorted(vms_with_missing_config):
                         try:
                             metadata, assumed = fallback_metadata(fallback_config_data.get(vm), authoritative_serial)
                         except ValueError as exc:
                             unusable.append(f'  - {vm}: {exc}')
+                            continue
+                        # The cache knows this LPAR's configuration, and InfluxDB does not give it now: nothing is assumed over it.
+                        if vm not in fallback_config_data and known.get(vm, metadata) != metadata:
+                            without_configuration[authoritative_serial].add(vm)
                             continue
                         if vm in fallback_config_data:
                             print(f"  INFO: Configuration for '{vm}' not in InfluxDB. Using fallback from --config"
@@ -3737,9 +3818,23 @@ def main():
                               "Nothing was changed.\n" + '\n'.join(unusable), file=sys.stderr)
                         sys.exit(1)
                 elif vms_with_missing_config:
-                    print(f"WARNING: Found {len(vms_with_missing_config)} VMs with performance data but no configuration. These will be skipped as they cannot be reliably assigned to a multi-system target.", file=sys.stderr)
-                    if args.verbose:
-                        for vm in sorted(list(vms_with_missing_config)): print(f"  - Skipped VM: {vm}")
+                    placed_nowhere = []
+                    for vm in sorted(vms_with_missing_config):
+                        systems = reading_systems.get(vm) or {''}
+                        for serial in systems - {''}:
+                            without_configuration[serial].add(vm)
+                        if '' in systems:
+                            placed_nowhere.append(vm)
+                    if placed_nowhere:
+                        print('ERROR: InfluxDB has readings of these LPARs that name no managed system, and no configuration that does: '
+                              f"{', '.join(placed_nowhere)}. Any system can be theirs. Nothing was changed.", file=sys.stderr)
+                        sys.exit(1)
+
+            # A system with readings that cannot be staged is left alone: its cache keeps its data, its pool evidence and
+            # the point its next append continues from. The other systems are staged.
+            held_back = {}
+            for serial, vms in without_configuration.items():
+                held_back[serial] = (vms, set(data_by_serial.pop(serial, {'states': {}})['states']) & set(vm_last_epoch) - vms)
 
             # Configuration reaches back further than the period. A system none of whose LPARs has a reading in it is not
             # staged: an empty cache would take the place of its data.
@@ -3877,8 +3972,10 @@ def main():
                             existing_states = json.load(f)
                         # A VM without a sample in this run says nothing new about itself: its states stay as
                         # they were, so that an anchor value does not extend a VM that has left (D-025).
-                        states_to_write = _merge_config_states(
-                            existing_states, {vm: st for vm, st in data['states'].items() if vm in vm_last_epoch})
+                        new_states = {vm: st for vm, st in data['states'].items() if vm in vm_last_epoch}
+                        for vm, settings in sorted(carry_known_settings(existing_states, new_states).items()):
+                            print(f"    WARNING: InfluxDB gives no {', '.join(settings)} for '{vm}'. The last known value is kept.", file=sys.stderr)
+                        states_to_write = _merge_config_states(existing_states, new_states)
                         state_action = 'merged'
                     except (json.JSONDecodeError, OSError) as e:
                         print(f"    WARNING: Could not read existing states for merge ({e}). "
@@ -3980,7 +4077,11 @@ def main():
             if assumed_config:
                 print(f"\nWARNING: the configuration of {len(assumed_config)} LPAR(s) is assumed, at least in part. Confirm it "
                       "before their sizing is used:\n" + '\n'.join(f"  - {vm}: {', '.join(what)}" for vm, what in assumed_config.items()), file=sys.stderr)
-            unstaged = [h for h in hosts if h not in staged_vms] if hosts else [s for s in mgsys_list if s not in collection]
+            if held_back:
+                print('\n' + held_back_message(held_back, hosts, cache_dir), file=sys.stderr)
+                acquisition_exit_status = 1
+            said = set(held_back).union(*(without | others for without, others in held_back.values()))
+            unstaged = [name for name in (hosts or mgsys_list) if name not in said and name not in (staged_vms if hosts else collection)]
             if unstaged:
                 print('\n' + unstaged_message(unstaged, hosts, cache_dir), file=sys.stderr)
                 acquisition_exit_status = 1
