@@ -99,9 +99,6 @@ class PublicationTests(StagingCase):
             path = os.path.join(self.dir, 'demo', name)
             os.truncate(path, os.path.getsize(path) - 200)
 
-        def unreadable():
-            os.chmod(os.path.join(self.dir, 'demo', 'demo01.nmon'), 0)
-
         def program(name, text):
             def put():
                 os.makedirs(os.path.join(self.dir, 'bin'), exist_ok=True)
@@ -118,7 +115,6 @@ class PublicationTests(StagingCase):
         self.addCleanup(os.environ.update, PATH=path)
         for name, prepare, reason, flags in (
                 ('a damaged file', damaged, "'demo02.nmon.gz' cannot be read to its end. Repair it, or move it out of the source directory.", ()),
-                ('a file that cannot be opened', unreadable, "'demo01.nmon' cannot be read to its end.", ()),
                 ('a sort that fails', program('sort', '#!/bin/sh\necho 2026-06-01 09:00:00,demo01,1,1\nexit 2\n'), 'The external sort command failed with exit status 2.', ()),
                 ('no consumption', no_consumption, 'The input holds no CPU consumption (PhysC) for any LPAR.', ()),
                 ('no file in the period', lambda: None, 'No NMON file of this system is in the selected period.', ('--endd', '2001-01-01'))):
@@ -128,12 +124,6 @@ class PublicationTests(StagingCase):
                 before = self.first()
                 listing = sorted(os.listdir(self.folder))
                 prepare()
-                os.unlink(os.path.join(self.dir, 'stage', '.nfit_repo_scan.cache'))
-                if name == 'a file that cannot be opened':
-                    with open(os.path.join(self.dir, 'stage', '.nfit_repo_scan.cache'), 'w') as fh:       # as listed before
-                        fh.write(f"{os.path.realpath(self.dir)}/demo/demo01.nmon\t1\tdemo01\tDEMO001\n")
-                    if os.access(os.path.join(self.dir, 'demo', 'demo01.nmon'), os.R_OK):
-                        continue                                                                          # run as root
                 r = self.stage('--cleanup', *flags)
                 self.assertEqual((r.returncode, self.contents(), sorted(os.listdir(self.folder))), (1, before, listing), r.stderr)
                 self.assertIn(f'Error: DEMO001 was not staged: {reason}', r.stderr)

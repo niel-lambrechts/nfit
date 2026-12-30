@@ -7,8 +7,8 @@
 #            standardised, persistent cache for fast, subsequent analysis.
 #            This version is multi-system aware, creating a separate cache
 #            for each managed system.
-# REQUIRES : Perl, Time::Piece, Time::Seconds, Getopt::Long, File::Find,
-#            File::Path, File::Spec, File::Basename, Cwd, File::Temp,
+# REQUIRES : Perl, Time::Piece, Time::Seconds, Getopt::Long, File::Path,
+#            File::Spec, File::Basename, Cwd, File::Temp,
 #            Fcntl, JSON, List::Util, Scalar::Util.
 
 use strict;
@@ -16,7 +16,6 @@ use warnings;
 
 # --- Core Perl Modules ---
 use Getopt::Long qw(GetOptions);
-use File::Find qw(find);
 use File::Path qw(make_path remove_tree);
 use File::Spec;
 use File::Basename qw(basename dirname);
@@ -44,7 +43,6 @@ my $MANIFEST_FILE     = '.nfit.cache.manifest';
 my $STATES_CACHE_FILE = '.nfit.cache.states';
 my $DATA_CACHE_FILE   = '.nfit.cache.data';
 my $LOCK_FILE         = '.nfit.cache.lock';
-my $REPO_SCAN_CACHE   = '.nfit_repo_scan.cache'; # Caches the entire NMON repo contents.
 my $LOCK_TIMEOUT_S    = 120;
 my $STAGER_LOCK_FILE  = '.nfit.stage.lock';
 my $DATA_CACHE_HEADER = 'Timestamp,VMName,PhysC,RunQ';
@@ -174,51 +172,13 @@ print "-------------------------------------------------\n";
 my %nmon_repo_inventory; # { file_path => { mtime => epoch, vm => 'x', serial => 'y' } }
 my %vm_to_serial_map;
 my $base_stage_dir = $stage_dir_override // $DEFAULT_BASE_STAGE_DIR;
-make_path($base_stage_dir) unless -d $base_stage_dir;
 
 if ($src_dir)
 {
     print "Phase 1: Discovering managed systems and VMs from NMON source...\n";
-    my $repo_scan_cache_path = File::Spec->catfile($base_stage_dir, $REPO_SCAN_CACHE);
-
-    # Use a cached inventory of the NMON repository to avoid costly rescans.
-    if (-f $repo_scan_cache_path)
-    {
-        print "Found existing NMON repository scan cache. Loading inventory...\n";
-        open my $cfh, '<', $repo_scan_cache_path or die "Error: Could not read repo cache '$repo_scan_cache_path': $!";
-        while (my $line = <$cfh>)
-        {
-            chomp $line;
-            my ($path, $mtime, $vm, $serial) = split /\t/, $line, 4;
-            $nmon_repo_inventory{$path} = { mtime => $mtime, vm => $vm, serial => $serial };
-        }
-        close $cfh;
-    }
-    else
-    {
-        # If no cache exists, perform a full scan.
-        print "No repository scan cache found. Performing full scan of '$src_dir'. This may take a while...\n";
-        find( sub {
-                return unless -f;
-                return unless /\.(nmon|nmon\.gz|nmon\.bz2|nmon\.bzip2)$/i;
-                my $mtime = (stat($_))[9];
-                my ($vm, $serial) = get_metadata_from_nmon_header($_);
-                if (defined $vm && defined $serial)
-                {
-                    $nmon_repo_inventory{$File::Find::name} = { mtime => $mtime, vm => $vm, serial => $serial };
-                }
-            }, $src_dir
-        );
-        # Write the results to the cache for next time.
-        open my $cfh, '>', $repo_scan_cache_path or die "Error: Could not write repo cache '$repo_scan_cache_path': $!";
-        foreach my $path (keys %nmon_repo_inventory)
-        {
-            my $meta = $nmon_repo_inventory{$path};
-            print {$cfh} "$path\t$meta->{mtime}\t$meta->{vm}\t$meta->{serial}\n";
-        }
-        close $cfh;
-        print "Scan complete. Wrote " . scalar(keys %nmon_repo_inventory) . " entries to repository cache.\n";
-    }
+    print "Searching '$src_dir'. This may take a while...\n";
+    %nmon_repo_inventory = %{ _discover_recordings($src_dir) };
+    print "Found " . scalar(keys %nmon_repo_inventory) . " recording(s).\n";
 
     # Build the VM-to-Serial map from the inventory.
     foreach my $path (keys %nmon_repo_inventory)
@@ -276,6 +236,7 @@ print "Found " . scalar(@serials_to_process) . " managed system(s) to process: "
 # --- Phase 2: Process each target system sequentially ---
 # Each system is built beside its present cache and published as a whole (see "Publication"): whatever fails, the cache
 # that was there stays. A failure of one system does not stop the others.
+make_path($base_stage_dir) unless (-d $base_stage_dir);
 my $base_lock = _stager_lock(File::Spec->catfile($base_stage_dir, $LOCK_FILE), LOCK_SH, "another staging run is writing under '$base_stage_dir'");
 my ($failed, $unpublished) = (0, 0);
 foreach my $serial (@serials_to_process)
@@ -697,13 +658,12 @@ sub _staged_by_other
     return $pool_files ? 'holds pool observations staged from InfluxDB' : undef;
 }
 
-# The captures of one system, by the filters of the run. Files the list of the repository names and that are gone are left out
-# and said. Sorted, though nothing depends on their order.
+# The captures of one system, by the filters of the run. Sorted, though nothing depends on their order.
 sub _selected_captures
 {
     my ($current_serial, $inventory_href, $target_vms_href, $is_filtered) = @_;
     my ($start_epoch, $end_epoch) = get_time_filter_epochs();
-    my (@selected, @gone);
+    my @selected;
     foreach my $path (sort keys %$inventory_href)
     {
         my $meta = $inventory_href->{$path};
@@ -713,9 +673,8 @@ sub _selected_captures
         # Apply time-based filtering on the file's modification time.
         if (defined $start_epoch && $meta->{mtime} < $start_epoch) { next; }
         if (defined $end_epoch && $meta->{mtime} > $end_epoch) { next; }
-        push @{ (-e $path) ? \@selected : \@gone }, $path;
+        push @selected, $path;
     }
-    print STDERR "Warning: " . scalar(@gone) . " file(s) of the list in $REPO_SCAN_CACHE no longer exist (for example '" . _capture_name($gone[0]) . "').\n" if (@gone);
     return @selected;
 }
 
@@ -830,9 +789,66 @@ sub get_vms_from_filters
     return %vms;
 }
 
+# The recordings under a directory, as they are now: { path => { mtime, vm, serial } }. Nothing is kept between runs, so that a
+# recording that was added, changed or removed, and another --srcdir, always count. A directory or a file that cannot be read
+# ends the run before any cache is touched: a cache without it would look complete, and what cannot be read does not say
+# which system it belongs to. A link to a directory is not followed, and lost+found, which only root can read, holds none.
+sub _discover_recordings
+{
+    my ($top) = @_;
+    my ($start_epoch, $end_epoch) = get_time_filter_epochs();
+    my (%found, @unreadable, @unnamed);
+    my @folders = ($top);
+    while (defined(my $folder = shift @folders))
+    {
+        opendir my $dh, $folder or _refuse("The directory '$folder' cannot be read ($!)");
+        my @names = sort grep { $_ ne '.' && $_ ne '..' && $_ ne 'lost+found' } readdir $dh;
+        closedir $dh;
+        foreach my $name (@names)
+        {
+            my $path = "$folder/$name";
+            if (!-l $path && -d _)
+            {
+                push @folders, $path;
+                next;
+            }
+            next unless ($name =~ /\.(nmon|nmon\.gz|nmon\.bz2|nmon\.bzip2)$/i);
+            if (-l _ && !stat($path))
+            {
+                push @unreadable, $path;
+                next;
+            }
+            next unless (-f $path);
+            my $mtime = (stat(_))[9];
+            my ($vm, $serial, $readable) = get_metadata_from_nmon_header($path);
+            if (defined $vm && defined $serial)
+            {
+                $found{$path} = { mtime => $mtime, vm => $vm, serial => $serial };
+            }
+            elsif ($readable)
+            {
+                push @unnamed, $path;
+            }
+            # What the time window leaves out does not have to be readable.
+            elsif (!(defined $start_epoch && $mtime < $start_epoch) && !(defined $end_epoch && $mtime > $end_epoch))
+            {
+                push @unreadable, $path;
+            }
+        }
+    }
+    _refuse(sprintf("%d file(s) under --srcdir cannot be read (for example '%s'). Repair them, or move them out of the source directory",
+        scalar(@unreadable), _capture_name($unreadable[0]))) if (@unreadable);
+    print STDERR "Warning: " . scalar(@unnamed) . " file(s) do not state an LPAR and a managed system in their first lines (AAA,host and AAA,SerialNumber) and are left out (for example '"
+        . _capture_name($unnamed[0]) . "').\n" if (@unnamed);
+    return \%found;
+}
+
+# The LPAR and the managed system an NMON file names in its AAA lines, and whether the file could be read that far. An empty
+# file could.
 sub get_metadata_from_nmon_header
 {
     my ($file_path) = @_;
+    return (undef, undef, 1) if (-z $file_path);
     my $fh;
     # Corrected, robust pipe open syntax
     if ($file_path =~ /\.nmon\.gz$/i) { open $fh, "gzip -dc < \Q$file_path\E |" or return; }
@@ -840,15 +856,21 @@ sub get_metadata_from_nmon_header
     else { open $fh, '<:encoding(utf8)', $file_path or return; }
 
     my ($vm, $serial);
+    my $to_the_end = 1;
     while (my $line = <$fh>)
     {
-        last if $line !~ /^AAA,/;
+        if ($line !~ /^AAA,/)
+        {
+            $to_the_end = 0;
+            last;
+        }
         if ($line =~ /^AAA,host,(.+)/) { $vm = $1; $vm =~ s/\r$//; }
         if ($line =~ /^AAA,SerialNumber,(.+)/) { $serial = $1; $serial =~ s/\r$//; }
         last if (defined $vm && defined $serial);
     }
-    close $fh;
-    return ($vm, $serial);
+    # A decompression program that is stopped early ends with an error of its own.
+    my $closed = close $fh;
+    return ($vm, $serial, $closed || !$to_the_end);
 }
 
 sub process_nmon_source
@@ -1977,6 +1999,8 @@ managed system (serial number) it discovers.
 
 Data Source (choose one):
   --srcdir <dir>       The top-level source directory to search recursively for NMON files.
+                       It is searched anew on every run. A directory or file that cannot
+                       be read ends the run before any cache is changed.
   --physc-data, -pc <file>
                        Path to an exported CSV file containing PhysC data. This mode is
                        for analysing pre-processed, offline data sets.

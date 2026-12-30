@@ -239,9 +239,9 @@ class OverlapTests(OverlapCase):
     def test_captures_that_are_no_longer_there(self):
         self.put({'a.nmon': recording(T0, 60), 'b.nmon': recording(T0 + timedelta(hours=1), 60)})
         os.unlink(os.path.join(self.dir, 'demo', 'b.nmon'))
-        r = self.stage('--cleanup')                       # with the list of the first run
+        r = self.stage('--cleanup')
         self.assertEqual((r.returncode, len(self.rows())), (0, 60))
-        self.assertIn("1 file(s) of the list in .nfit_repo_scan.cache no longer exist (for example 'b.nmon').", r.stderr)
+        self.assertEqual(r.stderr, '')
 
     def test_an_lpar_that_moved(self):
         self.put({'a.nmon': recording(T0, 60), 'b.nmon': recording(T0 + timedelta(hours=1), 30).replace('DEMO001', 'DEMO002')})

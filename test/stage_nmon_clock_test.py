@@ -102,7 +102,6 @@ class ClockTests(StagingCase):
             self.write(local, name='a.nmon')
             self.assertEqual(self.stage().returncode, 0)
             before = self.staged('PhysC')
-            os.unlink(os.path.join(self.dir, 'stage', '.nfit_repo_scan.cache'))
             self.write(other, name='b.nmon')
             self.write(other.replace('DEMO001', 'DEMO002').replace('demo0', 'other0'), name='c.nmon')
             r = self.stage('--cleanup')
