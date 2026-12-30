@@ -10,6 +10,7 @@
 #            - systems alone, LPARs alone and both sources of LPAR names together
 #              stage what they name, on a first run and with --cleanup;
 #            - an LPAR in no recording is said, and stops a replacement;
+#            - 0 is a name, and never stands for an option that was not given;
 #            - --startd and --endd take whole days of the host the program runs on.
 # USAGE    : python3 test/stage_nmon_selection_test.py
 # ==============================================================================
@@ -28,7 +29,7 @@ LIST = 'is not a list of names: write them with commas, without spaces and witho
 STRAY = "These words belong to no option: 'DEMO002'. A list is written with commas and no spaces (DEMO001,DEMO002)."
 
 
-class SelectionTests(DiscoveryCase):
+class SelectionCase(DiscoveryCase):
 
     def setUp(self):
         super().setUp()
@@ -43,6 +44,9 @@ class SelectionTests(DiscoveryCase):
     def staged_lpars(self):
         root = os.path.join(self.dir, 'stage')
         return {name: sorted(vm for vm, _ in self.rows(name)) for name in sorted(os.listdir(root)) if name.startswith('DEMO')}
+
+
+class SelectionTests(SelectionCase):
 
     def test_commands_that_do_not_say_one_thing(self):
         cases = [
@@ -105,6 +109,60 @@ class SelectionTests(DiscoveryCase):
         r = self.stage('--cleanup', '--mgsys', 'DEMO001,DEMO009')
         self.assertEqual((r.returncode, ('app1', 2) in self.rows(), sorted(self.staged_lpars())), (1, True, ['DEMO001', 'DEMO002']), r.stderr)
         self.assertIn('Error: DEMO009 was not staged: No NMON file of this system is in the selected period.', r.stderr)
+
+
+class ZeroTests(SelectionCase):
+    """0 is a name like any other. It never stands for an option that was not given."""
+
+    def setUp(self):
+        super().setUp()
+        self.good('--mgsys', 'DEMO001')
+        self.write(recording('app1', 2), 'new.nmon')                                    # a replacement would show
+
+    def test_a_zero_that_names_nothing_changes_nothing(self):
+        self.names('0\n')
+        before = self.cache()
+        for flags, code, said in ([((name, '0'), 1, 'Error: 0 was not staged: No NMON file of this system is in the selected period.') for name in ('--mgsys', '--system', '--serial', '--host')] +
+                                  [(('--vms', '0'), 2, 'No recording under --srcdir names these LPARs: 0.'), (('--vm-list', 'hosts'), 2, 'No recording under --srcdir names these LPARs: 0.'),
+                                   (('--vm-list', '0'), None, "VM list file (--vm-list) '0' not found or not readable."), (('-l', '0'), None, "VM list file (--vm-list) '0' not found or not readable.")]):
+            for form in (flags, (f'{flags[0]}={flags[1]}',)) if flags[0] != '-l' else (flags,):
+                with self.subTest(form):
+                    r = self.stage('--cleanup', *form)
+                    self.assertIn(r.returncode, (code,) if code else range(2, 256), r.stderr)
+                    self.assertIn(said, r.stderr)
+                    self.assertEqual((self.cache(), self.systems()), (before, ['DEMO001']))
+        self.assertIn('0', self.stage('--vms', 'app1,0').stderr)                        # beside a name that is recorded
+
+    def test_a_zero_that_names_something_selects_it(self):
+        self.write(recording('0', 1), 'zero.nmon')
+        self.write(recording('app9', 1, '0'), 'system.nmon')
+        self.names('0\n')
+        with open(os.path.join(self.dir, '0'), 'w') as fh:
+            fh.write('app3\n')
+        for flags, expected in ((('--mgsys', '0'), {'0': ['app9']}), (('--vms', '0'), {'DEMO001': ['0']}), (('--vm-list', 'hosts'), {'DEMO001': ['0']}), (('--vm-list', '0'), {'DEMO002': ['app3']}),
+                                (('--vms', '0', '-l', '0'), {'DEMO001': ['0'], 'DEMO002': ['app3']})):
+            with self.subTest(flags):
+                shutil.rmtree(os.path.join(self.dir, 'stage'))
+                self.good(*flags)
+                self.assertEqual({name: sorted(vm for vm, _ in self.rows(name)) for name in self.systems()}, expected)
+
+    def test_a_source_named_zero(self):
+        def run(*flags):
+            return subprocess.run(['./nfit-stage-nmon', *flags], cwd=self.dir, capture_output=True, text=True, timeout=300)
+        with open(os.path.join(self.dir, 'physc.csv'), 'w') as fh:
+            fh.write('Timestamp,app1\n2026-06-01 09:00:00,0.60\n')
+        before = self.cache()
+        for flags in (('--srcdir', '0', '--physc-data', 'physc.csv'), ('--srcdir', 'demo', '--physc-data', '0', '--cleanup')):
+            r = run(*flags)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn('--srcdir and --physc-data are mutually exclusive.', r.stderr)
+            self.assertEqual((self.cache(), self.systems()), (before, ['DEMO001']))
+        os.rename(os.path.join(self.dir, 'demo'), os.path.join(self.dir, '0'))
+        r = run('--srcdir', '0', '--cleanup')
+        self.assertEqual((r.returncode, self.staged_lpars()), (0, {'DEMO001': ['app1', 'app1', 'app2'], 'DEMO002': ['app3']}), r.stderr)
+
+    def systems(self):
+        return sorted(name for name in os.listdir(os.path.join(self.dir, 'stage')) if not name.startswith('.'))
 
 
 class DayTests(DiscoveryCase):
