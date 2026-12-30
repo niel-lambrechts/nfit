@@ -46,8 +46,9 @@ class HistoryRemeasureRefusedTests(RemeasureCase):
         self.refused([r for r in self.good if r[0] >= datetime(2026, 2, 10)], '2026-02: refused: it is stored for 2026-02-01 to 2026-02-28, and staged for 2026-02-10 to 2026-02-28.')
         self.refused([r for r in self.good if r[0] >= datetime(2026, 3, 1)], '2026-02: refused: it is not in the staged data (2026-03-01 to 2026-03-31).')
         self.refused(self.good, '2025-12: refused: history holds no analysis of it.', months='2025-12')
+        # Stored while February was not complete: an update without dates, as one with the month-end clamp does not write it.
         site = self.new([r for r in self.wrong if r[0] < datetime(2026, 2, 25)])
-        site.measure()
+        site.run('./nfit-profile', '--nmondir', 'stage/SYNS001', '--runq-perc-behavior=match', '--update-history', '--force')
         site.put(self.good)
         r = site.remeasure('--remeasure-history', FEB)
         self.assertEqual(r.returncode, 1)
