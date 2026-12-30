@@ -70,7 +70,7 @@ class ManifestTests(RevisionCase):
         self.put({'a.nmon': recording(T0 + timedelta(minutes=5), 100, more=COMMAND), 'b.nmon': recording(T0 + timedelta(hours=3), 50, step=300, more=COMMAND[:3]),
                   'copy/a.nmon': recording(T0 + timedelta(minutes=5), 100, more=COMMAND), 'c.nmon': recording(T0 + timedelta(hours=9), 3, what=lambda t: reading(t, use=False))})
         m = self.manifest()
-        self.assertEqual(list(m), ['cache_build_status', 'build_timestamp', 'data_start', 'data_end', 'staged_by', 'timestamp_clock', 'data_revision', 'states_revision', 'source_type', 'source_files',
+        self.assertEqual(list(m), ['cache_build_status', 'build_timestamp', 'data_start', 'data_end', 'staged_by', 'timestamp_clock', 'cpu_scope', 'data_revision', 'states_revision', 'source_type', 'source_files',
                                    'source_copies', 'source_lpars', 'source_revision', 'nmon_intervals_s', 'nmon_programs', 'nmon_options'])
         for key, name in (('data_revision', '.nfit.cache.data'), ('states_revision', '.nfit.cache.states')):
             self.assertEqual(m[key], 'sha256:' + hashlib.sha256(pathlib.Path(self.dir, 'stage', 'DEMO001', name).read_bytes()).hexdigest())

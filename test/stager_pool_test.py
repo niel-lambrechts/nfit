@@ -412,7 +412,8 @@ class PoolCaptureTests(unittest.TestCase):
     def test_nothing_is_added_to_an_nmon_cache(self):
         window = 'data_start: 2026-10-01\ndata_end: 2026-10-01 00:30:00\n'      # as a copied manifest could carry
         full = self.NMON.replace('host-local', 'UTC') + window + 'data_revision: sha256:0\nstates_revision: sha256:0\nsource_type: nmon\n'       # recorded in GMT
-        for manifest in (self.NMON, self.NMON + window, full, 'cache_build_status: success\n' + window):     # the last: before v10, no program named
+        scope = self.NMON + f'cpu_scope: hosts sha256:{"0" * 64}; count=1\n'
+        for manifest in (self.NMON, self.NMON + window, scope, full, 'cache_build_status: success\n' + window):     # the last: before v10, no program named
             for option in (('--append', '--l1-schema', '1', '--endd', '2026-10-01'), ('--append', '--endd', '2026-10-01'), ('--pool-only',)):
                 with self.subTest(manifest=manifest, option=option):
                     self.setUp()

@@ -18,6 +18,7 @@
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,8 +50,9 @@ class PartialCaptureTests(unittest.TestCase):
         before = site.everything()
         r = site.at(where, *flags)
         self.assertNotEqual(r.returncode, 0, flags)
-        self.assertIn(f'[ERROR] The staged data of {names} hold selected LPARs only (nfit-stage-influxdb --vms or --vmfile), and {run} covers whole managed systems. '
-                      f'Stage the complete system in another directory (--datadir), or in the place of these data with --mgsys {names} --cleanup. {end}', r.stderr)
+        # The manifests here are of NMON caches, with a line of a selection.
+        self.assertIn(f'[ERROR] The staged data of {names} hold selected LPARs only (nfit-stage-nmon --vms or --vm-list), and {run} covers whole managed systems. '
+                      f'Stage the complete system with nfit-stage-nmon, in another directory (--stagedir) or in the place of these data (--mgsys {names} --cleanup). {end}', r.stderr)
         self.assertEqual(site.everything(), before, flags)
 
     def listed(self, site, *systems):
@@ -113,6 +115,22 @@ class PartialCaptureTests(unittest.TestCase):
                 self.refused(site, f'stage/{ONE}', run, run[0], 'No history was changed.')
             self.refused(site, 'stage', UPDATE[0], '--update-history', 'No history was changed.', f'{ONE},{TWO}')
             self.refused(site, 'stage', (*UPDATE[0], '--mgsys', TWO), '--update-history', 'No history was changed.', TWO)
+
+    def test_each_stager_has_its_own_remedy(self):
+        site = self.site()
+        for system in (ONE, TWO):
+            self.say(site, system, PART)
+        path = os.path.join(site.dir, 'stage', TWO, '.nfit.cache.manifest')
+        with open(path) as fh:
+            text = fh.read()
+        with open(path, 'w') as fh:
+            fh.write(re.sub(r'(?m)^staged_by: .*$', 'staged_by: nfit-stage-influxdb.py v10', text))
+        r = site.at('stage', *CYCLE)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f'[ERROR] The staged data of {TWO} hold selected LPARs only (nfit-stage-influxdb --vms or --vmfile), the staged data of {ONE} hold selected LPARs only '
+                      '(nfit-stage-nmon --vms or --vm-list), and a planning cycle covers whole managed systems. Stage the complete system with nfit-stage-influxdb, in another '
+                      f'directory (--datadir) or in the place of these data (--mgsys {TWO} --cleanup). Stage the complete system with nfit-stage-nmon, in another directory '
+                      f'(--stagedir) or in the place of these data (--mgsys {ONE} --cleanup). Nothing was analysed or written.', r.stderr)
 
     def test_a_directory_of_its_own_shares_the_history(self):
         """review/ stands beside stage/, so its history is that of the complete system."""
@@ -193,7 +211,8 @@ class PartialCaptureTests(unittest.TestCase):
         self.say(site, ONE, PART)
         r = forecast()
         self.assertEqual((r.returncode, site.files()), (2, before), r.stdout[-1000:])
-        self.assertIn('the staged data hold selected LPARs only', r.stderr)
+        self.assertIn('the staged data hold selected LPARs only (nfit-stage-nmon --vms or --vm-list)', r.stderr)
+        self.assertIn('Stage the complete system with nfit-stage-nmon, and give its directory', r.stderr)
         self.assertIn('No history was changed.', r.stderr)
         for line in (WHOLE, ''):
             self.say(site, ONE, line)
