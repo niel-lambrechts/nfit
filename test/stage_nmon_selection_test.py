@@ -9,12 +9,17 @@
 #              twice, a time window that is none;
 #            - systems alone, LPARs alone and both sources of LPAR names together
 #              stage what they name, on a first run and with --cleanup;
-#            - an LPAR in no recording is said, and stops a replacement.
+#            - an LPAR in no recording is said, and stops a replacement;
+#            - --startd and --endd take whole days of the host the program runs on.
 # USAGE    : python3 test/stage_nmon_selection_test.py
 # ==============================================================================
 import os
 import shutil
+import subprocess
+import time
 import unittest
+from datetime import datetime
+from unittest import mock
 
 from stage_nmon_discovery_test import DiscoveryCase, recording
 
@@ -100,6 +105,27 @@ class SelectionTests(DiscoveryCase):
         r = self.stage('--cleanup', '--mgsys', 'DEMO001,DEMO009')
         self.assertEqual((r.returncode, ('app1', 2) in self.rows(), sorted(self.staged_lpars())), (1, True, ['DEMO001', 'DEMO002']), r.stderr)
         self.assertIn('Error: DEMO009 was not staged: No NMON file of this system is in the selected period.', r.stderr)
+
+
+class DayTests(DiscoveryCase):
+
+    def test_the_days_of_a_window_are_those_of_this_host(self):
+        self.addCleanup(time.tzset)
+        for zone in ('America/New_York', 'Africa/Johannesburg', 'UTC', 'Europe/London'):
+            for first, last, after in (((2026, 2, 1), (2026, 2, 28), (2026, 3, 1)), ((2026, 3, 8), (2026, 3, 29), (2026, 3, 30))):      # clocks change on 8 and 29 March
+                with self.subTest(zone=zone, first=first), mock.patch.dict(os.environ, TZ=zone):
+                    time.tzset()
+                    shutil.rmtree(os.path.join(self.dir, 'stage'), True)
+                    for name, moment in (('before', datetime(*first).timestamp() - 1), ('first', datetime(*first).timestamp()), ('last', datetime(*after).timestamp() - 1), ('after', datetime(*after).timestamp())):
+                        self.write(recording(name, 1), f'{name}.nmon')
+                        os.utime(os.path.join(self.dir, 'demo', f'{name}.nmon'), (moment, moment))
+                    for flags, expected in ((('--startd', '{}-{:02}-{:02}'.format(*first), '--endd', '{}-{:02}-{:02}'.format(*last)), ['first', 'last']),
+                                            (('--startd', '{}-{}-{}'.format(*first)), ['after', 'first', 'last']), (('--endd', '{}-{:02}-{:02}'.format(*last)), ['before', 'first', 'last'])):
+                        r = self.in_zone(zone, '--cleanup', *flags)
+                        self.assertEqual((r.returncode, sorted(vm for vm, _ in self.rows())), (0, expected), r.stderr)
+
+    def in_zone(self, zone, *flags):
+        return subprocess.run(['./nfit-stage-nmon', '--srcdir', 'demo', *flags], cwd=self.dir, env=dict(os.environ, TZ=zone), capture_output=True, text=True, timeout=300)
 
 
 if __name__ == '__main__':
