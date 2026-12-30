@@ -3027,6 +3027,23 @@ def lpars_left_out(client, serial, serial_dir, run_vms, data_start, cutoff):
     return left_out
 
 
+def first_data_day(data_path):
+    """The day of the first row of an L1 file, or None."""
+    with open(data_path, encoding='utf-8') as fh:
+        fh.readline()
+        return fh.readline()[:10] or None
+
+
+def unstaged_message(names, hosts, cache_dir):
+    """What a run says of the requested systems, or LPARs (hosts given), that it staged nothing for."""
+    lines = [f"ERROR: {len(names)} requested {'LPAR(s)' if hosts else 'managed system(s)'} not staged: "
+             'InfluxDB gave no usable readings and configuration for the period.']
+    for name in names:
+        end = None if hosts else find_last_valid_physc_timestamp(os.path.join(cache_dir, name, '.nfit.cache.data'))
+        lines.append(f'  - {name}' + (f': its cache is as it was and ends at {end}' if end else ''))
+    return '\n'.join(lines)
+
+
 def nmon_staged_cache(serial_dir):
     """
     Whether a cache directory holds data of nfit-stage-nmon. Its timestamps are
@@ -3224,7 +3241,8 @@ def main():
     parser.add_argument("--max-cache-days", type=int, default=180, dest="max_cache_days",
         help="Emit a warning when the total cache span after appending exceeds this many days (0 = unlimited, default: 180).")
     parser.add_argument("--show-cache-info", action="store_true", dest="show_cache_info",
-        help="Print the cached data window for each discovered serial and exit without querying InfluxDB.")
+        help="Print the cached data window of every system in the cache directory and exit without querying\n"
+             "InfluxDB. The target option is required and does not limit the list.")
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE, dest="chunk_size",
         help=f"Points per line of the chunked InfluxDB response (default: {DEFAULT_CHUNK_SIZE}).")
     parser.add_argument("--l1-schema", type=int, choices=(1, 2), default=None, dest="l1_schema",
@@ -3447,6 +3465,13 @@ def main():
             serial_original_starts[serial] = m['data_start'][:10]
 
         if startd_for_query > endd_for_query:
+            not_cached = [s for s in mgsys_list if s not in known]
+            if hosts:
+                cached = set().union(*(cached_lpar_ends(os.path.join(cache_dir, s)) for s in known))
+                not_cached = [h for h in hosts if h not in cached]
+            if not_cached:
+                print(unstaged_message(not_cached, hosts, cache_dir), file=sys.stderr)
+                sys.exit(1)
             print(f"Cache is already up to date (earliest data_end: {earliest_end}). Nothing to append.")
             sys.exit(0)
 
@@ -3485,6 +3510,7 @@ def main():
     lock_path = os.path.join(cache_dir, '.nfit.cache.lock')
     master_temp_filename = None
     pool_exit_status = 0
+    acquisition_exit_status = 0
     collection = {}          # serial -> what was written, for the collection summary
 
     try:
@@ -3525,8 +3551,9 @@ def main():
             )
 
             if not discovered_vms:
-                print("\nNo VMs with performance data found in the specified time window. Nothing to do.")
-                sys.exit(0)
+                print("\nNo VMs with performance data found in the specified time window. Nothing was changed.")
+                print(unstaged_message(hosts or mgsys_list, hosts, cache_dir), file=sys.stderr)
+                sys.exit(1)
 
             # Determine the effective cache end by scanning backward through the sorted
             # master file for the last row with a valid PhysC value.  InfluxDB ingestion
@@ -3636,11 +3663,20 @@ def main():
                     if args.verbose:
                         for vm in sorted(list(vms_with_missing_config)): print(f"  - Skipped VM: {vm}")
 
+            # Configuration reaches back further than the period. A system none of whose LPARs has a reading in it is not
+            # staged: an empty cache would take the place of its data.
+            for serial in [s for s, data in data_by_serial.items() if not set(data['states']) & set(vm_last_epoch)]:
+                del data_by_serial[serial]
+
             # Every system is checked before the first is written: a refused run changes nothing.
             conflicts = {}
             for serial, data in data_by_serial.items():
                 serial_dir = os.path.join(cache_dir, serial)
                 reason = scope_conflict(serial_dir, hosts, args.append, args.cleanup)
+                # The replacement of a cache of selected LPARs must hold each of them.
+                lost = [] if args.append or hosts is None else sorted(set(cached_lpar_ends(serial_dir)) & set(hosts) - set(vm_last_epoch))
+                if not reason and lost:
+                    reason = f"it holds {', '.join(lost)}, without readings in the period, and would lose them"
                 if (not reason and args.append and serial in serial_append_cutoffs
                         and 'cpu_scope' not in read_cache_manifest(os.path.join(serial_dir, '.nfit.cache.manifest'))):
                     left_out = lpars_left_out(client, serial, serial_dir, set(data['states']) & set(vm_last_epoch),
@@ -3658,6 +3694,7 @@ def main():
             if not data_by_serial:
                 print("No complete VM configuration states could be built. No cache files will be written.", file=sys.stderr)
 
+            staged_vms = set()
             for serial, data in data_by_serial.items():
                 print(f"  - Processing serial: {serial}")
                 serial_cache_dir = os.path.join(cache_dir, serial)
@@ -3743,6 +3780,15 @@ def main():
                       f"{rows_trimmed:,} tail rows discarded). "
                       f"[DONE: {format_duration(time.time() - perf_cache_start)}]")
 
+                # The end of this system's own data, not of the run: another system can have gone on for longer.
+                own_end = find_last_valid_physc_timestamp(cache_data_path)
+                if own_end is None:
+                    print(f"    WARNING: {serial} has no PhysC reading in the period and is not staged.", file=sys.stderr)
+                    _discard_work_dir(serial_cache_dir)
+                    if not os.listdir(serial_cache_dir):
+                        os.rmdir(serial_cache_dir)
+                    continue
+
                 # --- Create / Update Configuration State Cache (.nfit.cache.states) ---
                 state_cache_start  = time.time()
                 published_states_path = os.path.join(serial_cache_dir, '.nfit.cache.states')
@@ -3771,13 +3817,12 @@ def main():
                       f"[DONE: {format_duration(time.time() - state_cache_start)}]")
 
                 # --- Write Manifest and ID Files ---
-                # data_end is derived from the trimmed effective_end_str (last row with
-                # valid PhysC), not from the raw InfluxDB max timestamp.  It is stored
-                # here as a cheap cached copy; the L1 cache file itself remains the
-                # source of truth and the reverse-scan fallback for --append mode.
-                manifest_data_start = serial_original_starts.get(serial, min_ts.strftime('%Y-%m-%d')) \
-                    if args.append else min_ts.strftime('%Y-%m-%d')
-                manifest_data_end   = effective_end_str  # Full timestamp; L1 cache is source of truth.
+                # data_start and data_end are those of the file of this system: its first row and its
+                # last row with a valid PhysC.  They are stored here as a cheap cached copy; the L1
+                # cache file itself remains the source of truth and the reverse-scan fallback for
+                # --append mode.
+                manifest_data_start = (serial_original_starts.get(serial) if args.append else None) or first_data_day(cache_data_path)
+                manifest_data_end   = own_end
 
                 if args.max_cache_days > 0:
                     try:
@@ -3829,18 +3874,19 @@ def main():
                                    wait_s=args.publish_wait)
 
                 print(f"    - InfluxDB cache location: {serial_cache_dir}")
+                staged_vms |= set(data['states']) & set(vm_last_epoch)
 
             print(f"[DONE: {format_duration(time.time() - phase4_start_time)}]")
 
             # --- Phase 5: Processor-pool evidence (optional; CPU files are final) ---
             pool_results = {}
-            if args.pool_capture != 'off' and data_by_serial:
+            if args.pool_capture != 'off' and collection:
                 print("\n## Phase 5: Processor-Pool Evidence")
                 pool_scope = ('managed system' if args.mgsys else
                               'hosts (--vms/--vmfile): pools seen only through the selected hosts')
                 pool_results = run_pool_capture(
                     client, db_config['DATABASE'],
-                    {serial: os.path.join(cache_dir, serial) for serial in data_by_serial},
+                    {serial: os.path.join(cache_dir, serial) for serial in collection},
                     entity_filter, (start_ns, end_exclusive_ns), args.slice_hours, args.chunk_size,
                     tmp_dir, args.pool_capture, pool_scope, args.publish_wait)
                 incomplete = sorted(s for s, (status, _) in pool_results.items() if status != 'complete')
@@ -3853,6 +3899,10 @@ def main():
                 print()
                 print('\n'.join(collection_summary_lines(collection, args.l1_schema, args.pool_capture,
                                                          pool_results, args.append)))
+            unstaged = [h for h in hosts if h not in staged_vms] if hosts else [s for s in mgsys_list if s not in collection]
+            if unstaged:
+                print('\n' + unstaged_message(unstaged, hosts, cache_dir), file=sys.stderr)
+                acquisition_exit_status = 1
 
     except PublicationError as e:
         print(f"\nERROR: publication failed: {e}", file=sys.stderr)
@@ -3872,8 +3922,10 @@ def main():
         print("----------------------------------------------------------------------")
         total_duration = time.time() - script_start_time
         print(f"Staging complete. Total execution time: {format_duration(total_duration)}")
-    if pool_exit_status:
-        sys.exit(pool_exit_status)
+    # A failed publication (4) comes before requested data that is missing (1), and that before incomplete pool evidence (3).
+    exit_status = 4 if pool_exit_status == 4 else acquisition_exit_status or pool_exit_status
+    if exit_status:
+        sys.exit(exit_status)
 
 if __name__ == "__main__":
     main()
