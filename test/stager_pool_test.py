@@ -346,8 +346,8 @@ class PoolCaptureTests(unittest.TestCase):
         self.assertEqual([x for x in after if not x.startswith('pool_')], lines_before)  # revisions verbatim
         m = self.manifest('S1')
         self.assertEqual((m['pool_capture_status'], m['pool_capture_mode']), ('complete', 'pool-only'))
-        # The staging window: whole UTC days, ending at 23:59:59 + 1 ns.
-        end = self.st.utc_date_to_ns('2026-10-01', '23:59:59') + 1
+        # The staging window: whole UTC days, ending at the midnight after the last.
+        end = self.st.utc_date_to_ns('2026-10-02')
         self.assertEqual(m['pool_window_ns'], f'[{DAY_NS}, {end})')
         self.assertEqual(len(self.pool_rows('S1')) - 1, 360)
         self.assertFalse(os.path.exists(self.path('S2', self.st.POOL_OBSERVATIONS_FILE)))

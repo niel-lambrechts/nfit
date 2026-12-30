@@ -84,7 +84,7 @@ def build_dataset():
                 'fields': {'physical_consumed': 1.5}})
     # Window boundaries (window is 2026-10-01 .. 2026-10-03 inclusive).
     for t, value in ((base - 1000, 7.0),                                   # 1 µs before start: excluded
-                     (base + 3 * 86400 * NS - NS // 2, 7.1),               # 23:59:59.5 on the last day: excluded
+                     (base + 3 * 86400 * NS - NS // 2, 7.1),               # 23:59:59.5 on the last day: after the window of the legacy stager
                      (base + 3 * 86400 * NS, 7.2)):                        # next day 00:00:00: excluded
         pts.append({'measurement': 'cpu_util', 'time_ns': t, 'tags': {'host': 'vm01', 'serial_no': 'SER1'},
                     'fields': {'physical_consumed': value}})
@@ -103,6 +103,7 @@ class AcquisitionTests(unittest.TestCase):
         cls.port = cls.fake.start()
         cls.client = InfluxDBClient(host='127.0.0.1', port=cls.port, database='nmon', retries=1)
         cls.start_ns = cls.new.utc_date_to_ns('2026-10-01')
+        # The window of the legacy stager, for the comparison with it. That of the program: stager_day_end_test.py.
         cls.end_exclusive_ns = cls.new.utc_date_to_ns('2026-10-03', '23:59:59') + 1
         cls.serial_filter = "(\"serial_no\" = 'SER1')"
         cls.host_filter = "(host = 'vm01' OR host = 'vm05')"
