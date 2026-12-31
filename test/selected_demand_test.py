@@ -362,7 +362,7 @@ my $code = "package UUT; use strict; use warnings; our \$MANDATORY_PEAK_PROFILE_
           . "our \$vms_config = " . (defined $zone ? "{ global => { timezone => '$zone' } }" : 'undef') . ";\n"
           . "our (%PROFILES_CFG_CALENDARS, %PROFILE_CALENDAR, %PROFILE_CALENDAR_NAMED); our \@STANDARD_CALENDAR_KEYS = ('none', 'none+no-weekends', 'online', 'online+no-weekends', 'batch', 'batch+no-weekends'); our \@CALENDAR_DAY_NAMES = qw(sun mon tue wed thu fri sat);\n";
 $src =~ /^(my \$DEFAULT_MANDATORY_PEAK_PROFILE_FLAGS = .*?;)$/m or die "no default flags\n"; my $d = $1; $d =~ s/^my /our /; $code .= "$d\n";
-for my $name (qw(load_profile_definitions _profile_definitions_fingerprint _fingerprint_site_terms _calendars_resolve _calendars_standard _calendar_build _calendar_parse _calendar_flags _calendar_days_text)) { $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "no $name\n"; $code .= "$1\n"; }
+for my $name (qw(load_profile_definitions _smoothing_setting_errors _profile_definitions_fingerprint _fingerprint_site_terms _calendars_resolve _calendars_standard _calendar_build _calendar_parse _calendar_flags _calendar_days_text)) { $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "no $name\n"; $code .= "$1\n"; }
 $src =~ /^(# Ensure the mandatory peak helper profile exists.*?^\@profiles = \(\@ordered, \@rest\);)$/ms or die "no normalisation block\n";
 my $block = $1; $block =~ s/^\s*print STDERR .*$//mg; $block =~ s/\bmy \$MANDATORY_PEAK_ABSRUNQ_KEY;\s*\{.*?\n\}\n//s;
 $code .= "sub fingerprint_of { my (\$path) = \@_; our \@profiles = load_profile_definitions(\$path);\n$block\nmy \@e = _calendars_resolve(\\\@profiles, {});\ndie join(';', \@e) if \@e;\nreturn _profile_definitions_fingerprint(\\\@profiles); }\n";
