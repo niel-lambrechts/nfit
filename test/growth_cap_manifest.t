@@ -20,10 +20,10 @@ my $SRC = $ENV{NFIT_PROFILE} or die "NFIT_PROFILE not set\n";
 open my $fh, '<', $SRC or die "cannot read $SRC: $!\n";
 my $src = do { local $/; <$fh> };
 close $fh;
-$src =~ /^(sub build_transform_manifest\s*\{.*?^\})/ms or die "could not extract build_transform_manifest\n";
+my $subs = join("\n", map { $src =~ /^(sub $_\s*\{.*?^\})/ms ? $1 : die "could not extract $_\n" } qw(_profile_options build_transform_manifest));
 eval "package UUT; use Scalar::Util qw(looks_like_number); "
    . "our (\$DEFAULT_AVG_METHOD, \$DEFAULT_DECAY_LEVEL, \$DEFAULT_NFIT_RUNQ_AVG_METHOD, \$MANDATORY_PEAK_PROFILE_FOR_HINT, "
-   . "\$runq_perc_behavior_mode) = ('ema', 'medium', 'ema', 'Peak_P-99W1', 'match'); $1 1;"
+   . "\$runq_perc_behavior_mode) = ('ema', 'medium', 'ema', 'Peak_P-99W1', 'match'); $subs 1;"
     or die "harness eval failed: $@\n";
 
 # The PhysC directives of a profile in a manifest built from [name, flags] pairs.

@@ -27,10 +27,10 @@ BUILD = r'''
 use strict; use warnings; use JSON;
 my ($src, $name, $flags) = @ARGV;
 open my $fh, '<', $src or die; my $s = do { local $/; <$fh> }; close $fh;
-$s =~ /^(sub build_transform_manifest\s*\{.*?^\})/ms or die "could not extract build_transform_manifest\n";
+my $subs = join("\n", map { $s =~ /^(sub $_\s*\{.*?^\})/ms ? $1 : die "could not extract $_\n" } qw(_profile_options build_transform_manifest));
 eval "package UUT; use Scalar::Util qw(looks_like_number); "
    . "our (\$DEFAULT_AVG_METHOD, \$DEFAULT_DECAY_LEVEL, \$DEFAULT_NFIT_RUNQ_AVG_METHOD, \$MANDATORY_PEAK_PROFILE_FOR_HINT, "
-   . "\$runq_perc_behavior_mode) = ('ema', 'medium', 'ema', 'Peak_P-99W1', 'match'); $1 1;" or die $@;
+   . "\$runq_perc_behavior_mode) = ('ema', 'medium', 'ema', 'Peak_P-99W1', 'match'); $subs 1;" or die $@;
 print JSON->new->canonical->encode(UUT::build_transform_manifest([ { name => $name, flags => $flags } ], 'ema', 'match'));
 '''
 

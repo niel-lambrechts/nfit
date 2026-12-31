@@ -20,7 +20,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 
 my $code = '';
-for my $name (qw(_episode_class _episode_class_of_population _calendar_shift_tails _calendar_operating_day _episode_new _episode_add _episode_expected _episode_result _episode_above
+for my $name (qw(_profile_options _episode_class _episode_class_of_population _calendar_shift_tails _calendar_operating_day _episode_new _episode_add _episode_expected _episode_result _episode_above
                  _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for _cpu_credible_limit
                  _capped_work_tracker _capped_work_add _capped_work_result _capped_readings_above _capped_evidence_gap _capped_reduction _capped_work_record _capped_exposure_count _count_text
                  _capped_level_text _capped_action_sentences _capped_action _ceil_to_granule _entitlement_granule _capped_work_for _capped_work_bound _capped_work_target _structural_shown_value

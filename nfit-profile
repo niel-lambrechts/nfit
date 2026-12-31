@@ -1713,6 +1713,11 @@ if (scalar @csv_visible_profiles < scalar @profiles) {
 } else {
     print STDERR "    ✓ Loaded " . scalar(@profiles) . " workload profiles\n";
 }
+if (my @hours_now_read = map { $_->{name} } grep { $_->{before} } @profiles)
+{
+    print STDERR "    [INFO] Hours read wherever they stand in nfit_flags: " . join(', ', @hours_now_read)
+        . ". Versions before 31 December 2026 passed them over; what they stored for these profiles is not taken as current.\n";
+}
 # Refused before anything is analysed or written: what the profiles do not request is not calculated.
 my $runq_lists_given = _options_given(\@option_spec, \@original_argv);
 if ($runq_lists_given->{'runq-norm-percentiles'} || $runq_lists_given->{'runq-abs-percentiles'})
@@ -6502,9 +6507,15 @@ sub load_profile_definitions {
             } elsif ($key eq 'calendar') {
                 # The profile's calendar, by name; resolved to flags by _calendars_resolve (v10 step 1b).
                 $current_profile->{calendar} = lc($value);
+            } else {
+                # Passed over before 31 December 2026: a misspelt 'calendar' left the profile on all hours.
+                die "[ERROR] $filepath line $.: profile [$current_profile->{name}]: '$key' is not a setting of a profile. Use nfit_flags, calendar, "
+                    . "csv_output or runq_modifier_behavior.\n";
             }
         } elsif ($current_profile && $last_key eq 'nfit_flags') { # Continuation of nfit_flags
             $current_profile->{flags} .= " $line";
+        } elsif ($current_profile) {
+            die "[ERROR] $filepath line $.: profile [$current_profile->{name}]: '$line' belongs to no setting. A continuation line of nfit_flags follows nfit_flags.\n";
         }
     }
     close $fh;
@@ -6525,76 +6536,142 @@ sub load_profile_definitions {
     my @errors;
     foreach my $p_ref (@valid_profiles)
     {
-        push @errors, map { "  - profile [$p_ref->{name}]: $_\n" } _smoothing_setting_errors($p_ref->{flags});
+        push @errors, map { "  - profile [$p_ref->{name}]: $_\n" } @{ _profile_options($p_ref->{flags}, 1)->{errors} };
+        _profile_hours_as_read_before($p_ref);
     }
-    die "[ERROR] $filepath: smoothing settings that are not valid. Nothing was analysed.\n" . join('', @errors) if (@errors);
+    die "[ERROR] $filepath: profile options that are not valid. Nothing was analysed.\n" . join('', @errors) if (@errors);
     return @valid_profiles;
 }
 
-# What is wrong with the smoothing settings in a profile's flags (31 December 2026): --avg-method, --decay and
-# --runq-decay, each written as '--name value'. The expressions that read them (build_transform_manifest) take a part of a
-# malformed value and pass over any other form, and the engine then smoothed with the default or not at all. So every word
-# that names averaging or decay has to be one of the three in full, or another option of nfit, and every option has to be
-# one of nfit: a misspelt --decay is not found otherwise. Returns a list of texts, empty where all is well. Pure.
-sub _smoothing_setting_errors
+# Until 31 December 2026 the transform manifest read -online, -batch and -no-weekends only after a space: as the first
+# option of nfit_flags, or after a tab, one was passed over, and the profile measured more hours than it says. The file is
+# the same, and what it means is not. So such a profile gets another fingerprint ('@hours=any-place', which nfit-forecast
+# gives it too) and what was made from the other hours is not taken as current; every other profile keeps its own.
+# {before} is the profile as it was read then, for records that state no more than the fingerprint
+# (_profiles_of_fingerprint). Quotation marks around the whole of nfit_flags are taken off the flags; the fingerprint
+# keeps the text as written.
+sub _profile_hours_as_read_before
 {
-    my ($flags) = @_;
-    my $levels = 'low, medium, high, very-high or extreme';
-    my %values = (
-        '--avg-method' => [ qr/^(?:sma|ema)\z/i, 'sma or ema' ],
-        '--decay'      => [ qr/^(?:low|medium|high|very-high|extreme)\z/i, $levels ],
-        '--runq-decay' => [ qr/^(?:low|medium|high|very-high|extreme)\z/i, $levels ],
+    my ($profile) = @_;
+    my $written = $profile->{flags} // '';
+    (my $flags = $written) =~ s/^\s*(["'])(?=-)(.*)\1\s*$/$2/s;
+    return if ($flags eq $written && $written !~ /(?:^|[^ \-])-(?:online|batch|no-weekends)(?=[\s"']|\z)/);
+    @$profile{qw(flags flags_written)} = ($flags, $written);
+    return if ($written !~ /(?:^|[^ \-])-(?:online|batch|no-weekends)(?=[\s"']|\z)/);
+    (my $read = $flags) =~ s/(?:^|(?<=[^ \-]))-(?:online|batch|no-weekends)(?=[\s"']|\z)//g;
+    $profile->{before} = { %$profile, flags => $read };
+    $profile->{flags_written} = "$written \@hours=any-place";
+    return;
+}
+
+# ==============================================================================
+# SUBROUTINE: _profile_options
+# PURPOSE:    The one reading of a profile's nfit_flags (31 December 2026): the transform manifest, the calendars and
+#             episodes, and the check of the profile file take a profile's options from here. An option counts wherever it
+#             stands. The options are those a profile has. The other options of nfit belong to a run and are refused.
+# ARGUMENTS:  1. the flags, as written or as resolved (--calendar cal-<name> is added by _calendars_resolve)
+#             2. (optional) 1 where a user wrote them: --calendar is then refused, and -p has to be there
+# RETURNS:    { percentile, window, filter, avg_method, decay, runq_decay, runq_norm, runq_abs, growth_cap (as written;
+#             undef where not given), hours => none|online|batch|cal-<name>, no_weekends, growth, clipping, peak => 0|1,
+#             errors => [ texts ] }. Pure.
+# ==============================================================================
+sub _profile_options
+{
+    my ($flags, $as_written) = @_;
+    my $percentage = sub { return ($_[0] =~ /^(?:\d+(?:\.\d+)?|\.\d+)\z/ && $_[0] <= 100) ? 1 : 0 };
+    my $level = [ sub { return $_[0] =~ /^(?:low|medium|high|very-high|extreme)\z/i }, 'low, medium, high, very-high or extreme' ];
+    # The options with a value: the field, the check of the whole value, and what it takes.
+    my %value = (
+        '-p'                             => [ 'percentile', $percentage, 'a percentile from 0 to 100' ],
+        '-w'                             => [ 'window', sub { return $_[0] =~ /^0*[1-9]\d*\z/ }, 'whole minutes, 1 or more' ],
+        '--filter-above-perc'            => [ 'filter', $percentage, 'a percentile from 0 to 100' ],
+        '--avg-method'                   => [ 'avg_method', sub { return $_[0] =~ /^(?:sma|ema)\z/i }, 'sma or ema' ],
+        '--decay'                        => [ 'decay', @$level ],
+        '--runq-decay'                   => [ 'runq_decay', @$level ],
+        '--runq-norm-perc'               => [ 'runq_norm', undef, 'percentiles from 0 to 100, such as "50,90"' ],
+        '--runq-abs-perc'                => [ 'runq_abs', undef, 'percentiles from 0 to 100, such as "50,90"' ],
+        '--max-growth-inflation-percent' => [ 'growth_cap', sub { return $_[0] =~ /^\d+\z/ && $_[0] <= 200 }, 'a whole number from 0 to 200' ],
+        '--calendar'                     => [ 'calendar', sub { return $_[0] =~ /^cal-[a-z0-9_-]+\z/ }, 'cal-<name>' ],
     );
-    my %of_nfit = map { ($_ => 1) } qw(
-        manifest physc-data pc runq-data rq percentile p window w avg-method decay runq-decay filter-above-perc peak
-        k online batch no-weekends runq-norm-perc runq-abs-perc config nmondir mgsys system serial host startdate s
-        enddate ed round r roundup u vms vm lpar lpars exclude-vms exclude-vm smt runq-avg-method
-        enable-windowed-decay process-window-unit process-window-size decay-half-life-days estimator
-        estimator-shadow operating-day-bounds analysis-reference-date decay-over-states enable-growth-prediction
-        growth-projection-days max-growth-inflation-percent show-states include-states reset-cache
-        enable-clipping-detection profile-label help h verbose v version q quiet show-progress capabilities
-        physb-paired local-timezone calendars calendar
-    );
-    (my $text = $flags // '') =~ s/^\s*(["'])(?=-)(.*)\1\s*$/$2/s;      # quotes around the whole value
+    my %switch = ('-online' => 'online', '-batch' => 'batch', '-no-weekends' => 'no_weekends', '-k' => 'peak', '--peak' => 'peak',
+                  '--enable-growth-prediction' => 'growth', '--enable-clipping-detection' => 'clipping');
+    # Names that can only mean one of these options, and are not read.
+    my %meant = (percentile => '-p', window => '-w', map { (s/^-+//r => $_) } grep { $_ ne '--calendar' } keys %value, keys %switch);
+    my (%o, @errors);
+    (my $text = $flags // '') =~ s/^\s*(["'])(?=-)(.*)\1\s*$/$2/s;         # quotes around the whole value
     my @words = split ' ', $text;
-    my (@errors, %given);
-    for (my $i = 0; $i < @words; $i++)
+    while (@words)
     {
-        my $word = $words[$i];
-        if (my $valid = $values{$word})
+        my $word = shift @words;
+        if ($word =~ /^(--max-growth-inflation-percent)=(.*)/s)           # the one option that has always taken a '=' too
         {
-            my $value = $words[$i + 1];
-            if (!defined $value || $value =~ /^[^\w"']/)
+            $word = $1;
+            unshift @words, $2;
+        }
+        if (exists $switch{$word})
+        {
+            $o{ $switch{$word} } = 1;
+        }
+        elsif ($as_written && $word eq '--calendar')
+        {
+            shift @words if (@words && $words[0] !~ /^[^\w"'.]/);
+            push @errors, "--calendar is not written in nfit_flags. Give the profile a line of its own: calendar = <name>.";
+        }
+        elsif (my $option = $value{$word})
+        {
+            my ($field, $valid, $takes) = @$option;
+            my $given = '';
+            if (@words && $words[0] !~ /^(?:-(?![\d.])|[^\w"'.-])/)
             {
-                push @errors, "$word has no value. Use $valid->[1].";
+                $given = shift @words;
+                if (!$valid)
+                {
+                    # A list may have spaces in it, with or without quotation marks.
+                    my $open = ($given =~ tr/"//) % 2;
+                    while (@words && ($open ? $words[0] !~ /^-[A-Za-z-]/ : $words[0] =~ /^[0-9.,]+\z/))
+                    {
+                        $open = 0 if ($open && $words[0] =~ /"/);
+                        $given .= ' ' . shift @words;
+                    }
+                    my $list = $given;
+                    $list =~ s/^"(.*)"\z/$1/s or !$as_written && $list =~ tr/"//d;
+                    my @percentiles = split /[,\s]+/, $list;
+                    push @errors, "$word '$given' is not valid. Use $takes." if (!@percentiles || $list =~ /^\s*,|,\s*,|,\s*\z/ || grep { !$percentage->($_) } @percentiles);
+                    $given = $list;
+                }
+                elsif (!$valid->($given))
+                {
+                    push @errors, "$word '$given' is not valid. Use $takes.";
+                }
+            }
+            else
+            {
+                push @errors, "$word has no value. Use $takes.";
                 next;
             }
-            $i++;
-            push @errors, "$word '$value' is not valid. Use $valid->[1]." unless ($value =~ $valid->[0]);
-            push @errors, "$word takes one value, and '$words[$i + 1]' follows '$value'. Use $valid->[1]."
-                if (defined $words[$i + 1] && $words[$i + 1] =~ /^[\w"']/);
-            push @errors, "$word is given twice, as '$given{$word}' and '$value'. Give it once."
-                if (defined $given{$word} && lc($given{$word}) ne lc($value));
-            $given{$word} //= $value;
-            next;
+            push @errors, "$word is given twice, as '$o{$field}' and '$given'. Give it once." if (defined $o{$field} && lc($o{$field}) ne lc($given));
+            # As before for what was not checked: the first value counts, and of the growth limit the last.
+            $o{$field} = $given if (!defined $o{$field} || $field eq 'growth_cap');
         }
-        my $names_smoothing = ($word =~ /decay|avg/i);
-        if ($word =~ /^--?([a-z][\w-]*)(?:=|\z)/ && $of_nfit{$1})
+        elsif ($word =~ /^\W*([A-Za-z][\w-]*)/ && (my $right = $meant{ lc($1 =~ s/_/-/gr) }))
         {
-            next unless ($values{"--$1"});          # another option; one of the three stands here in a form that is not read
+            push @errors, "'$word' is not read. Write " . ($value{$right} ? "$right, a space and its value: $value{$right}[2]." : "$right.");
+            shift @words if ($value{$right} && $word !~ /=/ && @words && $words[0] !~ /^[^\w"'.]/);
         }
-        elsif ($word =~ /^[^\w"']/ && !$names_smoothing)
+        elsif ($word =~ /^[^\w"'.]/)
         {
-            push @errors, "'$word' is not an option of nfit.";
-            next;
+            push @errors, "'$word' is not an option of a profile. Options of a run are given to nfit-profile.";
+            shift @words while (@words && $words[0] !~ /^[^\w"'.]/);
         }
-        elsif (!($names_smoothing && $word =~ /^[^\w"']|--/) && $word !~ /^(?:avg-method|decay|runq-decay)(?:=|\z)/i)
+        else
         {
-            next;                                   # the value of another option
+            push @errors, "'$word' belongs to no option.";
         }
-        push @errors, "'$word' is not read. Write --avg-method (sma or ema), --decay or --runq-decay ($levels), with a space before the value.";
     }
-    return @errors;
+    push @errors, '-online and -batch are both given. A profile has one of them.' if ($o{online} && $o{batch});
+    push @errors, "-p is not given. Use $value{'-p'}[2]." if ($as_written && !defined $o{percentile} && !grep { /^'?-*p/ } @errors);
+    return { (map { ($_ => $o{$_}) } map { $_->[0] } values %value), (map { ($_ => $o{$_} ? 1 : 0) } values %switch),
+             hours => ($o{online} ? 'online' : $o{batch} ? 'batch' : $o{calendar} // 'none'), errors => \@errors };
 }
 
 # --- calculate_graduated_burst ---
@@ -9797,10 +9874,8 @@ sub _profile_tier_floor
 sub _episode_class
 {
     my ($flags) = @_;
-    $flags //= '';
-    my ($configured) = ($flags =~ /(?:^|\s)--calendar\s+(cal-[a-z0-9_-]+)/);
-    my $filter = ($flags =~ /(?:^|\s)-{1,2}online\b/) ? 'online' : ($flags =~ /(?:^|\s)-{1,2}batch\b/) ? 'batch' : $configured // 'none';
-    return $filter . '|' . (($flags =~ /(?:^|\s)-{1,2}no-weekends\b/) ? 1 : 0);
+    our %EPISODE_CLASS_OF;                        # asked for every LPAR and profile
+    return $EPISODE_CLASS_OF{ $flags // '' } //= join('|', @{ _profile_options($flags) }{qw(hours no_weekends)});
 }
 
 # The calendar key (population) of an episode class: 'online|1' is online+no-weekends.
@@ -30295,6 +30370,13 @@ sub _profiles_of_fingerprint
     return $PROFILE_MEASUREMENTS_NOW{$key} if (exists $PROFILE_MEASUREMENTS_NOW{$key});
     $PROFILE_MEASUREMENTS_NOW{$key} = undef;
 
+    # The file of today, with the hours it was read with before 31 December 2026 (_profile_hours_as_read_before).
+    if (grep { $_->{before} } @profiles)
+    {
+        my @before = map { $_->{before} ? { %{ $_->{before} }, name => $_->{name} } : $_ } @profiles;
+        return $PROFILE_MEASUREMENTS_NOW{$key} = \@before if (_profile_definitions_fingerprint(\@before) eq $fingerprint);
+    }
+
     # An edit of a profile's flags, as they are run and as they are written.
     my $edited = sub
     {
@@ -30326,8 +30408,7 @@ sub _profiles_of_fingerprint
             # Other hours: the standard class that gives those stated, wherever its flags stood.
             my $text = sub { my ($population) = @_; my $m = _measurement_fields(_measurement_calendar(_calendar_of_vm($population, $of_vm{ $profile->{name} }))); return "$m->{hours} $m->{days}" };
             my $flags = $profile->{flags} // '';
-            my ($class) = $flags =~ /(?:^|\s)-(online|batch)\b/;
-            my $now = ($class // 'none') . ($flags =~ /(?:^|\s)-no-weekends\b/ ? '+no-weekends' : '');
+            my $now = _calendar_population_of_flags($flags);
             my $wanted = do { my $m = _measurement_fields(ranges => $then->{calendar}{ranges}, days => $then->{calendar}{days}); "$m->{hours} $m->{days}" };
             if ($flags !~ /--calendar\b/ && $text->($now) ne $wanted)
             {
@@ -39667,7 +39748,7 @@ sub _calendars_resolve
     {
         next unless (ref($p) eq 'HASH' && defined $p->{calendar});
         my $name = $p->{calendar};
-        if (($p->{flags} // '') =~ /(?:^|\s)-{1,2}(?:online|batch|no-weekends|calendar)\b/)
+        if (_calendar_population_of_flags($p->{flags}) ne 'none')
         {
             push @errors, "profile [$p->{name}] has calendar = $name and hour flags (-online, -batch, -no-weekends) in nfit_flags; give its hours one way";
             next;
@@ -39680,7 +39761,7 @@ sub _calendars_resolve
             next;
         }
         my $flags = _calendar_flags($key);
-        $p->{flags_written} = $p->{flags} // '';
+        $p->{flags_written} //= $p->{flags} // '';
         $p->{flags} = join(' ', grep { $_ ne '' } ($p->{flags} // ''), $flags);
         $p->{calendar_text} = "$name\{$as_written{$name}\}";
     }
@@ -46995,19 +47076,10 @@ sub build_transform_manifest {
 
         # --- Extract all relevant parameters from the profile's flags ---
         # Note: We re-parse these to ensure we respect the exact definition of each profile.
-        my ($p_perc)      = $flags =~ /-p\s+([0-9.]+)/;
-        my ($w_min)       = $flags =~ /-w\s+(\d+)/;
-        my ($avg_method)  = $flags =~ /--avg-method\s+(\w+)/;
-        my ($decay)       = $flags =~ /--decay\s+([\w-]+)/;
-        my ($runq_decay)  = $flags =~ /--runq-decay\s+([\w-]+)/;
-        my ($filter_perc) = $flags =~ /--filter-above-perc\s+([0-9.]+)/;
-        my ($rq_norm_str) = $flags =~ /--runq-norm-perc\s+"?([0-9.,\s]+)"?/;
-        my ($rq_abs_str)  = $flags =~ /--runq-abs-perc\s+"?([0-9.,\s]+)"?/;
-        my $time_filter = 'none';
-        if ($flags =~ / -online\b/)     { $time_filter = 'online'; }
-        elsif ($flags =~ / -batch\b/)   { $time_filter = 'batch'; }
-        elsif ($flags =~ /(?:^|\s)--calendar\s+(cal-[a-z0-9_-]+)/) { $time_filter = $1; }   # a configured calendar (v10 step 1b)
-        my $no_weekends = ($flags =~ / -no-weekends\b/) ? 1 : 0;
+        my $options = _profile_options($flags);
+        my ($p_perc, $w_min, $avg_method, $decay, $runq_decay, $filter_perc, $rq_norm_str, $rq_abs_str)
+            = @$options{qw(percentile window avg_method decay runq_decay filter runq_norm runq_abs)};
+        my ($time_filter, $no_weekends) = @$options{qw(hours no_weekends)};             # a configured calendar: cal-<name>
 
         # --- 1. PhysC Transform ---
         my $physc_method = $avg_method // $DEFAULT_AVG_METHOD;
@@ -47029,17 +47101,13 @@ sub build_transform_manifest {
             my $p_directives = $manifest{$physc_key}{profiles}{$p_name} //= {};
             push @{ $p_directives->{percentiles} }, $p_perc;
 
-            $p_directives->{enable_growth} = 1 if ($flags =~ /--enable-growth-prediction\b/);
+            $p_directives->{enable_growth} = 1 if ($options->{growth});
             # The profile's own growth cap travels with its directives: without it the engine falls back to its
             # default (25%) and the configured value is ignored. The last value given wins, as with the engine's own
             # option parser; an explicit 0 is kept.
-            if ($p_directives->{enable_growth})
-            {
-                my @caps = ($flags =~ /--max-growth-inflation-percent(?:\s+|=)(\d+)\b/g);
-                $p_directives->{max_growth_inflation_percent} = $caps[-1] + 0 if (@caps);
-            }
-            $p_directives->{enable_clipping} = 1 if ($flags =~ /--enable-clipping-detection\b/);
-            $p_directives->{calculate_peak} = 1 if ($p_name eq $MANDATORY_PEAK_PROFILE_FOR_HINT || $flags =~ /-k\b|--peak\b/);
+            $p_directives->{max_growth_inflation_percent} = $options->{growth_cap} + 0 if ($p_directives->{enable_growth} && defined $options->{growth_cap});
+            $p_directives->{enable_clipping} = 1 if ($options->{clipping});
+            $p_directives->{calculate_peak} = 1 if ($p_name eq $MANDATORY_PEAK_PROFILE_FOR_HINT || $options->{peak});
         }
 
         # --- 2. RunQ Transforms ---

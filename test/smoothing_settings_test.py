@@ -12,8 +12,7 @@
 #              2. nfit refuses them as options and in a manifest;
 #              3. valid settings are accepted in the forms that were read before, and
 #                 mean the same. Peak PhysC is the same with every setting, with and
-#                 without the sample store;
-#              4. the options nfit-profile knows are those that nfit reads.
+#                 without the sample store.
 # USAGE    : python3 test/smoothing_settings_test.py
 # ==============================================================================
 import csv
@@ -47,14 +46,14 @@ REFUSED = [
     ('--avg-method', '--avg-method has no value. Use sma or ema.'),
     ('--decay meduim', f"--decay 'meduim' is not valid. Use {LEVELS}."),
     ('--decay high,', "--decay 'high,' is not valid"),
-    ('--decay high low', "--decay takes one value, and 'low' follows 'high'"),
+    ('--decay high low', "'low' belongs to no option"),
     ('--decay high --decay low', "--decay is given twice, as 'high' and 'low'"),
     ('--decay --runq-decay low', f'--decay has no value. Use {LEVELS}.'),
     ('--decay=high', "'--decay=high' is not read"),
     ('-decay high', "'-decay' is not read"),
     ('\u2013decay high', 'decay\' is not read'),
     ('--Decay high', "'--Decay' is not read"),
-    ('--decya high', "'--decya' is not an option of nfit"),
+    ('--decya high', "'--decya' is not an option of a profile"),
     ('--runq-decay meduim', f"--runq-decay 'meduim' is not valid. Use {LEVELS}."),
     ('--runq-decay=low', "'--runq-decay=low' is not read"),
     ('--runq-decay none', "--runq-decay 'none' is not valid"),
@@ -65,7 +64,7 @@ RUNS = [*MODELS, ('--decay-over-states', '--cycle', 'cycle'), ('--update-history
 # Forms that were read before, and the setting each one is.
 SAME = [('', '--avg-method ema --decay medium --runq-decay medium'), ('--avg-method EMA --decay Medium', '--avg-method ema --decay medium'),
         ('--avg-method SMA', '--avg-method sma'), ('--decay high', '--decay high --runq-decay high'), ('--decay high --decay high', '--decay high'),
-        ('--decay very-high --runq-decay extreme --enable-windowed-decay --runq-avg-method=sma', '--decay very-high --runq-decay extreme')]
+        ('--decay very-high --runq-decay extreme --decay Very-High', '--decay very-high --runq-decay extreme')]
 
 
 @unittest.skipUnless(perl_ready(), 'perl with JSON and List::MoreUtils needed')
@@ -169,7 +168,7 @@ class SmoothingSettingsTests(unittest.TestCase):
                              (('--avg-method', 'none'), "--avg-method 'none' is not valid"), (('--avg-method=',), 'avg-method requires an argument'),
                              (('--avg-method', 'ema-bad'), "--avg-method 'ema-bad' is not valid"),
                              (('--decay', 'meduim'), f"--decay 'meduim' is not valid. Use {LEVELS}."),
-                             (('--decay', '--runq-decay', 'low'), "--decay '--runq-decay' is not valid"), (('--decay',), 'decay requires an argument'),
+                             (('--decay', '--runq-decay', 'low'), "'low' belongs to no option"), (('--decay',), 'decay requires an argument'),
                              (('--runq-decay', 'meduim'), f"--runq-decay 'meduim' is not valid. Use {LEVELS}."),
                              (('--runq-avg-method', 'emma'), "--runq-avg-method must be 'none', 'sma', or 'ema'")):
             for model in MODELS:
@@ -233,12 +232,6 @@ class SmoothingSettingsTests(unittest.TestCase):
                 sizes.add((setting, row['Target EC']))
         self.assertEqual(len(sizes), 4, 'both reading paths give the same size for a setting')
         self.assertGreater(len({size for _, size in sizes}), 1)
-
-    def test_the_options_known_are_those_of_the_engine(self):
-        block = re.search(r'^GetOptions\((.*?)^\) or die', (self.dir / 'nfit').read_text(), re.M | re.S).group(1)
-        read = {name for spec in re.findall(r"^\s*'([a-z][\w|-]*)[=:!]?[a-z]*'\s*=>", block, re.M) for name in spec.split('|')}
-        known = re.search(r'my %of_nfit = map \{.*?\} qw\((.*?)\);', (self.dir / 'nfit-profile').read_text(), re.S).group(1).split()
-        self.assertEqual(sorted(known), sorted(read))
 
 
 if __name__ == '__main__':

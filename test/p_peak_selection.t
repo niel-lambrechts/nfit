@@ -23,7 +23,7 @@ my $code = '';
 for my $name (qw(_peak_view_name _episode_population _episode_class_of_population _calendar_shift_tails _calendar_operating_day
                  _episode_new _episode_add _episode_result _episode_minutes_for _calendar_build _calendars_standard _profile_calendar
                  _p_peak_candidate_populations _p_peak_selection _p_peak_selection_lines _p_peak_selection_record _profile_peak_view
-                 _calendar_population_of_flags _episode_class))
+                 _calendar_population_of_flags _profile_options _episode_class))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name from $SRC\n";
     $code .= "$1\n\n";

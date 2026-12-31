@@ -30,7 +30,7 @@ my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse List::Uti
          . "                'online+no-weekends' => [ [ [ 480, 1020 ] ], [ 1 .. 5 ] ], 'batch+no-weekends' => [ [ [ 0, 360 ], [ 1080, 1440 ] ], [ 1 .. 5 ] ],\n"
          . "                batch => [ [ [ 0, 360 ], [ 1080, 1440 ] ], [ 0 .. 6 ] ], 'cal-late' => [ [ [ 720, 1200 ] ], [ 1 .. 5 ] ]);\n"
          . "sub _profile_calendar { my \$c = \$calendar{\$_[0]}; return { ranges => \$c->[0], days => { map { (\$_ => 1) } \@{ \$c->[1] } } }; }\n";
-foreach my $name (qw(_safe_dig build_transform_manifest _profile_measurement _measurement_calendar _measurement_fields _measurement_differences _profile_measurements_now
+foreach my $name (qw(_safe_dig _profile_options _episode_class _episode_population _calendar_population_of_flags build_transform_manifest _profile_measurement _measurement_calendar _measurement_fields _measurement_differences _profile_measurements_now
                      _event_profile_definitions _daily_series_measurement _profile_definitions_fingerprint _profiles_of_fingerprint _profile_change _daily_series_change _profiles_changed _month_series_definitions
                      _event_date_change_text _note_event_date_change _event_dates_withheld _event_dates_withheld_rows _event_dates_request _event_changes_reason _event_changes_text
                      _event_changes_marks _event_dates_action_text _divert_changed_definitions _merge_daily_with_coverage))

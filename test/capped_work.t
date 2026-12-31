@@ -19,7 +19,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 
 my $code = '';
-for my $name (qw(_episode_class _episode_new _episode_add _episode_result _episode_minutes_for _episode_tier_of_profile
+for my $name (qw(_profile_options _episode_class _episode_new _episode_add _episode_result _episode_minutes_for _episode_tier_of_profile
                  _capped_work_tracker _capped_work_add _capped_work_result _capped_readings_above _capped_evidence_gap _capped_work_for
                  _entitlement_granule _capped_work_bound _capped_work_record _capped_work_target _capped_work_text _capped_level_text _capped_reduction
                  _capped_exposure_count _count_text _capped_action_sentences _capped_action _stored_plan_unchecked_caps
