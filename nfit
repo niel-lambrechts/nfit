@@ -79,7 +79,9 @@ my $VERSION = '10.26.355.0';
 #      must not read as an assessment that found nothing. Every figure is recomputed unchanged.
 #  12: the key holds every argument of the request (generate_manifest_key); under an earlier key one entry served
 #      requests with another estimator, with or without its shadow, operating-day bounds or a given growth horizon.
-my $L2_CACHE_FORMAT_VERSION = 12;
+#  13: the run queue term of the clipping test is the queue for each logical CPU (VPs x SMT) and the result states its
+#      rule and inputs (%CLIPPING_RULE); an earlier entry holds the queue divided by the SMT mode alone.
+my $L2_CACHE_FORMAT_VERSION = 13;
 
 # --- Impossible CPU readings (D-059) ---
 # A PhysC or PhysB reading above what the LPAR's virtual processors can consume
@@ -215,6 +217,12 @@ my $CLIPPING_DEFINITE_THRESHOLD = 0.95; # P99.75 > 95% of max_capacity = definit
 my $CLIPPING_POTENTIAL_THRESHOLD = 0.90; # P99.75 > 90% of max_capacity = potential clip
 my $PCR_LOW_CONFIDENCE_THRESHOLD = 0.4;  # Peak Curvature Ratio below this adds confidence
 my $PCR_HIGH_CONFIDENCE_THRESHOLD = 0.2; # Peak Curvature Ratio below this adds high confidence
+# The run queue term: where the P95 of the run queue for each logical CPU is above 'queue', work was waiting for a
+# thread, and the confidence rises by 'boost'. It does not say what held the throughput (VPs, a cap or the pool).
+# 'version' is stored with every result, and readers of stored results go by it:
+#   (none)       until 1 January 2027: the run queue of the LPAR divided by the SMT mode alone, too high by the VP count
+#   clipping-2   divided by VPs x SMT of the configuration each reading was taken on
+my %CLIPPING_RULE = (version => 'clipping-2', queue => 1.5, boost => 0.2);
 # Ceiling evidence of a window (v10 D-049): how long PhysC stayed near the configuration ceiling. Levels are shares of
 # the ceiling; a run is unbroken samples at $CEILING_RUN_LEVEL, ended by a missing sample (a step above
 # $CEILING_GAP_FACTOR x the sampling interval, which also covers an excluded hour or day). Mid load is the band the
@@ -3577,6 +3585,8 @@ sub synthesize_hybrid_timeseries {
 #   5. $raw_epoch_aref (array ref, optional): The sample times (epoch seconds),
 #      paired with the two streams; with them the result carries ceilingEvidence.
 #   6. $vcpu (numeric, optional): The state's virtual processors, for RunQ per VP.
+#   7. $threads (array ref, optional): { from, vps, smt } of each configuration the
+#      readings were taken on, in time order, where there was more than one.
 # RETURNS:
 #   - A hash reference containing the clipping analysis results:
 #     {
@@ -3584,14 +3594,20 @@ sub synthesize_hybrid_timeseries {
 #       clippingConfidence => 0.0-1.0,
 #       clippingSeverity => 'none'|'low'|'moderate'|'high',
 #       unmetDemandEstimate => 0.0,
-#       platformMarkers => { aix_runq_saturation => 0.0-1.0 }
+#       platformMarkers => { aix_runq_saturation => P95 run queue for each logical CPU, two decimals },
+#       rule => the version of %CLIPPING_RULE,
+#       runQueue => { status => 'assessed', p95, virtualProcessors, smt, logicalCpus, perLogicalCpu }, unrounded (smtAssumed
+#                   where the configuration states no SMT mode and --smt stands in), or
+#                   { status => 'not assessed', reason }: the term is then not in the confidence,
+#       inputs => { p999, p95, p90, p50, ceiling }, unrounded, where a confidence was worked out
 #     }
 # ==============================================================================
 sub _calculate_clipping_metrics
 {
-    my ($raw_physc_aref, $raw_runq_aref, $max_capacity, $smt, $raw_epoch_aref, $vcpu) = @_;
+    my ($raw_physc_aref, $raw_runq_aref, $max_capacity, $smt, $raw_epoch_aref, $vcpu, $threads) = @_;
 
     my %results = (
+        rule                => $CLIPPING_RULE{version},
         isClipped           => 0,
         clippingConfidence  => 0.0,
         clippingSeverity    => 'none',
@@ -3632,18 +3648,11 @@ sub _calculate_clipping_metrics
     my $pcr = ($pcr_denominator > $FLOAT_EPSILON) ? ($pcr_numerator / $pcr_denominator) : 999;
 
     # --- Stage III: Platform Validation (AIX RunQ) ---
-    my $runq_saturation_score = 0.0;
-    if (@$raw_runq_aref) {
-        my @sorted_runq = sort { $a <=> $b } @$raw_runq_aref;
-        my $runq_p95 = calculate_percentile(\@sorted_runq, 95, { floats => 1, sorted => 1 });
-
-        # A simple model for RunQ saturation: the ratio of P95 RunQ to the number
-        # of logical CPUs (SMT). A score > 1.0 indicates queuing.
-        if (defined $runq_p95 && defined $smt && $smt > 0) {
-            $runq_saturation_score = $runq_p95 / $smt;
-            $results{platformMarkers}{aix_runq_saturation} = sprintf("%.2f", $runq_saturation_score);
-        }
-    }
+    my $queue = _run_queue_per_logical_cpu($raw_runq_aref, $raw_epoch_aref, $vcpu, $smt, $threads);
+    my $runq_saturation_score = $queue->{perLogicalCpu} // 0.0;
+    $results{platformMarkers}{aix_runq_saturation} = sprintf("%.2f", $runq_saturation_score) if (defined $queue->{perLogicalCpu});
+    $results{runQueue} = $queue;
+    $results{inputs} = { p999 => $p99_9, p95 => $p95, p90 => $p90, p50 => $p50, ceiling => 0 + $max_capacity };
 
     # --- Stage IV: Final Clipping Confidence Score ---
     my $confidence = 0.0;
@@ -3663,8 +3672,8 @@ sub _calculate_clipping_metrics
     }
 
     # Boost confidence if platform markers confirm pressure
-    if ($runq_saturation_score > 1.5) {
-        $confidence += 0.2; # Significant boost for high RunQ
+    if ($runq_saturation_score > $CLIPPING_RULE{queue}) {
+        $confidence += $CLIPPING_RULE{boost}; # Significant boost for high RunQ
     }
 
     # Cap confidence at 1.0
@@ -3694,6 +3703,57 @@ sub _calculate_clipping_metrics
     }
 
     return \%results;
+}
+
+# ==============================================================================
+# SUBROUTINE: _run_queue_per_logical_cpu
+# PURPOSE:    The P95 of the run queue for each logical CPU of the LPAR: its VPs x its SMT mode. The run queue is that of the
+#             whole LPAR, so it is never read against the SMT mode alone. Where the readings were taken on more than one
+#             configuration (a time window across a DLPAR change), each is divided by the logical CPUs of its own. Pure.
+# ARGS:       the run queue readings, their times (optional), the VPs and SMT mode of the configuration, and the
+#             configurations of the readings (see _calculate_clipping_metrics).
+# RETURNS:    a hash ref: runQueue of _calculate_clipping_metrics.
+# ==============================================================================
+sub _run_queue_per_logical_cpu
+{
+    my ($runq_aref, $epoch_aref, $vcpu, $smt, $threads) = @_;
+    my $unassessed = sub { return { status => 'not assessed', reason => $_[0] }; };
+    my $positive = sub { return (defined $_[0] && looks_like_number($_[0]) && $_[0] > 0) ? 1 : 0; };
+    return $unassessed->('no run queue readings') unless (@{ $runq_aref // [] });
+    my $p95_of = sub { my @sorted = sort { $a <=> $b } @{ $_[0] }; return calculate_percentile(\@sorted, 95, { floats => 1, sorted => 1 }); };
+    my $p95 = $p95_of->($runq_aref);
+    return $unassessed->('no run queue readings') unless (defined $p95);
+
+    my @configurations = @{ $threads // [] } ? @$threads : ({ vps => $vcpu, smt => $smt });
+    return $unassessed->('the virtual processors of the configuration are not known') if (grep { !$positive->($_->{vps}) } @configurations);
+    return $unassessed->('the SMT mode of the configuration is not known') if (grep { !$positive->($_->{smt}) } @configurations);
+    my %distinct = map { ($_->{vps} * $_->{smt} => 1) } @configurations;
+    if (keys %distinct == 1)
+    {
+        my ($vps, $mode) = @{ $configurations[-1] }{qw(vps smt)};
+        return { status => 'assessed', p95 => $p95, virtualProcessors => 0 + $vps, smt => 0 + $mode, logicalCpus => $vps * $mode, perLogicalCpu => $p95 / ($vps * $mode) };
+    }
+    return $unassessed->('the configuration changed and the times of the readings are not known')
+        unless (ref($epoch_aref) eq 'ARRAY' && @$epoch_aref == @$runq_aref);
+    my ($at, @each) = (0);
+    foreach my $i (sort { $epoch_aref->[$a] <=> $epoch_aref->[$b] } 0 .. $#$runq_aref)
+    {
+        $at++ while ($at < $#configurations && $epoch_aref->[$i] >= $configurations[ $at + 1 ]{from});
+        push @each, $runq_aref->[$i] / ($configurations[$at]{vps} * $configurations[$at]{smt});
+    }
+    return { status => 'assessed', p95 => $p95, configurations => [ map { { virtualProcessors => 0 + $_->{vps}, smt => 0 + $_->{smt} } } @configurations ],
+             perLogicalCpu => $p95_of->(\@each) };
+}
+
+# The configurations the readings between two times were taken on, in time order: { from, vps, smt }. Pure.
+sub _configurations_between
+{
+    my ($states_aref, $first, $last) = @_;
+    my @states = sort { $a->{start_epoch} <=> $b->{start_epoch} } grep { ref($_) eq 'HASH' && defined $_->{start_epoch} } @{ $states_aref // [] };
+    return [] unless (@states && defined $first && defined $last);
+    my ($from) = grep { $states[$_]{start_epoch} <= $first } reverse 0 .. $#states;
+    return [ map { { from => $_->{start_epoch}, vps => $_->{metadata}{virtual_cpus}, smt => $_->{metadata}{smt} } }
+             @states[ grep { $_ >= ($from // 0) && ($_ == ($from // 0) || $states[$_]{start_epoch} <= $last) } 0 .. $#states ] ];
 }
 
 # ==============================================================================
@@ -4864,6 +4924,7 @@ sub run_single_pass_from_manifest {
                 }
 
                 my $md = $state->{metadata};
+                $md->{smt_assumed} = 1 unless (defined $md->{smt}); # Stated with what is worked out from it.
                 $md->{smt} //= $smt_value; # USE the unpacked global SMT as a fallback.
 
                 my $ent       = $md->{entitlement} // 0;
@@ -6178,9 +6239,12 @@ sub finalize_results {
 
                     my $max_cap = $meta_state->{metadata}{max_cpu};
                     my $smt_val = $meta_state->{metadata}{smt};
+                    # A time window can span configurations: the run queue is read against those of its own readings.
+                    my $threads = ($state_id =~ /\D/ && @raw_epoch) ? _configurations_between($states_by_vm->{$vm}, min(@raw_epoch), max(@raw_epoch)) : undef;
 
                     my $clipping_results = _calculate_clipping_metrics(\@raw_physc, \@raw_runq, $max_cap, $smt_val,
-                                                                       \@raw_epoch, $meta_state->{metadata}{virtual_cpus});
+                                                                       \@raw_epoch, $meta_state->{metadata}{virtual_cpus}, $threads);
+                    $clipping_results->{runQueue}{smtAssumed} = 1 if ($meta_state->{metadata}{smt_assumed} && $clipping_results->{runQueue});
 
                     # Merge clipping results into the final metrics hash
                     $final_metrics{$vm}{$state_id}{$key}{Clipping} = $clipping_results;
