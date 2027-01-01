@@ -24,7 +24,7 @@ foreach my $v (qw($STRUCTURAL_ENT_TOLERANCE $POOL_TRIAL_MIN_MINUTES $POOL_TRIAL_
     my $end = ($v =~ /^\$/) ? qr/;/ : qr/\);/;
     $code .= "our $1\n" if ($src =~ /^(?:my|our) (\Q$v\E\s*=.*?$end)/ms);
 }
-foreach my $name (qw(_exposure_evaluate_window _exposure_process_day _exposure_at_own_width _exposure_tolerance _evidence_cadence _evidence_nearest
+foreach my $name (qw(_incident_add _incident_close _incident_days _incident_time_text _incident_text _plain_day _pool_incident_text _exposure_evaluate_window _exposure_process_day _exposure_at_own_width _exposure_tolerance _evidence_cadence _evidence_nearest
                      _evidence_cadence_of _evidence_count_text _exposure_population_admits _population_admits_at _clock_window_at _profile_local_epoch _profile_utc_offset_at _calendar_of_vm
                      _profile_calendar_binding _profile_calendar _calendars_standard _calendar_build _pool_use_findings _pool_use_resolve _pool_use_report
                      _pool_use_record _pool_use_period _pool_day_text _evidence_hours_text _pool_coverage_text _pool_last_full_text _pool_earlier_text _pool_use_basis _pool_epoch
@@ -36,7 +36,7 @@ foreach my $name (qw(_exposure_evaluate_window _exposure_process_day _exposure_a
 our $DAY;                # sub (day number) => { pool, frame, cpu }
 {
     no warnings;
-    eval "package UUT; use File::Temp; use List::Util qw(max min sum0 uniq); use Scalar::Util qw(looks_like_number); use Time::Piece qw(gmtime);\n"
+    eval "package UUT; our \$PROFILE_HOURS_CLOCK_NAME = 'UTC'; sub _profile_local_epoch { return \$_[0]; } use File::Temp; use List::Util qw(max min sum0 uniq); use Scalar::Util qw(looks_like_number); use Time::Piece qw(gmtime);\n"
        . "our \$FLOAT_EPSILON = 1e-9; our \$PLAN_LAYOUT = 0; our %PRESSURE_KIND_CODE;\n"
        . "our (\$PROFILE_LOCAL_TZ, %PROFILE_OFFSET_BY_HOUR, \$PROFILE_HOURS_CLOCK_NAME, \$CURRENT_MGSYS, \$vms_config, %PROFILE_CALENDAR, %PROFILE_CALENDAR_NAMED, %PROFILE_CALENDAR_BINDING_OF);\n"
        . "sub _subtask {} sub _pool_iso { return gmtime(\$_[0])->datetime . 'Z'; }\n"

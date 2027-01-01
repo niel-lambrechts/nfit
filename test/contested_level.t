@@ -74,7 +74,7 @@ is((UUT::_contested_level($flat->(14, 1, 2), 0.85, 99))[0], (UUT::_contested_lev
 # --- The floor on the planning target (--contested-level): every tier and percentile -------------
 {
     my $code2 = '';
-    for my $name (qw(_contested_level _contested_floor_for _contested_floor_text _contested_shortfall _contested_shortfall_text _protection_share_of _evidence_cadence_of
+    for my $name (qw(_incident_add _incident_close _incident_days _incident_time_text _incident_text _plain_day _contested_incident _contested_level _contested_floor_for _contested_floor_text _contested_shortfall _contested_shortfall_text _protection_share_of _evidence_cadence_of
                      _evidence_count_text _pool_iso))
     {
         $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
@@ -82,7 +82,7 @@ is((UUT::_contested_level($flat->(14, 1, 2), 0.85, 99))[0], (UUT::_contested_lev
     }
     my ($shares) = $src =~ /^(my %CUT_PROTECTION_SHARE\s*=.*?\);)/ms or die "shares not found\n";
     my ($rule) = $src =~ /^my \$CONTESTED_LEVEL_RULE\s*=\s*'([^']+)';/m or die "rule version not found\n";
-    eval "package UUT2; use Time::Piece; use List::Util qw(max); my \$CONTESTED_LEVEL_MIN_MINUTES = $min_minutes; my \$CONTESTED_LEVEL_MIN_DAYS = $min_days;\n"
+    eval "package UUT2; our \$PROFILE_HOURS_CLOCK_NAME = 'UTC'; sub _profile_local_epoch { return \$_[0]; } use Time::Piece; use List::Util qw(max); my \$CONTESTED_LEVEL_MIN_MINUTES = $min_minutes; my \$CONTESTED_LEVEL_MIN_DAYS = $min_days;\n"
        . "my \$DEFAULT_PERCENTILE = 99.75; my \$CONTESTED_LEVEL_RULE = '$rule';\n$shares\n$code2\n1;" or die "harness eval failed: $@\n";
 
     # 100 observations on 5 days: busy work 1.00 .. 1.99, consumption one core above.

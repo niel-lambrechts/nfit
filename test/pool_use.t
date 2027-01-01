@@ -21,14 +21,14 @@ for my $constant (qw($POOL_TRIAL_MIN_MINUTES $POOL_TRIAL_MIN_DAYS $POOL_MAXIMUM_
     $src =~ /^((?:my|our) \Q$constant\E\s*=.*?;)/m or die "could not extract $constant\n";
     $code .= "$1\n";
 }
-for my $name (qw(_share_text _thousands _pool_use_findings _pool_use_resolve _pool_use_report _pool_quantile _pool_units_text _evidence_count_text _rationale_wrap
+for my $name (qw(_incident_add _incident_close _incident_days _incident_time_text _incident_text _plain_day _pool_incident_text _share_text _thousands _pool_use_findings _pool_use_resolve _pool_use_report _pool_quantile _pool_units_text _evidence_count_text _rationale_wrap
                  _pool_use_period _pool_day_text _evidence_hours_text _pool_coverage_text _pool_last_full_text _pool_earlier_text
                  _pool_member_reach _pool_increase_assessment _pool_increase_helps _pool_increase_text _pool_trial_note))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n\n";
 }
-eval "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(max min);\nmy \$FLOAT_EPSILON = 1e-9;\nour \$PLAN_LAYOUT = 0;\nuse Time::Piece qw(gmtime);\nsub _pool_iso { return gmtime(\$_[0])->datetime . 'Z'; }\n$code\n1;"
+eval "package UUT;\nour \$PROFILE_HOURS_CLOCK_NAME = 'UTC'; sub _profile_local_epoch { return \$_[0]; }\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(max min);\nmy \$FLOAT_EPSILON = 1e-9;\nour \$PLAN_LAYOUT = 0;\nuse Time::Piece qw(gmtime);\nsub _pool_iso { return gmtime(\$_[0])->datetime . 'Z'; }\n$code\n1;"
     or die "harness eval failed: $@\n";
 
 # A pool accumulator as _exposure_evaluate_window keeps it.

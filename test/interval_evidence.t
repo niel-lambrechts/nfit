@@ -23,7 +23,7 @@ for my $block ('my %MEMBER_EXPOSURE_RULES', 'my @MEMBER_EXPOSURE_COLUMNS', 'my %
     $src =~ /^(\Q$block\E\s*=.*?\);)/ms or die "could not extract $block\n";
     $code .= "$1\n";
 }
-for my $name (qw(_exposure_process_day _exposure_at_own_width _exposure_population_admits _exposure_tolerance _evidence_cadence _evidence_nearest
+for my $name (qw(_incident_add _incident_close _incident_days _incident_time_text _incident_text _plain_day _exposure_process_day _exposure_at_own_width _exposure_population_admits _exposure_tolerance _evidence_cadence _evidence_nearest
                  _evidence_cadence_of _evidence_count_text _protection_add_minute _protection_loss_minute _protection_borrow_minute
                  _busy_share_add_minute _pressure_add_minute _sampling_interval_survey _mixed_interval_text
                  _population_admits_at _clock_window_at _profile_local_epoch _profile_utc_offset_at

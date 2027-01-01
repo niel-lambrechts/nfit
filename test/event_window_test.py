@@ -317,7 +317,7 @@ class EventWindowTests(unittest.TestCase):
         with open(os.path.join(REPO, 'nfit-profile'), encoding='utf-8') as fh:
             source = fh.read()
         names = C.PERL_SUBS + ('_contested_event_evidence', '_at_ceiling_minutes', '_event_protection_trackers', '_pool_iso', '_contested_floor_for',
-                               '_contested_level', '_protection_share_of', '_protection_bound', '_evidence_cadence_of', '_contested_level_on')
+                               '_contested_incident', '_incident_days', '_incident_close', '_contested_level', '_protection_share_of', '_protection_bound', '_evidence_cadence_of', '_contested_level_on')
         subs = ''.join(re.search(r'^(sub %s\s*\{.*?^\})' % name, source, re.S | re.M).group(1) + '\n' for name in names)
         consts = ''.join(re.search(r'^(my [$%%@]%s\b[^;]*;)' % name, source, re.S | re.M).group(1) + '\n'
                          for name in ('CONTESTED_BUSY_PROJECTION', 'CONTESTED_BUSY_READER', 'MEMBER_EXPOSURE_PROJECTION',
