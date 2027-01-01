@@ -18,7 +18,7 @@ open my $fh, '<', $SRC or die "cannot read $SRC: $!\n";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-foreach my $v (qw($STRUCTURAL_ENT_TOLERANCE $POOL_TRIAL_MIN_MINUTES $POOL_TRIAL_MIN_DAYS $POOL_USE_RULE $POOL_MAXIMUM_STEP %MEMBER_EXPOSURE_RULES @MEMBER_EXPOSURE_COLUMNS
+foreach my $v (qw($STRUCTURAL_ENT_TOLERANCE $POOL_TRIAL_MIN_MINUTES $POOL_TRIAL_MIN_DAYS $POOL_USE_RULE $POOL_MAXIMUM_STEP %POOL_INCREASE_RULE %MEMBER_EXPOSURE_RULES @MEMBER_EXPOSURE_COLUMNS
                   %EVIDENCE_INTERVAL @AT_CEILING_STATES %VP_BURST_RULE %WIDTH_EVIDENCE_RULE))
 {
     my $end = ($v =~ /^\$/) ? qr/;/ : qr/\);/;
@@ -28,7 +28,8 @@ foreach my $name (qw(_exposure_evaluate_window _exposure_process_day _exposure_a
                      _evidence_cadence_of _evidence_count_text _exposure_population_admits _population_admits_at _clock_window_at _profile_local_epoch _profile_utc_offset_at _calendar_of_vm
                      _profile_calendar_binding _profile_calendar _calendars_standard _calendar_build _pool_use_findings _pool_use_resolve _pool_use_report
                      _pool_use_record _pool_use_period _pool_day_text _evidence_hours_text _pool_coverage_text _pool_last_full_text _pool_earlier_text _pool_use_basis _pool_epoch
-                     _pool_quantile _pool_units_text _share_text _thousands _rationale_wrap _safe_dig _pool_verdict _pool_use_cells))
+                     _pool_quantile _pool_units_text _share_text _thousands _rationale_wrap _safe_dig _pool_verdict _pool_use_cells
+                     _pool_member_reach _pool_increase_assessment _pool_increase_helps _pool_increase_text _pool_trial_note))
 {
     $code .= "$1\n" if ($src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms);
 }
@@ -84,7 +85,8 @@ sub analyse
                     entitlement => 1, vp => 4, capped => 0, ceiling => $o{ceiling}, thresholds => [], runs => [], daily => {} } } qw(lpA lpB);
     my $counts = UUT::_exposure_evaluate_window({}, {}, \@t, $from, $to);
     my $use = UUT::_pool_use_findings($counts->{poolUse}, \@t);
-    my $report = UUT::_pool_use_report(undef, $use, [ { PoolId => 7, Ceiling => $o{configured} // $o{ceiling} } ]);
+    my $report = UUT::_pool_use_report(undef, $use, [ { PoolId => 7, Ceiling => $o{configured} // $o{ceiling},
+                                                   Members => [ map { { Vm => $_, Capped => 0, InstalledVP => 4, Current => 1 } } qw(lpA lpB) ] } ]);
     return { use => $use->{7}, report => $report, record => UUT::_pool_use_record($use, $report->{Trials})->{7}, raw => $counts->{poolUse}{7},
              actions => join(' ', @{ $report->{Actions} }), observed => join(' ', @{ $report->{Observed} }),
              line => join(' ', map { s/^\s+//r } @{ $report->{PoolLines}{7} // [] }) };

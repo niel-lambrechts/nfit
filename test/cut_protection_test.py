@@ -267,13 +267,34 @@ class CutProtectionTest(unittest.TestCase):
         self.assertRegex(log, r'Pool 7 \(pool\) was at its maximum of 4 in \d+ minutes \(\d+% of the time observed\) on 1 day, last\s+on\s+\d{4}-\d\d-\d\d: too\s+seldom\s+to\s+act\s+on\s+\([^)]*observed\)\.')    # with its name (--config)
         self.assertNotIn('trial increase of the pool', log + text)
         # Two days: it recurs, and vmA had busy work above its entitlement while it was full.
-        self.clear_outputs()
-        shutil.rmtree(self.cache / '.nfit.store' / 'proposals', ignore_errors=True)
-        run(str(self.root), str(self.cache), '--config', str(self.cfg), '--enddate', '2026-09-02')
-        log = self.outputs('.log')[0].read_text(encoding='utf-8')
-        rows = {r['VM']: r for r in csv.DictReader(
-            [p for p in self.outputs('.csv') if '.decisions.' not in p.name][0].read_text(encoding='utf-8').splitlines())}
-        flat = ' '.join(log.split())
+        def two_days():
+            self.clear_outputs()
+            shutil.rmtree(self.cache / '.nfit.store' / 'proposals', ignore_errors=True)
+            run(str(self.root), str(self.cache), '--config', str(self.cfg), '--enddate', '2026-09-02')
+            log = self.outputs('.log')[0].read_text(encoding='utf-8')
+            rows = {r['VM']: r for r in csv.DictReader(
+                [p for p in self.outputs('.csv') if '.decisions.' not in p.name][0].read_text(encoding='utf-8').splitlines())}
+            return ' '.join(log.split()), rows, json.loads(self.snapshot().read_text())
+        # This cycle takes the VPs of vmA and vmB from 4 + 2 to 3 + 1, which is the maximum: a higher one would then release nothing.
+        flat, rows, plan = two_days()
+        self.assertEqual([(rows[vm]['Cycle VP']) for vm in ('vmA', 'vmB')], ['3', '1'])
+        self.assertRegex(flat, r"Pool 7 \(pool\) was at its maximum of 4 in \d+ minutes .*? \(vmA\)\. After this cycle's changes a higher maximum would release nothing: .*? can then use at most 4 cores \(6 now\)\.")
+        self.assertRegex(flat, r'Shared Processor Pool 7 \(pool\) Verdict : Hold \(a higher maximum would release nothing after this cycle\)')
+        self.assertNotIn('trial increase', ' '.join([flat.split('Key Terminology')[0]] + [r['Action'] for r in rows.values()]))
+        self.assertEqual([plan['reporting']['poolUse']['7'][k] for k in ('verdict',)] + [plan['reporting']['poolUse']['7']['increase']['outcome']], ['noTrial', 'notAfterCycle'])
+        self.assertNotIn('trial', plan['reporting']['poolUse']['7'])
+        # With vmS in the pool as well, small and with a VP of its own, its LPARs can use more than 4 after the cycle: the trial.
+        data = self.cache / '.nfit.cache.data'
+        data.write_text('\n'.join(re.sub(r',vmS,.*', ',vmS,0.1000,0.2000,0.0800', line) for line in data.read_text().split('\n')))
+        manifest = self.cache / '.nfit.cache.manifest'
+        manifest.write_text(manifest.read_text().replace('synthetic-1', 'synthetic-2'))
+        shutil.rmtree(self.cache / '.nfit.store')
+        states = self.cache / '.nfit.cache.states'
+        held = json.loads(states.read_text())
+        for state in held['vmS']:
+            state['metadata'].update(pool_id=7, pool_cpu=4)
+        states.write_text(json.dumps(held))
+        flat, rows, plan = two_days()
         self.assertRegex(flat, r'Pool 7 \(pool\): trial increase of the pool maximum from 4 to 5 processing units, then re-measure\. The pool was at '
                                r'its maximum of 4 in \d+ minutes \(\d+% of the time observed\) on 2 days, last on \d{4}-\d\d-\d\d, with busy work above entitlement on 1 LPAR in its profile hours \(vmA\)\. A trial, '
                                r'not a measured requirement\. Check licensing\.')

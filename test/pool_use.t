@@ -16,13 +16,14 @@ open my $fh, '<', $SRC or die "cannot read $SRC: $!\n";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $constant (qw($POOL_TRIAL_MIN_MINUTES $POOL_TRIAL_MIN_DAYS $POOL_MAXIMUM_STEP))
+for my $constant (qw($POOL_TRIAL_MIN_MINUTES $POOL_TRIAL_MIN_DAYS $POOL_MAXIMUM_STEP $STRUCTURAL_ENT_TOLERANCE %POOL_INCREASE_RULE))
 {
-    $src =~ /^(my \Q$constant\E\s*=.*?;)/m or die "could not extract $constant\n";
+    $src =~ /^((?:my|our) \Q$constant\E\s*=.*?;)/m or die "could not extract $constant\n";
     $code .= "$1\n";
 }
 for my $name (qw(_share_text _thousands _pool_use_findings _pool_use_resolve _pool_use_report _pool_quantile _pool_units_text _evidence_count_text _rationale_wrap
-                 _pool_use_period _pool_day_text _evidence_hours_text _pool_coverage_text _pool_last_full_text _pool_earlier_text))
+                 _pool_use_period _pool_day_text _evidence_hours_text _pool_coverage_text _pool_last_full_text _pool_earlier_text
+                 _pool_member_reach _pool_increase_assessment _pool_increase_helps _pool_increase_text _pool_trial_note))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n\n";
@@ -49,6 +50,12 @@ my $tracker = sub
              profiles => [ { none => 'G3-95W15', online => 'O3-95W15', batch => 'B3-95W15' }->{$population} ],
              daily => { map { (++$day => { expected => 1440, aboveFull => { 0 => $_ } }) } @per_day } };
 };
+# The structural pool of the check, its LPARs uncapped with VPs beyond the maximum: a higher one can help.
+my $members = sub
+{
+    my ($pool_id, @lpars) = @_;
+    return { PoolId => $pool_id, Members => [ map { { Vm => $_, Capped => 0, InstalledVP => 4, CycleVP => 4, TargetVP => 4, Current => 1, Cycle => 1, Proposed => 1 } } @lpars ] };
+};
 my @busy = ((2.0) x 900, (3.5) x 60, (4.0) x 40);
 
 is($src =~ /^my \$POOL_TRIAL_MIN_MINUTES\s*=\s*15;/m ? 1 : 0, 1, 'recurrence: 15 minutes (provisional)');
@@ -70,7 +77,7 @@ is($found->{11}{Verdict}, 'fullRarely', 'full on one day only: too seldom');
 is($found->{12}{Verdict}, 'open', 'never full: open');
 ok(!exists $found->{0}, 'the default pool is left to the frame check');
 
-my $report = UUT::_pool_use_report(undef, $found, []);
+my $report = UUT::_pool_use_report(undef, $found, [ $members->(7, qw(lpA lpB lpD)) ]);
 is(scalar(@{ $report->{Actions} }), 1, 'one action');
 like($report->{Actions}[0], qr/^Pool 7: trial increase of the pool maximum from 4 to 5 processing units, then re-measure\. The pool was at its maximum of 4 in 40 minutes \(4% of the time observed\) on 3 days, last on 1970-01-04, with busy work above entitlement on 2 LPARs in their profile hours \(lpA, lpD\)\. A trial, not a measured requirement\. Check licensing\.$/,
     'the trial is one processing unit, labelled as a trial');
@@ -99,13 +106,13 @@ ok(!%{ $report->{Members} }, 'and no LPAR carries the trial sentence');
         [ $tracker->('lpO', 7, 'none', 10, 10, 10), $tracker->('lpO', 7, 'online', 4, 0, 0) ]);
     is($hours->{7}{Verdict}, 'trial', 'profile unknown: the widest hours are used');
     my $r = UUT::_pool_use_report(undef, $hours, [ { PoolId => 7, RequiredMax => 3, RequiredMaxCycle => 3,
-                                                    Members => [ { Vm => 'lpO', PlanningProfile => 'O3-95W15' } ] } ]);
+                                                    Members => [ { Vm => 'lpO', PlanningProfile => 'O3-95W15', Capped => 0, InstalledVP => 6 } ] } ]);
     is($hours->{7}{Verdict}, 'fullNoPressure', 'on its online profile the LPAR was not pressured often enough');
     is(scalar(@{ $r->{Actions} }), 0, 'no trial from busy work outside the profile hours');
     like($r->{Observed}[0], qr/Busy work was above entitlement in those minutes on 1 LPAR \(most: lpO, 4 minutes on 1 day\)\. Outside their profile hours, 1 LPAR had busy work above entitlement in those minutes; this is reported, not acted on\./,
          'the minutes inside and outside its hours are both stated');
     $r = UUT::_pool_use_report(undef, $hours, [ { PoolId => 7, RequiredMax => 3, RequiredMaxCycle => 3,
-                                                 Members => [ { Vm => 'lpO', PlanningProfile => 'G3-95W15' } ] } ]);
+                                                 Members => [ { Vm => 'lpO', PlanningProfile => 'G3-95W15', Capped => 0, InstalledVP => 6 } ] } ]);
     is(scalar(@{ $r->{Actions} }), 1, 'on an all-hours profile the same LPAR supports the trial');
 }
 
@@ -115,7 +122,7 @@ ok(!%{ $report->{Members} }, 'and no LPAR carries the trial sentence');
     $use->{spans}[0]{frameScarce} = 12;
     my $both = UUT::_pool_use_findings({ 7 => $use }, [ $tracker->('lpA', 7, 'none', 12, 8, 0) ]);
     is($both->{7}{FullFrameScarce}, 12, 'frame-scarce minutes among the full minutes are carried');
-    like(UUT::_pool_use_report(undef, $both, [])->{Actions}[0],
+    like(UUT::_pool_use_report(undef, $both, [ $members->(7, qw(lpA lpB)) ])->{Actions}[0],
          qr/Check licensing\. The frame had no spare cores in 12 of those minutes: check the frame's capacity as well\.$/,
          'the trial names the frame where it was also without spare cores');
 }
@@ -123,7 +130,7 @@ ok(!%{ $report->{Members} }, 'and no LPAR carries the trial sentence');
 # The section is written.
 my $buffer = '';
 open my $log, '>', \$buffer or die;
-UUT::_pool_use_report($log, $found, []);
+UUT::_pool_use_report($log, $found, [ $members->(7, qw(lpA lpB lpD)) ]);
 close $log;
 like($buffer, qr/^Pool Use$/m, 'section heading');
 like($buffer, qr/^\s+7\s+4\s+2\.00\s+3\.50\s+4\.00\s+4\.00\s+40 minutes on 3 days \(longest 25\)$/m, 'pool row: maximum, median, P95, P99, peak, fullness');
@@ -139,7 +146,7 @@ like(join(' ', split(' ', $buffer)), qr/Pressure on capped LPARs is not evaluate
     is($coarse->{7}{Cadence}, 15, 'the pool cadence is taken from the spacing of its observations');
     my $text = '';
     open my $fh2, '>', \$text or die;
-    my $r = UUT::_pool_use_report($fh2, $coarse, []);
+    my $r = UUT::_pool_use_report($fh2, $coarse, [ $members->(7, qw(lpA lpB)) ]);
     close $fh2;
     like($r->{Actions}[0], qr/The pool was at its maximum of 4 in 40 of the 15-minute intervals \(4% of the time observed\) on 3 days,/, 'the trial counts intervals');
     like($r->{Members}{lpA}, qr/busy work above its entitlement in 20 of the 15-minute intervals over 2 days:/, 'so does the LPAR sentence');

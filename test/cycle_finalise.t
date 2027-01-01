@@ -44,7 +44,8 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold _ha_standby_level_hold _ha_width_after_hold
                      _plan_refresh_text _plan_derived_blocks _plan_pool_lines _plan_pool_measured _plan_pool_notes _plan_lpar_records _plan_lpar_status_text
                      _plan_counts _plan_capacity_text _plan_summary_lines _plan_lpar_table_lines _structural_pool_lines _pool_shortfall_action
-                     _plan_lpar_summary_blocks _cycle_finalised_notices _entitlement_totals_table _cycle_guarantee_check _assert_budget_invariant _plan_frame_action_lines _plan_place_frame_action))
+                     _plan_lpar_summary_blocks _cycle_finalised_notices _cycle_finalise_trials _cycle_finalised_trials _pool_member_reach _pool_increase_assessment _pool_increase_helps _pool_increase_text _pool_trial_note
+                     _entitlement_totals_table _cycle_guarantee_check _assert_budget_invariant _plan_frame_action_lines _plan_place_frame_action))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n";
@@ -52,12 +53,13 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
 my %constant = map { my ($v) = $src =~ /^my \$$_\s*=\s*([0-9.e-]+);/m or die "$_ not found\n"; ($_ => $v) }
                qw(MIN_ENT_PER_VP STRUCTURAL_ENT_TOLERANCE FLOAT_EPSILON VCPU_RATIO_MAX);
 my ($use_rule) = $src =~ /^my \$POOL_USE_RULE\s*=\s*'([^']+)';/m or die "POOL_USE_RULE not found\n";
+my ($increase_rule) = $src =~ /^our %POOL_INCREASE_RULE\s*=\s*(\(.*?\));/m or die "POOL_INCREASE_RULE not found\n";
 my ($grace) = $src =~ /^my \$PRESENCE_GRACE_DAYS\s*=\s*(\d+);/m or die "PRESENCE_GRACE_DAYS not found\n";
 my ($interval) = $src =~ /^my %EVIDENCE_INTERVAL\s*=\s*(\(.*?\));/m or die "EVIDENCE_INTERVAL not found\n";
 my ($alphas) = $src =~ /^my %PRESSURE_EMA_ALPHAS\s*=\s*(\(.*?\));/m or die "PRESSURE_EMA_ALPHAS not found\n";
 eval "package UUT; use JSON; use POSIX qw(ceil floor); use List::Util qw(sum sum0 min max uniq); use Scalar::Util qw(looks_like_number);\n"
    . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$PEAK_PROFILE_NAME = 'Peak'; our \$vms_config; our \$RATIONALE_LINE_WIDTH = 118; our \$RATIONALE_UNBREAKABLE = 60; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$apply_seasonality_event; our \$POOL_USE_RULE = '$use_rule'; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval; our %PRESSURE_EMA_ALPHAS = $alphas; our \$DEFAULT_AVG_METHOD = 'ema'; our \$DEFAULT_DECAY_LEVEL = 'medium';\n"
-   . "our %MEMBER_EXPOSURE_RULES = (localScarceAbsCores => 0.10, localScarceRel => 0.02); our %POOL_REDUCTION_RULE = (minDays => 28, minCoverage => 0.99, minDayCoverage => 0.90); our %JOINT_CHECK_RULE = (version => 'joint-check-1', maxReadings => 5000); our %FRAME_USE_RULE = (wholeTolerance => 0.02);\n$code 1;"
+   . "our %MEMBER_EXPOSURE_RULES = (localScarceAbsCores => 0.10, localScarceRel => 0.02); our %POOL_REDUCTION_RULE = (minDays => 28, minCoverage => 0.99, minDayCoverage => 0.90); our %JOINT_CHECK_RULE = (version => 'joint-check-1', maxReadings => 5000); our %FRAME_USE_RULE = (wholeTolerance => 0.02); our %POOL_INCREASE_RULE = $increase_rule;\n$code 1;"
    or die "harness eval failed: $@\n";
 
 # -- Two frames: standby sa (with x1, in pool 5 of 4.00) on FA; its primary pb on FB --
@@ -1073,6 +1075,37 @@ ok(!exists((grep { $_->{Pool} == 7 } @{ $plain_fp->{pools} })[0]{Reduction}), 'n
     is_deeply([ @{ $d->{doc}{members}{sa}{role} }{qw(targetEntitlement targetVPs entitlement VPs)}, exists $d->{doc}{members}{sa}{role}{raised} ? 1 : 0 ], [ 0.1, 2, 0.15, 3, 0 ],
               'a primary on 3 VPs this cycle and 2 at target: 0.15 on 3 VPs now, the fixed 0.10 on 2 VPs at target, which it carries unraised');
     is($d->{rows}{sa}{comments}, '[STANDBY_VPS_MATCHED]; [STANDBY_FIXED]', 'the raise tag is dropped with the raise');
+}
+
+# -- A trial increase of a pool maximum that rests on the provisional VPs of a standby (1 January 2027) --
+{
+    $plan{planA} = $standby_doc->();
+    $plan{planB} = $primary_doc->();
+    my $members = $plan{planA}{members};
+    $members->{$_}{poolMember}{pool_cpu} = 6 foreach (qw(sa x1));
+    $members->{$_}{poolSize} = 6 foreach (qw(sa x1));
+    @{ $members->{sa}{poolMember} }{qw(capped installed_vp cycle_vp target_vp)} = (0, 4, 5, 5);
+    @{ $members->{x1}{poolMember} }{qw(capped installed_vp cycle_vp target_vp)} = (0, 2, 2, 2);
+    my $pressured = [ { vm => 'x1', minutes => 40, days => 4 } ];
+    my $change = [ { lpar => 'sa', from => 4, to => 5, unit => 'VPs' } ];
+    $plan{planA}{reporting}{poolUse}{5} = { rule => 'pool-use-2', cadence => 1, maximum => 6, verdict => 'trial', atMaximum => { minutes => 60, days => 6, longest => 20 },
+        increase => { rule => 'pool-increase-1', outcome => 'withCycle', maximum => 6, observations => 60, accountedShare => 1, frameScarce => 0, reach => { installed => 6, cycle => 7, target => 7 },
+                      changes => $change, pressured => $pressured }, trial => { from => 6, to => 7, lpars => ['x1'] } };
+    $members->{x1}{published}{trialNote} = 'Pool 5: a trial.';
+    my $w = UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a, FB => $reg_b }, {}, $plan_of, 'C1');
+    my ($set, $use) = ($w->{doc}{members}{sa}, $w->{doc}{reporting}{poolUse}{5});
+    is_deeply([ @{ $set->{poolMember} }{qw(cycle_vp cycle_ent)} ], [ 0 + $w->{rows}{sa}{VPs}, 0 + $w->{rows}{sa}{entitlement} ], 'the pool counts the standby on its final VPs and entitlement');
+    is_deeply([ $w->{rows}{sa}{VPs}, $use->{increase}{outcome}, $use->{increase}{analysed}, $use->{verdict}, $use->{trial} ], [ 3, 'cannotHelp', 'withCycle', 'noTrial', undef ],
+              'finalised on 3 VPs, not 5: the trial that waited for the fifth is withdrawn');
+    is($w->{rows}{x1}{action}, 'No change.', 'the action of the pressured LPAR no longer names it');
+    like(join(' ', map { s/^\s+//r } UUT::_cycle_finalise_lines('C1', $w, undef, 1)), qr/Pool 5: the trial increase of its maximum is withdrawn on the final figures\. A higher maximum alone would release nothing:/, 'the finalisation states it');
+    is_deeply($plan{planA}{reporting}{poolUse}{5}{trial}, { from => 6, to => 7, lpars => ['x1'] }, 'the plan of the analysis keeps its own');
+    is(UUT::_cycle_canonical(UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a, FB => $reg_b }, {}, $plan_of, 'C1')->{doc}), UUT::_cycle_canonical($w->{doc}), 'finalising again gives the same plan');
+    # The same plan saved before the assessment existed: its trial stands, and nothing is added to its record.
+    delete $plan{planA}{reporting}{poolUse}{5}{increase};
+    $w = UUT::_cycle_finalise_frame($plan{planA}, $reg_a, { FA => $reg_a, FB => $reg_b }, {}, $plan_of, 'C1');
+    is_deeply($w->{doc}{reporting}{poolUse}, $plan{planA}{reporting}{poolUse}, 'an earlier plan keeps its decision');
+    like($w->{rows}{x1}{action}, qr/Pool 5: a trial\.$/, 'in the action too');
 }
 
 done_testing();
