@@ -266,6 +266,9 @@ class CutProtectionTest(unittest.TestCase):
                          r'Median: [\d.]+ cores \| P95: [\d.]+ cores \| P99: [\d.]+ cores \| Peak: [\d.]+ cores \| at its maximum for \d+ minutes? on 1 day \(longest \d+, last on \d{4}-\d\d-\d\d\)\. Too seldom to act on \([^)]*observed\)\.')
         self.assertRegex(log, r'Pool 7 \(pool\) was at its maximum of 4 in \d+ minutes \(\d+% of the time observed\) on 1 day, last\s+on\s+\d{4}-\d\d-\d\d: too\s+seldom\s+to\s+act\s+on\s+\([^)]*observed\)\.')    # with its name (--config)
         self.assertNotIn('trial increase of the pool', log + text)
+        # So is the competition vmA saw in it: no level is set, and the detail of the profile says what was missing.
+        self.assertRegex(' '.join(log.split()), r'Contested level : not set: pool competition was seen in \d+ observations on 1 day in the profile hours \(pool 7\); a 95th percentile needs at least 20 on 2 days\. '
+                                                r'These observations raise no target; they still limit a reduction of the entitlement\.')
         # Two days: it recurs, and vmA had busy work above its entitlement while it was full.
         def two_days():
             self.clear_outputs()

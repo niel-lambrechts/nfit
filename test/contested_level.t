@@ -74,7 +74,7 @@ is((UUT::_contested_level($flat->(14, 1, 2), 0.85, 99))[0], (UUT::_contested_lev
 # --- The floor on the planning target (--contested-level): every tier and percentile -------------
 {
     my $code2 = '';
-    for my $name (qw(_contested_level _contested_floor_for _contested_floor_text _protection_share_of _evidence_cadence_of
+    for my $name (qw(_contested_level _contested_floor_for _contested_floor_text _contested_shortfall _contested_shortfall_text _protection_share_of _evidence_cadence_of
                      _evidence_count_text _pool_iso))
     {
         $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
@@ -82,7 +82,7 @@ is((UUT::_contested_level($flat->(14, 1, 2), 0.85, 99))[0], (UUT::_contested_lev
     }
     my ($shares) = $src =~ /^(my %CUT_PROTECTION_SHARE\s*=.*?\);)/ms or die "shares not found\n";
     my ($rule) = $src =~ /^my \$CONTESTED_LEVEL_RULE\s*=\s*'([^']+)';/m or die "rule version not found\n";
-    eval "package UUT2; use Time::Piece; my \$CONTESTED_LEVEL_MIN_MINUTES = $min_minutes; my \$CONTESTED_LEVEL_MIN_DAYS = $min_days;\n"
+    eval "package UUT2; use Time::Piece; use List::Util qw(max); my \$CONTESTED_LEVEL_MIN_MINUTES = $min_minutes; my \$CONTESTED_LEVEL_MIN_DAYS = $min_days;\n"
        . "my \$DEFAULT_PERCENTILE = 99.75; my \$CONTESTED_LEVEL_RULE = '$rule';\n$shares\n$code2\n1;" or die "harness eval failed: $@\n";
 
     # 100 observations on 5 days: busy work 1.00 .. 1.99, consumption one core above.
@@ -122,6 +122,29 @@ is((UUT::_contested_level($flat->(14, 1, 2), 0.85, 99))[0], (UUT::_contested_lev
     is(UUT2::_contested_floor_text({ %$floor, applied => 1, cadenceMinutes => 15, observations => 20 }, 2.35),
        'Target raised to 2.35 to protect the work observed while its pool was full and other LPARs were busy (20 of the 15-minute intervals over 5 days) '
        . '(15-minute data: the rule is validated on one-minute data only).', 'coarse data: counted in intervals, and not presented as equally validated');
+
+    # Too few observations or days: the reason, and what is needed (1 January 2027).
+    my %needed = ('Peak_P-99W1' => undef, 'P-99W1' => [ 99.75, 400 ], 'G1-99W5' => [ 99, 100 ], 'O2-98W10' => [ 98, 50 ], 'G3-95W15' => [ 95, 20 ], 'B4-90W15' => [ 90, 15 ]);
+    my $of = sub { my ($n, $days) = @_; return { pool => 7, protection => { all => [ map { [ 1 + $_ / 1000, 2, $_ % $days ] } 1 .. $n ], days => { map { $_ => 1 } 1 .. $days } } }; };
+    foreach my $profile (sort grep { $needed{$_} } keys %needed)
+    {
+        my ($p, $need) = @{ $needed{$profile} };
+        my $short = UUT2::_contested_shortfall($of->($need - 1, 2), $profile, "-p $p -w 1");
+        is_deeply([ @{$short}{qw(observations days needed neededDays percentile)} ], [ $need - 1, 2, $need, 2, $p ], "$profile: $need needed, one fewer is too few");
+        ok(!UUT2::_contested_floor_for($of->($need - 1, 2), $profile, "-p $p -w 1") && UUT2::_contested_floor_for($of->($need, 2), $profile, "-p $p -w 1"), '  and the rule draws the line there too');
+        is(UUT2::_contested_shortfall($of->($need, 2), $profile, "-p $p -w 1"), undef, '  with enough nothing is said');
+    }
+    is(scalar(grep { my $n = $_; my $p = 97; (UUT2::_contested_floor_for($of->($n, 2), 'G2-97', "-p $p") ? 1 : 0) != (UUT2::_contested_shortfall($of->($n, 2), 'G2-97', "-p $p") ? 0 : 1)
+              || $n < 34 != (UUT2::_contested_shortfall($of->($n, 2), 'G2-97', "-p $p") ? 1 : 0) } 1 .. 60), 0, 'a percentile without a whole number: 34 for a 97th, as the rule has it');
+    my $one_day = UUT2::_contested_shortfall($of->(64, 1), 'G3-95W15', '-p 95');
+    is(UUT2::_contested_shortfall_text($one_day), 'not set: pool competition was seen in 64 observations on 1 day in the profile hours (pool 7); a 95th percentile needs at least 20 on 2 days. '
+       . 'These observations raise no target; they still limit a reduction of the entitlement.', 'enough observations on one day: the days are what is missing');
+    like(UUT2::_contested_shortfall_text({ %$one_day, observations => 1 }), qr/seen in 1 observation on 1 day/, 'one observation');
+    like(UUT2::_contested_shortfall_text({ %$one_day, observations => 4, cadenceMinutes => 15, eventWindows => 3, days => 2 }), qr/seen in 4 of the 15-minute intervals on 2 days of 3 past event windows in/, 'coarse data and event windows');
+    is(UUT2::_contested_shortfall({ protection => { all => [], days => {} } }, 'G3-95W15', '-p 95'), undef, 'no competition observed: nothing is said');
+    is(UUT2::_contested_shortfall(undef, 'G3-95W15', '-p 95'), undef, 'nor without evidence');
+    is(UUT2::_contested_shortfall($of->(3, 1), 'Peak', '-p 99'), undef, 'nor for a profile without a tier');
+    is(UUT2::_contested_shortfall({ %{ $of->(3, 1) }, eventEvidence => { mixedCadence => 1 } }, 'G3-95W15', '-p 95'), undef, 'mixed intervals have their own statement');
 }
 
 done_testing();
