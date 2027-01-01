@@ -20,7 +20,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 
 my $code = '';
-for my $name (qw(_profile_options _episode_class _episode_class_of_population _calendar_shift_tails _calendar_operating_day _episode_new _episode_add _episode_expected _episode_result _episode_above
+for my $name (qw(_incident_add _incident_close _incident_days _incident_time_text _incident_text _plain_day _episode_keep_day _episode_incident _profile_options _episode_class _episode_class_of_population _calendar_shift_tails _calendar_operating_day _episode_new _episode_add _episode_expected _episode_result _episode_above
                  _episode_minutes_for _episode_tier_of_profile _episode_needs _episode_evidence_before_sizing _episode_for _cpu_credible_limit
                  _capped_work_tracker _capped_work_add _capped_work_result _capped_readings_above _capped_evidence_gap _capped_reduction _capped_work_record _capped_exposure_count _count_text
                  _capped_level_text _capped_action_sentences _capped_action _ceil_to_granule _entitlement_granule _capped_work_for _capped_work_bound _capped_work_target _structural_shown_value
@@ -51,7 +51,7 @@ $binding_rule
 $cpu_rule
 our (\%CAPPED_WORK, \@profiles, \$round_arg, \$roundup_arg);
 our (\$DEFAULT_ROUND_INCREMENT, \$STRUCTURAL_ENT_TOLERANCE, \$FLOAT_EPSILON) = (0.05, 0.005, 1e-9);
-our (\%EPISODE_WIDTH, \%PEAK_RECURRENCE, \$SYSTEM_CPU_CADENCE, \$DATA_CACHE_FILE, \$STATES);
+our (\%ABOVE_ENTITLEMENT, \%EPISODE_WIDTH, \%PEAK_RECURRENCE, \$SYSTEM_CPU_CADENCE, \$DATA_CACHE_FILE, \$STATES);
 our \%P_PEAK_RULE = (version => 'p-peak-1', tier => 1, precision => 4);
 our (\$PROFILE_LOCAL_TZ, \%PROFILE_OFFSET_BY_HOUR);    # no site time zone: the staged clock (QA-1)
 our (\$PROFILE_HOURS_CLOCK_NAME, \$CURRENT_MGSYS, \$vms_config, \%PROFILE_CALENDAR, \%PROFILE_CALENDAR_NAMED, \%PROFILE_CALENDAR_BINDING_OF);    # standard calendars, no rebinding (v10 step 1b)

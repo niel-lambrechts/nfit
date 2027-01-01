@@ -19,7 +19,7 @@ my $src = do { local $/; <$fh> };
 close $fh;
 
 my $code = '';
-for my $name (qw(_profile_options _episode_class _episode_new _episode_add _episode_result _episode_minutes_for _episode_tier_of_profile
+for my $name (qw(_incident_add _incident_close _incident_days _incident_time_text _incident_text _plain_day _episode_keep_day _episode_incident _incident_reduction_text _profile_options _episode_class _episode_new _episode_add _episode_result _episode_minutes_for _episode_tier_of_profile
                  _capped_work_tracker _capped_work_add _capped_work_result _capped_readings_above _capped_evidence_gap _capped_work_for
                  _entitlement_granule _capped_work_bound _capped_work_record _capped_work_target _capped_work_text _capped_level_text _capped_reduction
                  _capped_exposure_count _count_text _capped_action_sentences _capped_action _stored_plan_unchecked_caps
@@ -38,6 +38,7 @@ use List::Util qw(min max uniq);
 use Scalar::Util qw(looks_like_number);
 use JSON ();
 $rules
+our \$PROFILE_HOURS_CLOCK_NAME;
 our (\%CAPPED_WORK, \@profiles, \$round_arg, \$roundup_arg);
 our (\$DEFAULT_ROUND_INCREMENT, \$STRUCTURAL_ENT_TOLERANCE, \$FLOAT_EPSILON, \$SYSTEM_CPU_CADENCE) = (0.05, 0.005, 1e-9, 1);
 # Two calendars: every minute, and the hours from eight to five.

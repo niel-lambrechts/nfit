@@ -983,6 +983,7 @@ my %POOL_USE;
 # evidence pass and saved with the plan so that the candidate can be worked out again from the
 # finalised member figures of a planning cycle without reading the staged data again.
 my %POOL_REDUCTION_EVIDENCE;
+our %ABOVE_ENTITLEMENT;              # LPAR => { days => the recorded dates above its entitlement only through a load of the date before or after, load => its times }
 my %EPISODE_WIDTH;                   # LPAR => calendar class => recurring served work of the current state (see %EPISODE_RULE)
 my %PEAK_RECURRENCE;                 # LPAR => calendar class => { result (coverage), best { operating day => level } } (P peak, %P_PEAK_RULE)
 my $episode_witness_suspended = 0;   # 1 while a profile is sized without the witness (the reference of its entitlement)
@@ -2830,6 +2831,11 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         print {$LOG_FH} "                     instead, so the level protects the entitlement itself: a reduction stops at it,\n";
         print {$LOG_FH} "                     rounded up to the entitlement increment, at any size and never above the installed\n";
         print {$LOG_FH} "                     entitlement. The higher of the profile's hours and all hours counts.\n";
+        print {$LOG_FH} "                     One uninterrupted load over midnight, shorter than 24 hours, is on two dates and\n";
+        print {$LOG_FH} "                     was seen once. What it protects is kept, and the Action gives its times and asks\n";
+        print {$LOG_FH} "                     whether it returns before more is reduced. The same where a daily figure counts\n";
+        print {$LOG_FH} "                     such a load on two dates and this cycle's VP reduction is smaller for it. A load\n";
+        print {$LOG_FH} "                     with a break in it cannot be told from two: it says \"may be one\".\n";
         print {$LOG_FH} "\n";
         printf {$LOG_FH} "  Binding cap        A capped LPAR that repeatedly reached its entitlement while work was waiting: in the\n"
                        . "                     same reading, PhysC of %.0f%% of the entitlement or more and a run queue of entitlement\n"
@@ -10027,6 +10033,59 @@ sub _episode_add
     return;
 }
 
+# Keeps the readings of the day just ended where it is one of the two best days of an accumulator of the LPAR, and lets go of
+# the days that no longer are. Packed: under 6 KB a day.
+sub _episode_keep_day
+{
+    my ($t) = @_;
+    return unless (defined $t->{held});
+    my %best;
+    foreach my $acc (map { values %$_ } values %{ $t->{acc} // {} })
+    {
+        my @days = sort { $acc->{best}{$b} <=> $acc->{best}{$a} || $a <=> $b } keys %{ $acc->{best} };
+        $best{$_} = 1 foreach (@days[0 .. ($#days > 1 ? 1 : $#days)]);
+    }
+    $t->{kept}{ $t->{held} } = pack('f<*', @{ $t->{buffer} }) if ($best{ $t->{held} });
+    delete $t->{kept}{$_} foreach (grep { !$best{$_} } keys %{ $t->{kept} // {} });
+    return;
+}
+
+# Whether the two days a witness rests on are one load over midnight: a note as _incident_days gives it, with the level held
+# on the best of the other days, or undef where they are not, or where the other days ask for the same ($asks: what a level
+# asks for). $above: the load is the same one while its readings stay above this. Pure but for the clock.
+sub _episode_incident
+{
+    my ($acc, $kept, $bits, $above, $asks) = @_;
+    my @days = sort { $acc->{best}{$b} <=> $acc->{best}{$a} || $a <=> $b } keys %{ $acc->{best} // {} };
+    return undef unless (@days >= $EPISODE_RULE{days} && $EPISODE_RULE{days} == 2);
+    my $other = (@days > 2) ? $acc->{best}{ $days[2] } : undef;
+    return undef if (defined $other && $asks->($other) >= $asks->($acc->{best}{ $days[1] }));
+    my ($first, $second) = sort { $a <=> $b } @days[0, 1];
+    return undef unless ($second == $first + 1 && defined $kept->{$first} && defined $kept->{$second});
+    # The stretches of the load on the two days that are as long as an episode, over midnight without a break.
+    my @readings = unpack('f<*', $kept->{$first} . $kept->{$second});
+    my (@runs, $run);
+    foreach my $i (0 .. $#readings)
+    {
+        my $slot = ((($first + int($i / 1440)) + 4) % 7) * 1440 + $i % 1440;
+        if ($readings[$i] > $above && vec($bits, $slot, 1))
+        {
+            $run //= $i;
+            next;
+        }
+        push @runs, [ $run, $i - 1 ] if (defined $run && $i - $run >= $acc->{n});
+        $run = undef;
+    }
+    push @runs, [ $run, $#readings ] if (defined $run && @readings - $run >= $acc->{n});
+    return undef unless (@runs);
+    my ($from, $to) = ($runs[0][0], $runs[-1][1]);
+    my $readings = scalar(grep { $_ > $above } @readings[$from .. $to]);
+    my $possible = $to - $from + 1;
+    return undef if ($possible >= 1440 || 2 * $readings <= $possible);
+    return { kind => ((@runs == 1) ? 'uninterrupted' : 'interrupted'), from => ($first * 1440 + $from) * 60, to => ($first * 1440 + $to + 1) * 60, local => 1,
+             readings => $readings, possible => $possible, (defined $other ? (otherLevel => $other + 0) : ()) };
+}
+
 # The minutes a calendar (a key of _profile_calendar) admits from minute $from to minute $to (both counted; minutes on
 # the clock of the profile hours, counted from the epoch).
 sub _episode_expected
@@ -10128,6 +10187,7 @@ sub _episode_evidence_before_sizing
 {
     my ($cache_dir, $start_obj, $end_obj, $vms_aref, $needs, $peak_classes_aref, $capped_only) = @_;
     %EPISODE_WIDTH = ();
+    %ABOVE_ENTITLEMENT = ();
     %PEAK_RECURRENCE = ();
     %CAPPED_WORK = ();
     my $data_path = File::Spec->catfile($cache_dir, $DATA_CACHE_FILE);
@@ -10167,7 +10227,8 @@ sub _episode_evidence_before_sizing
         }
         # Each class on the LPAR's own calendar (an online or batch calendar of its own, v10 step 1b).
         my %calendar = map { ($_ => _calendar_of_vm(_episode_population($_), $vm)) } @$classes_aref;
-        $follow{$vm} = { from => $from, to => $to, pending => undef, cpuLimit => _cpu_credible_limit($states->{$vm}),
+        my $entitlement = (looks_like_number($meta->{entitlement} // '') && $meta->{entitlement} > 0) ? $meta->{entitlement} + 0 : undef;
+        $follow{$vm} = { from => $from, to => $to, pending => undef, entitlement => $entitlement, aboveEntitlement => {}, cpuLimit => _cpu_credible_limit($states->{$vm}),
                          calendar => \%calendar, bits => { map { ($_ => _profile_calendar($calendar{$_})->{bits}) } @$classes_aref },
                          sampled => { map { ($_ => 0) } @$classes_aref },
                          acc => { map { my $class = $_; ($class => { map { $_ => _episode_new($_) } @{ $needs->{$class} // [] } }) } @$classes_aref },
@@ -10179,12 +10240,25 @@ sub _episode_evidence_before_sizing
     my $uncapped_followed = grep { !$_->{capped} } values %follow;
     my %day_of;
     my $floor = $EPISODE_RULE{floorCores};
+    # The readings of the two best days of each LPAR (_episode_keep_day): whether they are one load over midnight is asked of them.
+    my $keep = sub
+    {
+        my ($t, $minute, $value) = @_;
+        my $day = int($minute / 1440);
+        if (!defined $t->{held} || $t->{held} != $day)
+        {
+            _episode_keep_day($t);
+            @{$t}{qw(held buffer)} = ($day, [ (-1) x 1440 ]);
+        }
+        $t->{buffer}[ $minute % 1440 ] = $value;
+    };
     # One reading of an LPAR-minute. Every reading its calendar admits counts towards the coverage of the class; only a
     # reading above the floor of the rule reaches the accumulators. A reading at or below it need not: the next one
     # above finds the minute before it missing, which ends the run by itself.
     my $commit = sub
     {
         my ($t, $minute, $value, $runq) = @_;
+        $keep->($t, $minute, $value) unless ($t->{coarse});
         return _capped_work_add($t, $minute, $value, $runq) if ($t->{capped});
         my $day = int($minute / 1440);
         my $slot = (($day + 4) % 7) * 1440 + $minute % 1440;
@@ -10235,6 +10309,8 @@ sub _episode_evidence_before_sizing
         }
         my $minute = $day * 1440 + substr($ts, 11, 2) * 60 + substr($ts, 14, 2);
         next if ($minute < $t->{from} || $minute > $t->{to});
+        # The daily figures of the engine are by recorded date: a load over that midnight is in two of them.
+        _incident_add($t->{aboveEntitlement}, $minute * 60, $day, 60) if (defined $t->{entitlement} && $value > $t->{entitlement});
         # From here on in minutes of the profile hours' clock (QA-1): days, weekdays and hours are local.
         $minute = int(_profile_local_epoch($minute * 60) / 60) if defined $PROFILE_LOCAL_TZ;
         my $pending = $t->{pending};
@@ -10253,18 +10329,28 @@ sub _episode_evidence_before_sizing
     {
         my $t = $follow{$vm};
         $commit->($t, @{ $t->{pending} }) if ($t->{pending});
+        _episode_keep_day($t);
         my $state_days = int(($t->{to} - $t->{from} + 1) / 1440 + 0.5);
         if ($t->{capped})
         {
             $CAPPED_WORK{$vm} = _capped_work_result($t, $state_days);
             next;
         }
+        my (undef, undef, undef, $repeated) = _incident_days($t->{aboveEntitlement});
+        $ABOVE_ENTITLEMENT{$vm} = { days => { map { (gmtime($_ * 86400)->ymd => 1) } @$repeated }, over => $t->{aboveEntitlement}{loads} } if (@$repeated);
         foreach my $class (@$classes_aref)
         {
             my $sampled = $t->{sampled}{$class};
             my $expected = _episode_expected($t->{calendar}{$class}, int(_profile_local_epoch($t->{from} * 60) / 60),
                                              int(_profile_local_epoch($t->{to} * 60) / 60));
-            $EPISODE_WIDTH{$vm}{$class}{$_} = _episode_result($t->{acc}{$class}{$_}, $expected, $state_days, $sampled) for @{ $needs->{$class} // [] };
+            foreach my $minutes (@{ $needs->{$class} // [] })
+            {
+                my $acc = $t->{acc}{$class}{$minutes};
+                my $result = $EPISODE_WIDTH{$vm}{$class}{$minutes} = _episode_result($acc, $expected, $state_days, $sampled);
+                # The VPs it asks for are needed while the load stays above the whole number of cores below them.
+                my $note = _episode_incident($acc, $t->{kept}, $t->{bits}{$class}, ($result->{vps} // 0) - 1, sub { my $v = int($_[0]); return ($_[0] - $v > 1e-6) ? $v + 1 : $v; });
+                $result->{incident} = $note if ($note);
+            }
             if ($t->{peak}{$class})
             {
                 my $result = _episode_result($t->{peak}{$class}, $expected, $state_days, $sampled);
@@ -10298,7 +10384,7 @@ sub _binding_cap_limits
 # One reading: PhysC and the run queue of the same row (undef: the row has none).
 sub _binding_cap_add
 {
-    my ($b, $day, $value, $runq) = @_;
+    my ($b, $day, $value, $runq, $minute, $step) = @_;
     return unless (defined $b->{nearCores});
     my $near = ($value >= $b->{nearCores} - 1e-9) ? 1 : 0;
     if ($near)
@@ -10319,6 +10405,7 @@ sub _binding_cap_add
     return unless ($near && $runq >= $b->{nearRunQ} - 1e-9);
     $b->{both}++;
     $b->{bothDays}{$day} = 1;
+    _incident_add($b->{incident} //= {}, $minute * 60, $day, $step) if (defined $minute && $step);
     my $at = $b->{at};
     push @$at, $b->{ordinal};
     foreach my $n (@{ $b->{lengths} })
@@ -10335,6 +10422,7 @@ sub _binding_cap_result
     my ($b) = @_;
     return { rule => $BINDING_CAP_RULE{version}, (map { ($_ => $b->{$_}) } grep { defined $b->{$_} } qw(entitlement smt nearCores nearRunQ)),
              (map { ($_ => $b->{$_} + 0) } qw(paired unpaired near nearUnpaired both)),
+             (((_incident_days($b->{incident}))[2]) ? (incident => { %{ (_incident_days($b->{incident}))[2] }, local => 1 }) : ()),
              nearDays => scalar(keys %{ $b->{nearDays} }), bothDays => scalar(keys %{ $b->{bothDays} }),
              stretchDays => { map { ($_ => scalar(keys %{ $b->{stretchDays}{$_} // {} })) } @{ $b->{lengths} } } };
 }
@@ -10438,7 +10526,7 @@ sub _capped_work_add
 {
     my ($t, $minute, $value, $runq) = @_;
     my $day = int($minute / 1440);
-    _binding_cap_add($t->{binding}, $day, $value, $runq);
+    _binding_cap_add($t->{binding}, $day, $value, $runq, $minute, 60 * (($SYSTEM_CPU_CADENCE // 1) > 1 ? $SYSTEM_CPU_CADENCE : 1));
     # The published figure the reading fits under: 1.950 counts at 1.95, 1.951 at 1.96. Above 1.95 are the steps after it.
     my $scaled = $value * $CAPPED_WORK_RULE{binsPerCore};
     my $bin = int($scaled);
@@ -10490,6 +10578,10 @@ sub _capped_work_result
         foreach my $minutes (keys %{ $t->{acc}{$class} })
         {
             my $result = _episode_result($t->{acc}{$class}{$minutes}, $expected, $state_days, $t->{sampled}{$class});
+            # One load over midnight: it stays near the level, as a reading near the cap does (%BINDING_CAP_RULE).
+            my $note = $t->{coarse} ? undef : _episode_incident($t->{acc}{$class}{$minutes}, $t->{kept}, $t->{bits}{$class}, ($result->{level} // 0) * $BINDING_CAP_RULE{nearCap},
+                                                                sub { return _ceil_to_granule($_[0], _entitlement_granule()); });
+            $result->{incident} = $note if ($note);
             # The whole VP count and the counts above whole VPs belong to the VP width rule; the days are not all followed.
             delete @{$result}{qw(vps above qualifyingDays)};
             $result->{floorCores} = $CAPPED_WORK_RULE{floorCores} + 0;
@@ -10690,6 +10782,16 @@ sub _count_text
     return $t;
 }
 
+# What the incident behind a withheld reduction of a capped LPAR means to the planner, or ''. Pure but for the clock.
+sub _incident_reduction_text
+{
+    my ($note, $cadence) = @_;
+    return '' unless (ref($note) eq 'HASH');
+    return ' The two days are ' . _incident_text($note, $cadence) . ', on two dates only because it ran over midnight: confirm whether it returns before reducing.'
+        if ($note->{kind} eq 'uninterrupted');
+    return ' The two days may be one incident: ' . _incident_text($note, $cadence) . '. Confirm whether it returns before reducing.';
+}
+
 # The sentences of the Action for a capped LPAR: (before it: what its recurring work or its cap did to the reduction; after it: what
 # still consumed more, and what was not assessed). $role: the published figures follow a VIOS or PowerHA policy.
 sub _capped_action_sentences
@@ -10703,14 +10805,15 @@ sub _capped_action_sentences
         my $kept = ($w->{entitlement} >= $r->{installed} - $STRUCTURAL_ENT_TOLERANCE) ? 1 : 0;
         $before = sprintf('%s %.2f (the profile alone gives %.2f): this LPAR is capped and held %s cores for %d consecutive minutes on at least %d days (recurring served work%s).',
             ($role ? 'Own target' : $kept ? 'Entitlement kept at' : 'Reduction limited to'), $w->{entitlement}, $w->{withoutProtection}{entitlement},
-            _capped_level_text($w->{level}), $w->{minutes}, $w->{days}, (($w->{hours} // 'all hours') eq 'all hours' ? '' : ", $w->{hours}"));
+            _capped_level_text($w->{level}), $w->{minutes}, $w->{days}, (($w->{hours} // 'all hours') eq 'all hours' ? '' : ", $w->{hours}")) . _incident_reduction_text($w->{incident});
     }
     my $b = $r->{binding};
     if (ref($b) eq 'HASH' && $b->{limited})
     {
         $before = sprintf('%s %.2f (the profile alone gives %.2f): this LPAR is capped and its cap appears to bind. It used %s cores or more with a run queue of %s or more '
             . 'in %s (binding cap). Demand beyond the cap is not measured.', ($role ? 'Own target' : 'Entitlement kept at'), $b->{entitlement}, $b->{withoutProtection}{entitlement},
-            _capped_level_text($b->{nearCores}), 0 + sprintf('%.2f', $b->{nearRunQ}), _readings_text($b->{both}, $b->{bothDays}, $b->{cadence}));
+            _capped_level_text($b->{nearCores}), 0 + sprintf('%.2f', $b->{nearRunQ}), _readings_text($b->{both}, $b->{bothDays}, $b->{cadence}))
+            . _incident_reduction_text($b->{incident}, $b->{cadence});
     }
     return ($before, $after) if (($r->{status} // '') =~ /^(?:notReduced|noExposure)\z/);
     my @after;
@@ -10847,6 +10950,8 @@ sub _episode_witness_text
     $text .= sprintf('. Above the target of %d VP%s: %d minute%s on %d day%s (shorter, or on fewer days, than the rule protects)',
         $target, ($target == 1 ? '' : 's'), $left->[0], ($left->[0] == 1 ? '' : 's'), $left->[1], ($left->[1] == 1 ? '' : 's'))
         if (ref($left) eq 'ARRAY' && defined $left->[0] && $left->[0] > 0 && defined $target);
+    $text .= '. Its two days are ' . _incident_text($w->{incident}) . ($w->{incident}{kind} eq 'uninterrupted' ? ': kept for review, not shown to recur' : ', and may be one load')
+        if (ref($w->{incident}) eq 'HASH');
     return $text;
 }
 
@@ -10866,6 +10971,46 @@ sub _profile_floor_own
     my ($dbg) = @_;
     return undef unless (ref($dbg) eq 'HASH' && defined $dbg->{'TargetWidthFloorOwn'} && looks_like_number($dbg->{'TargetWidthFloorOwn'}));
     return $dbg->{'TargetWidthFloorOwn'} + 0;
+}
+
+# The daily figures of the peak profile with each load over the recorded midnight on one date instead of two: the date that is
+# above the entitlement only through it counts as not above. (PAE, AAE) as _physc_daily_diagnostics has them. Pure.
+sub _daily_diagnostics_by_load
+{
+    my ($daily_series, $entitlement, $repeated) = @_;
+    my %once = map { ($_ => (($repeated->{$_} && looks_like_number($daily_series->{$_} // '') && $daily_series->{$_} > $entitlement) ? $entitlement : $daily_series->{$_})) } keys %{ $daily_series // {} };
+    my $d = _physc_daily_diagnostics(\%once, $entitlement);
+    return $d ? @{$d}{qw(PAE AAE)} : ();
+}
+
+# Whether the smaller VP step of this cycle (reduction safety CAUTION) rests on a load over the recorded midnight alone: the
+# share of days, or of consumption, above the entitlement reaches its threshold only with that load on two dates. Returns
+# { pae, aae, paeOnce, aaeOnce, load } or undef. The daily figures and the step stay as they are. $series: the peak profile's
+# daily values.
+sub _caution_by_date_alone
+{
+    my ($vm, $series, $entitlement, $safety, $dbg) = @_;
+    return undef unless (defined $vm && ref($ABOVE_ENTITLEMENT{$vm}) eq 'HASH' && ref($series) eq 'HASH' && ref($safety) eq 'HASH'
+                         && ($safety->{state} // '') eq 'CAUTION' && ($safety->{reasons} // '') =~ /^material served-burst evidence [^;]*\z/);
+    my ($pae, $aae) = _daily_diagnostics_by_load($series, $entitlement, $ABOVE_ENTITLEMENT{$vm}{days});
+    return undef if (!defined $pae || $pae >= $VCPU_REDUCTION_CAUTION_PEAK_PAE - $FLOAT_EPSILON || ($aae // 0) >= $VCPU_REDUCTION_CAUTION_PEAK_AAE - $FLOAT_EPSILON);
+    my $loads = $ABOVE_ENTITLEMENT{$vm}{over} // {};
+    my ($latest) = sort { $b <=> $a } keys %$loads;
+    return { pae => $dbg->{'PhysC_Peak_PAE'}, aae => $dbg->{'PhysC_Peak_AAE'}, paeOnce => $pae, aaeOnce => $aae, count => scalar(keys %$loads),
+             load => { kind => 'uninterrupted', from => $loads->{$latest}[0], to => $loads->{$latest}[1] } };
+}
+
+# That in the Action: the step this cycle takes, the one it would take, and why. '' where the cycle takes the same. Pure but for
+# the clock.
+sub _caution_by_date_text
+{
+    my ($c, $vp, $zone) = @_;
+    return '' unless (ref($c) eq 'HASH' && defined $vp && defined $c->{step} && $c->{step} < $vp);
+    my $by_days = ($c->{pae} >= $VCPU_REDUCTION_CAUTION_PEAK_PAE - $FLOAT_EPSILON) ? 1 : 0;
+    return sprintf('This cycle stops at %d VPs, not %d: %s above the entitlement %s %.0f%%, and would be %.0f%% if %s were on one date. It is on two because it runs over midnight of the '
+        . 'recorded dates (%s). The smaller step is kept.', $vp, $c->{step}, ($by_days ? 'the days' : 'the CPU consumption'), ($by_days ? 'are' : 'is'),
+        100 * ($by_days ? $c->{pae} : $c->{aae}), 100 * ($by_days ? $c->{paeOnce} : $c->{aaeOnce}),
+        ($c->{count} > 1 ? sprintf('%d such loads, the last %s,', $c->{count}, _incident_text($c->{load})) : _incident_text($c->{load}) . ','), $zone);
 }
 
 # The VPs a recommendation keeps, or the reduction it withholds, because of one incident on two dates: the sentence of the
@@ -13219,7 +13364,7 @@ sub calculate_runq_modified_physc
         # Task 3 (rVCPU_EntBounded) + Task 4 (rVCPU_Tactical): centralised so the
         # entitlement-safe and rate-limited tail cannot drift across the three
         # rVCPU paths. Envelope terms above are passed in unchanged.
-        my $rvcpu_ebt = _compute_entbounded_and_tactical({
+        my %step_terms = (
             rvcpu_raw            => $rvcpu_raw,
             rvcpu_min            => $rvcpu_min,
             rvcpu_max            => $rvcpu_max,
@@ -13238,7 +13383,13 @@ sub calculate_runq_modified_physc
             pool_cpu             => $pool_cpu_for_lpar_numeric,
             dispatch_budget      => $dispatch_budget,
             tier_label           => $final_tier,
-        });
+        );
+        my $rvcpu_ebt = _compute_entbounded_and_tactical(\%step_terms);
+        # The step without the caution, where that rests on one load on two recorded dates: for the planner, not applied.
+        my $by_date = _caution_by_date_alone($vm_name, _safe_dig(($vm_map_ref->{RawNfitStates} // [])->[-1], 'metrics', 'physc', $peak_diag_source, 'DailySeries'),
+                                             $current_ent_numeric, $reduction_safety, \%debug_info);
+        $debug_info{'CautionByDate'} = { %$by_date, step => _compute_entbounded_and_tactical({ %step_terms, reduction_safety => { %$reduction_safety, state => 'CLEAR' } })->{tactical} }
+            if ($by_date);
         my $rvcpu_entbounded                    = $rvcpu_ebt->{entbounded};
         my $entbounded_governed                 = $rvcpu_ebt->{entbounded_governed};
         my $entbounded_needs_coordinated_change = $rvcpu_ebt->{entbounded_needs_coordinated_change};
@@ -25224,6 +25375,12 @@ sub _write_standard_csv_report {
                                                 $numeric_cell->("${planning_profile_name}_rVCPU")))
             {
                 $action .= ($action ne '' ? ' ' : '') . $kept;
+            }
+            # A smaller step that rests on the dates of one load.
+            if (my $dated = (ref($cp_dbg) eq 'HASH') ? _caution_by_date_text($cp_dbg->{'CautionByDate'}, (ref($cycle_pairs{$planning_profile_name}) eq 'HASH' ? $cycle_pairs{$planning_profile_name}{VP} : undef),
+                                                                            (defined $PROFILE_LOCAL_TZ ? 'UTC' : $PROFILE_HOURS_CLOCK_NAME // 'UTC')) : '')
+            {
+                $action .= ($action ne '' ? ' ' : '') . $dated;
             }
             # XRQ on the planning profile: an increase rests on a run queue far
             # beyond today's limit; its cause is found before the increase is applied.
@@ -45107,7 +45264,7 @@ sub _incident_add
 {
     my ($acc, $minute, $day, $step) = @_;
     my $run = $acc->{run};
-    if ($run && $minute > $run->[1] && $minute - $run->[1] <= $step + 1)
+    if ($run && $minute >= $run->[1] && $minute - $run->[1] <= $step + 1)
     {
         $run->[1] = $minute;
     }
@@ -45142,19 +45299,20 @@ sub _incident_close
     else
     {
         push @{ $acc->{over} }, [ @days ];
+        $acc->{loads}{ $days[1] } = [ $run->[0], $run->[1] + $acc->{step} ];
     }
     ($acc->{run}, $acc->{runDays}, $acc->{last}) = (undef, {}, undef);
     return;
 }
 
 # The independent days of an accumulator: every day with a run of its own, and for each run over midnight one of its two
-# days that has none. Never more than the days it touches. (days, independent days, note); the note describes two
+# days that has none. Never more than the days it touches. (days, independent days, note, the days that do not stand); the note describes two
 # successive days that are one incident, or may be: { kind, from, to (epoch seconds, the end of the last reading), readings,
 # possible (readings the time from the first to the last can hold) }. It is undef where the days stand for themselves.
 sub _incident_days
 {
     my ($acc) = @_;
-    return (0, 0, undef) unless (ref($acc) eq 'HASH' && %{ $acc->{days} // {} });
+    return (0, 0, undef, []) unless (ref($acc) eq 'HASH' && %{ $acc->{days} // {} });
     _incident_close($acc);
     my @days = sort { $a <=> $b } keys %{ $acc->{days} };
     my %stands = map { ($_ => 1) } keys %{ $acc->{own} // {} };
@@ -45174,14 +45332,15 @@ sub _incident_days
         $note = { %n, kind => ($independent == 1) ? 'uninterrupted' : 'interrupted' }
             if ($n{to} - $n{from} < 86400 && ($independent == 1 || 2 * $n{readings} > $n{possible}));
     }
-    return (scalar(@days), $independent, $note);
+    return (scalar(@days), $independent, $note, [ grep { !$stands{$_} } @days ]);
 }
 
-# A time of an incident on the clock of the profile hours, which the planner reads: "23:28 on 25 Sep 2026". Pure but for the clock.
+# A time of an incident on the clock of the profile hours, which the planner reads: "23:28 on 25 Sep 2026". $local: it is on
+# that clock already. Pure but for the clock.
 sub _incident_time_text
 {
-    my ($epoch) = @_;
-    my $iso = gmtime(_profile_local_epoch($epoch))->datetime;
+    my ($epoch, $local) = @_;
+    my $iso = gmtime($local ? $epoch : _profile_local_epoch($epoch))->datetime;
     return sprintf('%s on %s', substr($iso, 11, 5), _plain_day(substr($iso, 0, 10)));
 }
 
@@ -45190,7 +45349,7 @@ sub _incident_text
 {
     my ($note, $interval) = @_;
     return sprintf('%s and %s (UTC dates), whose times history does not hold', map { _plain_day(gmtime($_)->ymd) } @{$note}{qw(from to)}) if ($note->{kind} eq 'noTimes');
-    my ($from, $to) = map { _incident_time_text($_) } @{$note}{qw(from to)};
+    my ($from, $to) = map { _incident_time_text($_, $note->{local}) } @{$note}{qw(from to)};
     my ($day_from, $day_to) = map { / on (.*)/ ? $1 : '' } ($from, $to);
     $from =~ s/ on .*// if ($day_from eq $day_to);
     my $when = sprintf('%s to %s (%s)', $from, $to, $PROFILE_HOURS_CLOCK_NAME // 'UTC');

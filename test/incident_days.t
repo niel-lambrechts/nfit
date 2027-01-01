@@ -10,7 +10,10 @@
 #                 nights of batch work; never more than the dates counted;
 #              2. the pool trial and the contested level ask for independent days,
 #                 and the days reported stay the dates;
-#              3. what the planner reads, in local time with its zone.
+#              3. recurring served work: the note of one load on its two best days,
+#                 with the level of the next day where it asks for another width;
+#              4. the daily share above the entitlement with a load on one date;
+#              5. what the planner reads, in local time with its zone.
 # USAGE:     perl test/incident_days.t   (or through dev/run-tests)
 # ==============================================================================
 use strict;
@@ -23,14 +26,16 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
 foreach my $name (qw(_incident_add _incident_close _incident_days _incident_time_text _incident_text _plain_day _contested_level _contested_incident _contested_incident_level
-                     _contested_floor_for _pool_use_resolve _pool_incident_text _evidence_count_text))
+                     _contested_floor_for _pool_use_resolve _pool_incident_text _evidence_count_text _episode_add _episode_new _episode_keep_day _episode_incident
+                     _physc_daily_diagnostics _calculate_percentile_from_sorted _daily_diagnostics_by_load _caution_by_date_alone _caution_by_date_text _incident_width_text _incident_reduction_text))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n";
 }
-eval "package UUT; use Time::Piece; use List::Util qw(min max sum0); use Scalar::Util qw(looks_like_number);
+my ($episode) = $src =~ /^(our %EPISODE_RULE = .*?\);)\n/ms or die "no episode rule\n";
+eval "package UUT; use Time::Piece; use List::Util qw(min max sum0); use Scalar::Util qw(looks_like_number); $episode
 our (\$PROFILE_HOURS_CLOCK_NAME, \$FLOAT_EPSILON, \$POOL_TRIAL_MIN_MINUTES, \$POOL_TRIAL_MIN_DAYS, \$CONTESTED_LEVEL_MIN_MINUTES, \$CONTESTED_LEVEL_MIN_DAYS, \$CONTESTED_LEVEL_RULE, \$DEFAULT_PERCENTILE,
-     \$POOL_MAXIMUM_STEP) = ('Africa/Johannesburg', 1e-9, 15, 2, 15, 2, 'r', 95, 0.5);
+     \$POOL_MAXIMUM_STEP, \$VCPU_REDUCTION_CAUTION_PEAK_PAE, \$VCPU_REDUCTION_CAUTION_PEAK_AAE, %ABOVE_ENTITLEMENT) = ('Africa/Johannesburg', 1e-9, 15, 2, 15, 2, 'r', 95, 0.5, 0.30, 0.10);
 sub _profile_local_epoch { return \$_[0] + 7200; }
 sub _protection_share_of { return (0.5, 3); }
 sub _evidence_cadence_of { return 1; }
@@ -75,7 +80,8 @@ is_deeply(days_of([ [ $at->(0, 23, 28), 64 ], [ $at->(1, 9, 0), 20 ] ]), [ 2, 2,
 is_deeply(days_of([ map { [ $at->($_, 20, 0), 8 * 60 ] } 0 .. 4 ]), [ 6, 5, undef ], 'five nights of batch work are five');
 is_deeply(days_of([ [ $at->(0, 23, 30), 60 ] ], 5), [ 2, 1, 'uninterrupted' ], 'readings every 5 minutes');
 is_deeply(days_of([ [ $at->(0, 23, 30), 60 ] ], 5, [ $at->(0, 23, 55), 5 ]), [ 2, 2, 'interrupted' ], '... with one missing');
-is_deeply([ UUT::_incident_days({}) ], [ 0, 0, undef ], 'no readings');
+is_deeply([ UUT::_incident_days({}) ], [ 0, 0, undef, [] ], 'no readings');
+is_deeply((UUT::_incident_days(incident([ [ $at->(0, 23, 28), 64 ] ])))[3], [ $DAY + 1 ], 'the date that does not stand');
 srand(5);
 my $more = 0;
 foreach (1 .. 300)
@@ -128,5 +134,62 @@ is_deeply([ $stored->{level}, UUT::_incident_text($stored->{incident}) ], [ 3.5,
           'two successive dates of past event windows: the level stays, and what is not known is said');
 $past->{protection}{days} = { $DAY => 1, $DAY + 30 => 1 };
 ok(!exists UUT::_contested_floor_for($past, 'G3-95W15', '-p 95')->{incident}, 'not for dates a month apart');
+
+# --- 3. Recurring served work ---
+my $bits = '';
+vec($bits, $_, 1) = 1 foreach (0 .. 7 * 1440 - 1);
+my $whole = sub { my $v = int($_[0]); return ($_[0] - $v > 1e-6) ? $v + 1 : $v; };
+sub served
+{
+    my ($loads, $above) = @_;                          # loads as [ minute from the first midnight, minutes, cores ]; 1.5 cores else, undef: no reading
+    my $acc = UUT::_episode_new(15);
+    my $t = { acc => { all => { 15 => $acc } } };
+    my @value = (1.5) x (9 * 1440);
+    foreach my $l (@$loads) { $value[$_] = $l->[2] foreach ($l->[0] .. $l->[0] + $l->[1] - 1); }
+    foreach my $i (0 .. $#value)
+    {
+        my $day = $DAY + int($i / 1440);
+        if (!defined $t->{held} || $t->{held} != $day) { UUT::_episode_keep_day($t); @{$t}{qw(held buffer)} = ($day, [ (-1) x 1440 ]); }
+        next unless (defined $value[$i]);
+        $t->{buffer}[ $i % 1440 ] = $value[$i];
+        UUT::_episode_add($acc, $DAY * 1440 + $i, $day, $value[$i]);
+    }
+    UUT::_episode_keep_day($t);
+    cmp_ok(scalar(keys %{ $t->{kept} }), '<=', 2, 'the readings of two days are kept');
+    return UUT::_episode_incident($acc, $t->{kept}, $bits, $above // 3, $whole);
+}
+my $kept = served([ [ 1440 + 23 * 60 + 28, 64, 4 ] ]);
+is_deeply([ @{$kept}{qw(kind otherLevel)} ], [ 'uninterrupted', 1.5 ], 'served work of one load over midnight: told, with the level of the other days');
+is(served([ [ 1440 + 23 * 60 + 28, 64, 4 ], [ 6 * 1440 + 600, 20, 3.5 ] ]), undef, 'not where another day asks for the same VPs');
+is(served([ [ 1440 + 600, 32, 4 ], [ 5 * 1440 + 600, 32, 4 ] ]), undef, 'nor for two loads');
+is(served([ [ 1440 + 23 * 60, 32, 4 ], [ 2 * 1440 + 40, 32, 4 ] ]), undef, 'nor for two either side of midnight, 68 minutes apart');
+is(served([ [ 1440 + 23 * 60 + 23, 32, 4 ], [ 2 * 1440 + 5, 32, 4 ] ])->{kind}, 'interrupted', 'a lull of 10 minutes: may be one');
+is(served([ [ 1440 + 23 * 60 + 28, 64, 4 ], [ 1440 + 23 * 60 + 55, 10, undef ] ])->{kind}, 'interrupted', 'missing readings: may be one');
+is(served([ [ 1440 + 23 * 60 + 28, 64, 4 ], [ 1440 + 23 * 60 + 40, 1, 3.4 ] ])->{kind}, 'uninterrupted', 'a lower reading that still needs the VPs does not end it');
+is(served([ [ 1440 + 600, 26 * 60, 4 ] ]), undef, '26 hours stand for themselves');
+is(served([ [ 1440 + 600, 20, 4 ], [ 1440 + 23 * 60 + 28, 64, 4 ] ]), undef, 'another episode on one of the days: they are two');
+my $dbg = { EpisodeWitnessBinding => 1, EpisodeReference => { TargetVP => 2 } };
+like(UUT::_incident_width_text($dbg, { level => 4, incident => $kept }, 4),
+     qr/^Confirm before reducing further: the target of 4 VPs \(2 without it\) rests on one uninterrupted load, 23:28 on 26 Sep 2026 to 00:32 on 27 Sep 2026 \(Africa\/Johannesburg\), that used 4\.00 cores, on two dates only/, 'the Action');
+is(UUT::_incident_width_text($dbg, { level => 4, incident => $kept }, 2), '', 'not where the target is the same without it');
+is(UUT::_incident_width_text({ %$dbg, EpisodeWitnessBinding => 0 }, { level => 4, incident => $kept }, 4), '', 'nor where something else sets it');
+is(UUT::_incident_reduction_text(undef), '', 'no incident behind a withheld reduction: nothing');
+like(UUT::_incident_reduction_text($kept), qr/ on two dates only because it ran over midnight: confirm whether it returns before reducing\.\z/, 'else what to confirm');
+
+# --- 4. The daily share above the entitlement ---
+my %series = map { (sprintf('2026-09-%02d', $_) => 1) } 1 .. 30;
+@series{qw(2026-09-25 2026-09-26)} = (4, 4);
+my $daily = UUT::_physc_daily_diagnostics(\%series, 2);
+my $caution = { state => 'CAUTION', reasons => 'material served-burst evidence (peak PAE 0.07, AAE 0.11)' };
+my %figures = (PhysC_Peak_PAE => $daily->{PAE}, PhysC_Peak_AAE => $daily->{AAE});
+cmp_ok($daily->{AAE}, '>', 0.10, 'two dates of 4 cores over an entitlement of 2 reach the threshold');
+%UUT::ABOVE_ENTITLEMENT = (app1 => { days => { '2026-09-26' => 1 }, over => { ($DAY + 1) => [ $at->(0, 23, 28), $at->(1, 0, 32) ] } });
+my $dated = UUT::_caution_by_date_alone('app1', \%series, 2, $caution, \%figures);
+cmp_ok($dated->{aaeOnce}, '<', 0.10, 'on one date the same load does not');
+is(UUT::_caution_by_date_alone('app2', \%series, 2, $caution, \%figures), undef, 'an LPAR without such a load');
+is(UUT::_caution_by_date_alone('app1', \%series, 2, { %$caution, reasons => "$caution->{reasons}; positive growth adjustment 0.20 cores" }, \%figures), undef, 'another reason for caution');
+is(UUT::_caution_by_date_alone('app1', { %series, map { (sprintf('2026-09-%02d', $_) => 4) } 1 .. 12 }, 2, $caution, \%figures), undef, 'many days above it');
+like(UUT::_caution_by_date_text({ %$dated, step => 3 }, 5, 'UTC'), qr/^This cycle stops at 5 VPs, not 3: the CPU consumption above the entitlement is 1\d%, and would be \d% if one uninterrupted load, .* The smaller step is kept\.\z/, 'the Action');
+is(UUT::_caution_by_date_text({ %$dated, step => 5 }, 5, 'UTC'), '', 'not where the step is the same');
 
 done_testing();
