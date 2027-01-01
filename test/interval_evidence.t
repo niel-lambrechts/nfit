@@ -98,12 +98,12 @@ cmp_ok(abs($acc->{expectedObs} - 36), '<', 1e-6, 'expected likewise; the sample 
 # One contested observation is kept: the pool at its maximum with others busy at one sample.
 $t = tracker();
 my $p = pool(15);
-$p->{7}{ $T0 + 600 * 60 } = { value => 4.0, size => 4 };
+$p->{7}{ $T0 + 600 * 60 } = { value => 4.0, size => 4, span => 0, full => 1 };      # as the evidence pass marks it
 my $m = member(15);
 $m->{lp1}{ $T0 + 600 * 60 } = [ 1, 2.5, 1, 2.2 ];                # busy above the entitlement of 2.0
 $acc = evaluate($t, $m, $p);
 is($t->{protection}{contested}, 1, 'one contested observation');
-is($acc->{aboveLocalFull}, 1, 'with busy work above the entitlement while the pool was at its maximum');
+is($acc->{aboveFull}{0}, 1, 'with busy work above the entitlement while the pool was at its maximum');
 is($acc->{scarce}, 1, 'in one interval');
 
 # --- One-minute cadence is as before -----------------------------------------------

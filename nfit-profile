@@ -1061,6 +1061,10 @@ my $guarantee_policy = 'normal';
 my %COARSE_REVIEW;
 my $POOL_TRIAL_MIN_MINUTES = 15;
 my $POOL_TRIAL_MIN_DAYS    = 2;
+# The pool use record of a saved plan: pool-use-2 counts what was seen at the current maximum, and earlier maxima apart.
+my $POOL_USE_RULE = 'pool-use-2';
+# Two readings of a pool's maximum closer than this are of the same maximum (it is set in whole processing units).
+my $POOL_MAXIMUM_STEP = 0.5;
 # Set while the profile is sized once more without the bound, to give the
 # figure the profile would otherwise have had (the "profile" figure reported).
 my $cut_protection_suspended = 0;
@@ -3321,6 +3325,9 @@ print {$LOG_FH} "  Base Planning      The entitlement demand carried out of the 
         printf {$LOG_FH} "                     %d observations on %d days (provisional), counted where the pool was at its\n", $POOL_TRIAL_MIN_MINUTES, $POOL_TRIAL_MIN_DAYS;
         print {$LOG_FH} "                     maximum; fewer are reported as observations. Pressure on capped LPARs is not\n";
         print {$LOG_FH} "                     evaluated by this check, which is not a finding that there is none.\n";
+        print {$LOG_FH} "                     Where the maximum changed in the period, the counts are those since the last\n";
+        print {$LOG_FH} "                     change, at the current maximum. What was seen at an earlier maximum is stated\n";
+        print {$LOG_FH} "                     apart and supports no trial.\n";
         if (%ADAPTIVE_RUN)
         {
             print {$LOG_FH} "\n";
@@ -20641,6 +20648,8 @@ sub _pool_use_findings
     # Per LPAR: the minutes and days its busy work was above its entitlement while its
     # pool was at its maximum, for the hours of each of its profiles, and for its
     # widest hours (all hours where it has them), kept under '*'.
+    # Only the observations at the pool's current maximum count: its latest uninterrupted span.
+    my %current = map { ($_ => $#{ $pool_use->{$_}{spans} }) } grep { ref($pool_use->{$_}{spans}) eq 'ARRAY' && @{ $pool_use->{$_}{spans} } } keys %$pool_use;
     my (%counts, %rank);
     foreach my $t (@{ $trackers // [] })
     {
@@ -20648,7 +20657,7 @@ sub _pool_use_findings
         foreach my $acc (values %{ $t->{daily} // {} })
         {
             $expected += ($acc->{expected} // 0);
-            my $n = $acc->{aboveLocalFull} // 0;
+            my $n = (defined $current{ $t->{pool} // '' }) ? ($acc->{aboveFull}{ $current{ $t->{pool} } } // 0) : 0;
             next unless $n;
             $minutes += $n;
             $days++;
@@ -20667,23 +20676,98 @@ sub _pool_use_findings
     {
         next unless (looks_like_number($pool) && $pool != 0);
         my $use = $pool_use->{$pool};
-        next unless ($use->{observed});
+        next unless ($use->{observed} && @{ $use->{spans} // [] });
         my @sorted = sort { $a <=> $b } unpack('f<*', $use->{values});
-        my $full_days = scalar(keys %{ $use->{days} });
         my @sizes = sort { $a <=> $b } keys %{ $use->{sizes} };
+        # The cadence most of the pool's observations arrived at, in minutes.
+        my $cadence = %{ $use->{spacing} // {} }
+            ? max(1, int((sort { $use->{spacing}{$b} <=> $use->{spacing}{$a} || $a <=> $b } keys %{ $use->{spacing} })[0] / 60 + 0.5)) : 1;
+        my @periods = map { _pool_use_period($_, $use, $cadence) } (0 .. $#{ $use->{spans} });
+        my $now = pop @periods;
+        my $span = $use->{spans}[-1];
         $out{ $pool + 0 } = _pool_use_resolve({
-            Maximum => $use->{size}, MaximumChanged => (@sizes > 1 ? [ $sizes[0] + 0, $sizes[-1] + 0 ] : undef),
-            Observed => $use->{observed}, Full => $use->{full}, FullDays => $full_days, Longest => $use->{longest},
+            Maximum => $now->{maximum}, MaximumChanged => (@sizes > 1 ? [ $sizes[0] + 0, $sizes[-1] + 0 ] : undef),
+            # At the current maximum: the evidence of a trial. What was seen at earlier maxima is kept beside it, and the
+            # counts of the whole period for the reduction review, which looks at every minute of it.
+            Observed => $now->{observed}, Full => $now->{full}, FullDays => $now->{days}, Longest => $now->{longest},
+            Current => $now, Earlier => \@periods,
+            Period => { Observed => $use->{observed}, Full => $use->{full}, FullDays => scalar(keys %{ $use->{days} }), Longest => $use->{longest} },
             P50 => _pool_quantile(\@sorted, 0.50), P95 => _pool_quantile(\@sorted, 0.95), P99 => _pool_quantile(\@sorted, 0.99),
-            Peak => $sorted[-1], FullFrameScarce => $use->{fullFrameScarce} // 0,
-            Bands => { map { ($_ => ($use->{bands}{$_} // 0)) } qw(low medium high atMaximum) },
-            # The cadence most of the pool's observations arrived at, in minutes.
-            Cadence => (%{ $use->{spacing} // {} }
-                ? max(1, int((sort { $use->{spacing}{$b} <=> $use->{spacing}{$a} || $a <=> $b } keys %{ $use->{spacing} })[0] / 60 + 0.5)) : 1),
+            Peak => $sorted[-1], FullFrameScarce => $span->{frameScarce} // 0,
+            Bands => { map { ($_ => ($span->{bands}{$_} // 0)) } qw(low medium high atMaximum) },
+            Cadence => $cadence,
             Members => { map { ($_ => $counts{$_}) } grep { defined $counts{$_}{pool} && $counts{$_}{pool} == $pool } keys %counts },
         }, {});
     }
     return \%out;
+}
+
+# One uninterrupted period of a pool at one maximum, from its accumulators: { maximum, from (the start of the analysis period for
+# the first), to (the end of it for the last), lastObserved, after (the last observation before it, where the change fell in a gap),
+# observed, coverage (of the observations its cadence can give), full, days, longest, lastFull (the last day at the maximum) }.
+# Times are epoch seconds. Pure.
+sub _pool_use_period
+{
+    my ($index, $use, $cadence) = @_;
+    my $spans = $use->{spans};
+    my $s = $spans->[$index];
+    my ($start, $end) = (ref($use->{window}) eq 'ARRAY') ? @{ $use->{window} } : ();
+    my $from = ($index == 0 && defined $start) ? $start : $s->{from};
+    my $to = ($index < $#$spans) ? $spans->[ $index + 1 ]{from} : ($end // $s->{to} + 60 * $cadence);
+    my $expected = ($to - $from) / (60 * $cadence);
+    my @days = sort { $a <=> $b } keys %{ $s->{days} };
+    return { maximum => $s->{maximum} + 0, from => $from, to => $to, lastObserved => $s->{to},
+             ((defined $s->{after} && $s->{from} - $s->{after} > 60 * 2 * $cadence) ? (after => $s->{after}) : ()),
+             observed => $s->{observed} + 0, coverage => ($expected > 0 ? min(1, $s->{observed} / $expected) : 0),
+             full => $s->{full} + 0, days => scalar(@days), longest => $s->{longest} + 0, (@days ? (lastFull => $days[-1] * 86400) : ()) };
+}
+
+# A day of the pool evidence, as the rationale writes it (UTC). Pure.
+sub _pool_day_text
+{
+    my ($epoch) = @_;
+    return substr(_pool_iso($epoch), 0, 10);
+}
+
+# A part of a day in hours: "14 hours", "under an hour". Pure.
+sub _evidence_hours_text
+{
+    my $hours = int(24 * $_[0] + 0.5);
+    return ($hours < 1) ? 'under an hour' : sprintf('%d hour%s', $hours, ($hours == 1 ? '' : 's'));
+}
+
+# How much of a period at one maximum was observed: "100% of 30 days observed". Pure.
+sub _pool_coverage_text
+{
+    my ($p) = @_;
+    my $days = ($p->{to} - $p->{from}) / 86400;
+    my $share = $p->{coverage} // 0;
+    my $text = sprintf('%s of %s observed', ($share < 1 && $share >= 0.995) ? 'over 99%' : _share_text($share), ($days < 0.95) ? _evidence_hours_text($days) : sprintf('%d day%s', int($days + 0.5), (int($days + 0.5) == 1 ? '' : 's')));
+    $text .= sprintf(', last on %s', _pool_day_text($p->{lastObserved})) if (defined $p->{lastObserved} && $p->{to} - $p->{lastObserved} > 86400);
+    return $text;
+}
+
+# The last day of a period at which the pool was at its maximum: ", last on 2026-09-30"; '' where it never was. Pure.
+sub _pool_last_full_text
+{
+    my ($p) = @_;
+    return (ref($p) eq 'HASH' && defined $p->{lastFull}) ? sprintf(', last on %s', _pool_day_text($p->{lastFull})) : '';
+}
+
+# What was seen at earlier maxima of the period, the latest first: "at 4 in 600 minutes on 20 days (to 2026-09-20)"; '' where the
+# maximum did not change. It is history: no trial rests on it. Pure.
+sub _pool_earlier_text
+{
+    my ($earlier, $cadence) = @_;
+    my @e = reverse @{ $earlier // [] };
+    return '' unless (@e);
+    my $more = (@e > 3) ? sprintf(', and %d earlier change%s', @e - 3, (@e == 4 ? '' : 's')) : '';
+    @e = @e[0 .. 2] if (@e > 3);
+    return join('; ', map { my $p = $_;
+        sprintf('%s its maximum of %s %s(%s, to %s)', ($p->{full} ? 'at' : 'never at'), _pool_units_text($p->{maximum}),
+            ($p->{full} ? sprintf('in %s on %d day%s ', ((($cadence // 1) > 1) ? _evidence_count_text($p->{full}, $cadence)
+                : sprintf('%s minute%s', _thousands($p->{full}), ($p->{full} == 1 ? '' : 's'))), $p->{days}, ($p->{days} == 1 ? '' : 's')) : ''),
+            _pool_coverage_text({ %$p, lastObserved => undef }), _pool_day_text($p->{to} - 60)) } @e) . $more;
 }
 
 # Reads a pool's member counts in each LPAR's profile hours: the hours of its
@@ -20692,10 +20776,11 @@ sub _pool_use_findings
 # its workload profile; busy work above entitlement outside them is reported
 # (Outside) and does not count towards a trial.
 #   Pressured: often enough for a trial; Seldom: fewer such minutes, kept as
-#   evidence. Sets the verdict.
+#   evidence. Sets the verdict; notObserved: the maximum its LPARs report now ($configured, where known) is not that of its
+#   latest observations, so nothing is known of its use against it.
 sub _pool_use_resolve
 {
-    my ($u, $planning_of) = @_;
+    my ($u, $planning_of, $configured) = @_;
     my (@pressured, @seldom, @outside);
     foreach my $vm (sort keys %{ $u->{Members} // {} })
     {
@@ -20712,6 +20797,11 @@ sub _pool_use_resolve
     my $recurs = ($u->{Full} >= $POOL_TRIAL_MIN_MINUTES && $u->{FullDays} >= $POOL_TRIAL_MIN_DAYS) ? 1 : 0;
     @{$u}{qw(Pressured Seldom Outside)} = (\@pressured, \@seldom, \@outside);
     $u->{Verdict} = !$u->{Full} ? 'open' : !$recurs ? 'fullRarely' : @pressured ? 'trial' : 'fullNoPressure';
+    delete $u->{Configured};
+    if (defined $configured && looks_like_number($configured) && defined $u->{Maximum} && abs($configured - $u->{Maximum}) >= $POOL_MAXIMUM_STEP)
+    {
+        @{$u}{qw(Configured Verdict)} = ($configured + 0, 'notObserved');
+    }
     return $u;
 }
 
@@ -20725,7 +20815,8 @@ sub _pool_use_report
     # Each LPAR is read in the hours of its planning profile.
     my %planning_of = map { ($_->{Vm} => $_->{PlanningProfile}) } grep { ref($_) eq 'HASH' && defined $_->{Vm} && defined $_->{PlanningProfile} }
                       map { @{ $_->{Members} // [] } } grep { ref($_) eq 'HASH' } @{ $structural_pools // [] };
-    _pool_use_resolve($_, \%planning_of) for (ref($pool_use) eq 'HASH' ? values %$pool_use : ());
+    my %configured = map { ($_->{PoolId} + 0 => $_->{Ceiling}) } grep { ref($_) eq 'HASH' && defined $_->{Ceiling} } @{ $structural_pools // [] };
+    _pool_use_resolve($pool_use->{$_}, \%planning_of, $configured{ $_ + 0 }) for (ref($pool_use) eq 'HASH' ? keys %$pool_use : ());
     my %result = (Actions => [], Observed => [], Members => {}, Covered => {}, PoolLines => {}, Notes => [], Trials => {});
     return \%result unless (ref($pool_use) eq 'HASH' && %$pool_use);
     my %required = map { ($_->{PoolId} => $_) } grep { ref($_) eq 'HASH' } @{ $structural_pools // [] };
@@ -20748,14 +20839,19 @@ sub _pool_use_report
         $any_coarse = $u->{Cadence} if $coarse;
         my $max = _pool_units_text($u->{Maximum});
         push @out, sprintf('    %-6s %8s %8.2f %8.2f %8.2f %8.2f  %s', $pool, $max, $u->{P50}, $u->{P95}, $u->{P99}, $u->{Peak},
-            !$u->{Full} ? 'never'
+            !$u->{Full} ? 'never (' . _pool_coverage_text($u->{Current}) . ')'
             : $coarse ? sprintf('%s on %d day%s', _evidence_count_text($u->{Full}, $u->{Cadence}), $u->{FullDays}, $plural->($u->{FullDays}))
             : sprintf('%d minute%s on %d day%s (longest %d)', $u->{Full}, $plural->($u->{Full}), $u->{FullDays},
                       $plural->($u->{FullDays}), $u->{Longest}));
-        my $full = sprintf('at its maximum of %s in %s%s on %d day%s', $max,
+        my $changed = @{ $u->{Earlier} // [] } ? 1 : 0;
+        my $full = sprintf('at its maximum of %s%s in %s%s on %d day%s%s', $max,
+                           ($changed ? sprintf(' (in force since %s)', _pool_day_text($u->{Current}{from})) : ''),
                            ($coarse ? _evidence_count_text($u->{Full}, $u->{Cadence}) : sprintf('%s minute%s', $commas->($u->{Full}), $plural->($u->{Full}))),
                            ($u->{Observed} ? sprintf(' (%s of the time observed)', _share_text($u->{Full} / $u->{Observed})) : ''),
-                           $u->{FullDays}, $plural->($u->{FullDays}));
+                           $u->{FullDays}, $plural->($u->{FullDays}), _pool_last_full_text($u->{Current}));
+        # Evidence at an earlier maximum is history: stated, and no part of the counts above.
+        my $earlier = $changed ? ' Not counted: earlier in the period the pool was ' . _pool_earlier_text($u->{Earlier}, $u->{Cadence}) . '.' : '';
+        $earlier .= sprintf(' The maximum changed while the pool was not observed (%s to %s).', map { _pool_day_text($_) } @{ $u->{Current} }{qw(after from)}) if (defined $u->{Current}{after});
         # Fewer minutes than a trial needs are still evidence, and are stated.
         my @seldom = sort { $b->{minutes} <=> $a->{minutes} || $a->{vm} cmp $b->{vm} } @{ $u->{Seldom} // [] };
         my $those = $coarse ? 'intervals' : 'minutes';
@@ -20776,14 +20872,14 @@ sub _pool_use_report
             if (defined $u->{Maximum} && $need > $u->{Maximum} + $FLOAT_EPSILON)
             {
                 push @{ $result{Observed} }, sprintf("Pool %s was %s, with busy work above entitlement on %d LPAR%s (%s). The pool increase its "
-                    . "members' entitlements require covers this; re-measure after it.%s", $pool, $full, scalar(@who), $plural->(scalar @who), $names, $frame);
+                    . "members' entitlements require covers this; re-measure after it.%s%s", $pool, $full, scalar(@who), $plural->(scalar @who), $names, $frame, $earlier);
             }
             else
             {
                 $result{Trials}{ $pool + 0 } = { from => $u->{Maximum} + 0, to => $u->{Maximum} + 1, lpars => [ map { $_->{vm} } @who ] };
                 push @{ $result{Actions} }, sprintf("Pool %s: trial increase of the pool maximum from %s to %s processing units, then re-measure. "
-                    . "The pool was %s, with busy work above entitlement on %d LPAR%s in %s profile hours (%s). A trial, not a measured requirement. Check licensing.%s",
-                    $pool, $max, _pool_units_text($u->{Maximum} + 1), $full, scalar(@who), $plural->(scalar @who), (@who == 1 ? 'its' : 'their'), $names, $frame);
+                    . "The pool was %s, with busy work above entitlement on %d LPAR%s in %s profile hours (%s). A trial, not a measured requirement. Check licensing.%s%s",
+                    $pool, $max, _pool_units_text($u->{Maximum} + 1), $full, scalar(@who), $plural->(scalar @who), (@who == 1 ? 'its' : 'their'), $names, $frame, $earlier);
                 $result{Members}{ $_->{vm} } = sprintf('Pool %s was at its maximum with this LPAR\'s busy work above its entitlement %s %s over %d day%s: '
                     . 'a trial increase of the pool to %s is recommended.', $pool, ($coarse ? 'in' : 'on'), _evidence_count_text($_->{minutes}, $u->{Cadence}),
                     $_->{days}, $plural->($_->{days}), _pool_units_text($u->{Maximum} + 1)) for @who;
@@ -20791,24 +20887,36 @@ sub _pool_use_report
         }
         elsif ($u->{Verdict} eq 'fullNoPressure')
         {
-            push @{ $result{Observed} }, sprintf("Pool %s was %s; no LPAR's busy work was above its entitlement then often enough to act on: no change.%s%s",
-                $pool, $full, $seldom, $frame);
+            push @{ $result{Observed} }, sprintf("Pool %s was %s; no LPAR's busy work was above its entitlement then often enough to act on: no change.%s%s%s",
+                $pool, $full, $seldom, $frame, $earlier);
         }
         elsif ($u->{Verdict} eq 'fullRarely')
         {
-            push @{ $result{Observed} }, sprintf('Pool %s was %s: too seldom to act on.%s%s', $pool, $full, $seldom, $frame);
+            push @{ $result{Observed} }, sprintf('Pool %s was %s: too seldom to act on (%s).%s%s%s', $pool, $full, _pool_coverage_text($u->{Current}), $seldom, $frame, $earlier);
         }
-        push @{ $result{Observed} }, sprintf('Pool %s reported more than one maximum in the period (%s to %s); each minute is judged against the '
-            . 'maximum of that minute.', $pool, map { _pool_units_text($_) } @{ $u->{MaximumChanged} }) if $u->{MaximumChanged};
+        elsif ($u->{Verdict} eq 'notObserved')
+        {
+            push @{ $result{Observed} }, sprintf('Pool %s: its LPARs report a maximum of %s, and its latest observations (to %s) a maximum of %s. Its use against the '
+                . 'current maximum is not known, and nothing follows from that. Collect pool observations at the current maximum. Before: the pool was %s.', $pool,
+                _pool_units_text($u->{Configured}), _pool_day_text($u->{Current}{lastObserved}), $max, _pool_earlier_text([ @{ $u->{Earlier} // [] }, $u->{Current} ], $u->{Cadence}));
+        }
+        elsif ($changed)
+        {
+            push @{ $result{Observed} }, sprintf('Pool %s has not been at its maximum of %s since %s (%s).%s', $pool, $max, _pool_day_text($u->{Current}{from}),
+                _pool_coverage_text($u->{Current}), $earlier);
+        }
         # The measured use of this pool for its block in the CPU and Pool Plan: the figures, then the finding and its consequence.
-        my $at_maximum = !$u->{Full} ? 'never at its maximum'
-            : $coarse ? sprintf('at its maximum in %s on %d day%s', _evidence_count_text($u->{Full}, $u->{Cadence}), $u->{FullDays}, $plural->($u->{FullDays}))
-            : sprintf('at its maximum for %s minute%s on %d day%s (longest %s)', _thousands($u->{Full}), $plural->($u->{Full}), $u->{FullDays}, $plural->($u->{FullDays}), _thousands($u->{Longest}));
+        my $of = $changed ? sprintf(' of %s since %s', $max, _pool_day_text($u->{Current}{from})) : '';
+        my $at_maximum = ($u->{Verdict} eq 'notObserved') ? sprintf('not observed at the maximum of %s its LPARs report; to %s it was %s', _pool_units_text($u->{Configured}),
+                                                                    _pool_day_text($u->{Current}{lastObserved}), _pool_earlier_text([ @{ $u->{Earlier} // [] }, $u->{Current} ], $u->{Cadence}))
+            : !$u->{Full} ? sprintf('never at its maximum%s (%s)', $of, _pool_coverage_text($u->{Current}))
+            : $coarse ? sprintf('at its maximum%s in %s on %d day%s%s', $of, _evidence_count_text($u->{Full}, $u->{Cadence}), $u->{FullDays}, $plural->($u->{FullDays}), _pool_last_full_text($u->{Current}))
+            : sprintf('at its maximum%s for %s minute%s on %d day%s (longest %s%s)', $of, _thousands($u->{Full}), $plural->($u->{Full}), $u->{FullDays}, $plural->($u->{FullDays}), _thousands($u->{Longest}),
+                      _pool_last_full_text($u->{Current}));
         my $finding = ($u->{Verdict} eq 'trial') ? ' Busy work was above entitlement then, recurring: see Recommended Actions.'
                     : ($u->{Verdict} eq 'fullNoPressure') ? " No LPAR's busy work was above its entitlement then often enough to act on: no change."
-                    : ($u->{Verdict} eq 'fullRarely') ? ' Too seldom to act on.' : '';
-        $finding .= sprintf(' More than one maximum was reported in the period (%s to %s); each minute is judged against the maximum of that minute.',
-                            map { _pool_units_text($_) } @{ $u->{MaximumChanged} }) if $u->{MaximumChanged};
+                    : ($u->{Verdict} eq 'fullRarely') ? sprintf(' Too seldom to act on (%s).', _pool_coverage_text($u->{Current})) : '';
+        $finding .= $earlier unless ($u->{Verdict} eq 'notObserved');
         $result{PoolLines}{ $pool + 0 } = [ _rationale_wrap(sprintf('Measured use (cores): median %.2f, P95 %.2f, P99 %.2f, peak %.2f; %s.%s',
             $u->{P50}, $u->{P95}, $u->{P99}, $u->{Peak}, $at_maximum, $finding), '    ', '      ', 104) ];
     }
@@ -20992,7 +21100,8 @@ sub _pool_reduction_evidence
             secondDayPeak => (@peaks > 1 ? _pool_round($use->{dayPeak}{ $peaks[1] }) : undef),
             daysNearPeak => (defined $peak ? scalar(grep { $peak - $_ <= $near + 1e-9 } @levels) : 0),
             routineDayPeak => (@levels ? _pool_round(_pool_quantile(\@levels, 0.50)) : undef),
-            atMaximum => { minutes => ($u->{Full} // 0) + 0, days => ($u->{FullDays} // 0) + 0 },
+            # Over the whole period, whatever the maximum then in force: a reduction looks at every minute of it.
+            atMaximum => { minutes => (_safe_dig($u, 'Period', 'Full') // 0) + 0, days => (_safe_dig($u, 'Period', 'FullDays') // 0) + 0 },
             maximumChanged => ($u->{MaximumChanged} ? [ map { $_ + 0 } @{ $u->{MaximumChanged} } ] : undef),
             changes => \@changes, changeKinds => \@kinds,
             contestedMembers => [ sort keys %{ $contested{ $pool + 0 } // {} } ],
@@ -21182,8 +21291,8 @@ sub _pool_reduction_candidate
     # Eligibility: is the evidence fit to rest a reduction on?
     $reason->('takeover', sprintf('the takeover requirement of %s is not known to nFit: the maximum the pool needs at takeover cannot be stated',
         join(', ', sort @unknown))) if (@unknown);
-    $reason->('atMaximum', sprintf('the pool reached its maximum (%d minute%s on %d day%s): its measured use is a lower bound', $ev->{atMaximum}{minutes},
-        $plural->($ev->{atMaximum}{minutes}), $ev->{atMaximum}{days}, $plural->($ev->{atMaximum}{days}))) if (($ev->{atMaximum}{minutes} // 0) > 0);
+    $reason->('atMaximum', sprintf('the pool reached %s (%d minute%s on %d day%s): its measured use is a lower bound',
+        ($ev->{maximumChanged} ? 'the maximum then in force' : 'its maximum'), $ev->{atMaximum}{minutes}, $plural->($ev->{atMaximum}{minutes}), $ev->{atMaximum}{days}, $plural->($ev->{atMaximum}{days}))) if (($ev->{atMaximum}{minutes} // 0) > 0);
     $reason->('days', sprintf('%d days observed, %d needed', $ev->{days}, $rule{minDays})) if (($ev->{days} // 0) < $rule{minDays});
     $reason->('coverage', sprintf('%.1f%% of the minutes hold a credible reading, %.0f%% needed', 100 * ($ev->{coverage} // 0), 100 * $rule{minCoverage}))
         if (($ev->{coverage} // 0) < $rule{minCoverage} - 1e-9);
@@ -22672,9 +22781,12 @@ sub _pool_exposure_reason
 }
 
 # The measured utilisation of each user-defined pool as the analysis read it, kept with the plan for cycle-pools.csv:
-# { pool => { observed, median, p95, p99, cadence, atMaximum { minutes, days, longest }, bands { low, medium, high,
-# atMaximum } (credible minutes), verdict (the pool-full rule), trial { from, to, lpars } where a trial raise is
-# recommended } }. Pure.
+# { pool => { rule, observed, median, p95, p99 (the whole period), cadence, maximum (of its latest observations), configured
+# (where its LPARs report another), and at that maximum: current (as _pool_use_period, times as UTC), atMaximum { minutes,
+# days, longest }, bands { low, medium, high, atMaximum } (credible minutes); earlier (the same for earlier maxima of the
+# period, oldest first), verdict (the pool-full rule), trial { from, to, lpars } where a trial raise is recommended } }.
+# A plan saved before $POOL_USE_RULE was recorded counts atMaximum and bands over the whole period, whatever the maximum then
+# in force: such figures are described as what they are (_pool_use_basis), never recounted. Pure.
 sub _pool_use_record
 {
     my ($pool_use, $trials) = @_;
@@ -22684,8 +22796,16 @@ sub _pool_use_record
         my $u = $pool_use->{$pool};
         next unless (ref($u) eq 'HASH' && $u->{Observed});
         my $r4 = sub { return (defined $_[0] && looks_like_number($_[0])) ? 0 + sprintf('%.4f', $_[0]) : undef; };
+        my $period = sub
+        {
+            my ($p) = @_;
+            return { (map { ($_ => $p->{$_} + 0) } qw(maximum observed full days longest)), coverage => $r4->($p->{coverage}),
+                     (map { (defined $p->{$_}) ? ($_ . 'UTC' => _pool_iso($p->{$_})) : () } qw(from to lastObserved after lastFull)) };
+        };
         $out{ $pool + 0 } = {
-            observed => $u->{Observed} + 0, median => $r4->($u->{P50}), p95 => $r4->($u->{P95}), p99 => $r4->($u->{P99}),
+            rule => $POOL_USE_RULE, maximum => $u->{Maximum} + 0, (defined $u->{Configured} ? (configured => $u->{Configured} + 0) : ()),
+            current => $period->($u->{Current}), (@{ $u->{Earlier} // [] } ? (earlier => [ map { $period->($_) } @{ $u->{Earlier} } ]) : ()),
+            observed => (_safe_dig($u, 'Period', 'Observed') // $u->{Observed}) + 0, median => $r4->($u->{P50}), p95 => $r4->($u->{P95}), p99 => $r4->($u->{P99}),
             cadence => ($u->{Cadence} // 1) + 0,
             atMaximum => { minutes => ($u->{Full} // 0) + 0, days => ($u->{FullDays} // 0) + 0, longest => ($u->{Longest} // 0) + 0 },
             (ref($u->{Bands}) eq 'HASH' ? (bands => { map { ($_ => ($u->{Bands}{$_} // 0) + 0) } qw(low medium high atMaximum) }) : ()),
@@ -22694,6 +22814,29 @@ sub _pool_use_record
         };
     }
     return \%out;
+}
+
+# What the minutes at the maximum in a saved pool use record refer to, where the maximum changed in the period: a sentence for the
+# verdict, or ''. $changed: the lowest and highest maximum of the period, from the evidence of the reduction review (the only
+# sign of a change in a plan saved before pool-use-2). Pure.
+sub _pool_use_basis
+{
+    my ($use, $changed) = @_;
+    return '' unless (ref($use) eq 'HASH' && %$use);
+    unless (defined $use->{rule})
+    {
+        return '' unless (ref($changed) eq 'ARRAY' && @$changed && defined $use->{atMaximum});
+        return sprintf(' The maximum changed in the period (%s to %s), and this plan was saved with the minutes at each maximum counted together: '
+            . 'they do not show use against the current one. Analyse again before acting on them.', map { _pool_units_text($_) } @$changed);
+    }
+    return '' unless (ref($use->{current}) eq 'HASH');
+    my $epoch = sub { my ($p) = @_; return { %$p, map { (defined $p->{ $_ . 'UTC' }) ? ($_ => _pool_epoch($p->{ $_ . 'UTC' })) : () } qw(from to lastObserved after lastFull) }; };
+    my $now = $epoch->($use->{current});
+    return sprintf(' Its LPARs report a maximum of %s and its latest observations (to %s) a maximum of %s: its use against the current maximum is not known.',
+        _pool_units_text($use->{configured}), _pool_day_text($now->{lastObserved}), _pool_units_text($now->{maximum})) if (defined $use->{configured});
+    return '' unless (ref($use->{earlier}) eq 'ARRAY' && @{ $use->{earlier} });
+    return sprintf(' Minutes, days and time at the maximum are those at the maximum of %s, in force since %s (%s). Earlier in the period the pool was %s.',
+        _pool_units_text($now->{maximum}), _pool_day_text($now->{from}), _pool_coverage_text($now), _pool_earlier_text([ map { $epoch->($_) } @{ $use->{earlier} } ], $use->{cadence}));
 }
 
 # The verdict of one Shared Processor Pool for cycle-pools.csv and the estate report (review of 5 December 2026): what
@@ -22724,6 +22867,9 @@ sub _pool_verdict
         $v{reason} = 'The pool maximum is not reported consistently by its members.';
         return \%v;
     }
+    # Where the maximum changed in the period, the reason says which one the figures at the maximum refer to.
+    my $basis = _pool_use_basis($pool->{Use}, _safe_dig($pool, 'Evidence', 'maximumChanged'));
+    my $done = sub { $v{reason} .= $basis; return \%v; };
     my ($cycle, $full) = ($pool->{MinCurrentCycle}, $pool->{MinFull});
     my $need = max(grep { defined $_ && looks_like_number($_) } ($cycle, $full, 0));
     my $set = sub { my ($verdict, $size) = @_; @v{qw(verdict proposed change)} = ($verdict, $size, $size - $maximum); };
@@ -22739,7 +22885,7 @@ sub _pool_verdict
                       $pool->{CurrentCycle} // 0, $pool->{Full} // 0);
         $v{prerequisites} = ($now ? 'Raise the pool maximum before applying the affected EC increases' : 'Raise the pool maximum before the later EC increases that need it')
             . '; check licensing.';
-        return \%v;
+        return $done->();
     }
     my $trial = _safe_dig($pool, 'Use', 'trial');
     if (ref($trial) eq 'HASH' && defined $trial->{to})
@@ -22747,17 +22893,20 @@ sub _pool_verdict
         $set->('Trial raise', $trial->{to});
         my $at = _safe_dig($pool, 'Use', 'atMaximum') // {};
         my $n = scalar(@{ $trial->{lpars} // [] });
-        $v{reason} = sprintf('At its maximum of %s in %d minute%s on %d day%s, with busy work above entitlement on %d LPAR%s in their profile hours. '
-            . 'A trial, not a measured requirement.', $units->($maximum), $at->{minutes} // 0, (($at->{minutes} // 0) == 1 ? '' : 's'),
-            $at->{days} // 0, (($at->{days} // 0) == 1 ? '' : 's'), $n, ($n == 1 ? '' : 's'));
+        my $last = _safe_dig($pool, 'Use', 'current', 'lastFullUTC');
+        my $cadence = _safe_dig($pool, 'Use', 'cadence') // 1;
+        $v{reason} = sprintf('At its maximum of %s in %s on %d day%s%s, with busy work above entitlement on %d LPAR%s in their profile hours. '
+            . 'A trial, not a measured requirement.', $units->($maximum), ($cadence > 1) ? _evidence_count_text($at->{minutes} // 0, $cadence)
+                : sprintf('%d minute%s', $at->{minutes} // 0, (($at->{minutes} // 0) == 1 ? '' : 's')),
+            $at->{days} // 0, (($at->{days} // 0) == 1 ? '' : 's'), (defined $last ? ', last on ' . substr($last, 0, 10) : ''), $n, ($n == 1 ? '' : 's'));
         $v{prerequisites} = 'Re-measure after the change; check licensing.';
-        return \%v;
+        return $done->();
     }
     my $r = $pool->{Reduction};
     unless (ref($r) eq 'HASH')
     {
         $v{reason} = 'No pool observations for this pool in the period.';
-        return \%v;
+        return $done->();
     }
     my @reasons = @{ $r->{reasons} // [] };
     my $texts = sub { return join('; ', map { $_->{text} } @_); };
@@ -22769,7 +22918,7 @@ sub _pool_verdict
         $v{reason} = sprintf('The smallest maximum that holds %s is %s; a candidate for review, not an instruction.',
                              $by{ $r->{setBy} // '' } // 'the needs above', $units->($r->{candidate}));
         $v{prerequisites} = ucfirst($texts->(@{ $r->{prerequisites} // [] })) . '.';
-        return \%v;
+        return $done->();
     }
     if (($r->{verdict} // '') eq 'withheld')
     {
@@ -22778,26 +22927,31 @@ sub _pool_verdict
         $v{verdict} = (grep { $known{ $_->{code} // '' } } @reasons) ? 'Hold' : 'Not assessed';
         $v{reason} = 'Reduction withheld: ' . $texts->(@reasons) . '.';
         $v{short} = 'reduction withheld: see Reduction Review';
-        return \%v;
+        return $done->();
     }
     if (($r->{verdict} // '') eq 'none')
     {
         $v{verdict} = 'Hold';
         my $use = _safe_dig($pool, 'Use', 'verdict') // '';
-        my $full = _safe_dig($pool, 'Use', 'atMaximum', 'minutes') // _safe_dig($pool, 'Evidence', 'atMaximum', 'minutes') // 0;
+        # At the current maximum; and over the whole period, whatever the maximum then in force.
+        my $whole = _safe_dig($pool, 'Evidence', 'atMaximum', 'minutes');
+        my $full = _safe_dig($pool, 'Use', 'atMaximum', 'minutes') // $whole // 0;
+        my $then = ($full <= 0 && defined $whole && $whole > 0) ? $whole : 0;
         $v{reason} = ($full > 0)
             ? sprintf('No lower maximum: the pool was at its maximum in %d minute%s, so its measured use is a lower bound.', $full, ($full == 1 ? '' : 's'))
               . (($use eq 'fullRarely') ? ' Too seldom to act on.'
                  : ($use eq 'fullNoPressure') ? " No member's busy work was above its entitlement then often enough to act on." : '')
+            : $then ? sprintf('No lower maximum: earlier in the period the pool was at the maximum then in force in %d minute%s, so its measured use is a lower bound.', $then, ($then == 1 ? '' : 's'))
             : sprintf('No lower maximum: the largest of the size needs (Cycle and Target Min Pool Size, Measured Use and Takeover Min Size) is %s.',
                       $units->($r->{needed} // $maximum));
         # The reason in a few words, for the Verdict row of the pool's block in the rationale.
         $v{short} = ($full > 0) ? sprintf('at its maximum in %s minute%s: measured use is a lower bound', _thousands($full), ($full == 1 ? '' : 's'))
+                  : $then ? sprintf('at an earlier maximum in %s minute%s: measured use is a lower bound', _thousands($then), ($then == 1 ? '' : 's'))
                   : sprintf('the size needs %s, the maximum of %s', $units->($r->{needed} // $maximum), $units->($maximum));
-        return \%v;
+        return $done->();
     }
     $v{reason} = @reasons ? ucfirst($texts->(@reasons)) . '.' : 'Not assessed.';
-    return \%v;
+    return $done->();
 }
 
 # The measured-utilisation cells of one pool for cycle-pools.csv. Missing evidence is blank; a measured zero is 0. Pure.
@@ -38384,6 +38538,15 @@ sub _pool_iso
     return gmtime($epoch)->datetime . 'Z';
 }
 
+# The epoch second of a UTC time as _pool_iso writes it, or undef. Pure.
+sub _pool_epoch
+{
+    my ($text) = @_;
+    my ($y, $mo, $d, $h, $mi, $sec) = (($text // '') =~ /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/) or return undef;
+    require Time::Local;
+    return Time::Local::timegm($sec, $mi, $h, $d, $mo - 1, $y);
+}
+
 sub _pool_round
 {
     my ($value) = @_;
@@ -40638,8 +40801,9 @@ sub _exposure_process_day
                 if $own_width;
             $acc->{classified}++ if $classified;
             $acc->{scarce}++     if $scarce;
-            # Pool use (stage 3.4): busy work above the entitlement while the LPAR's own pool was at its maximum.
-            $acc->{aboveLocalFull}++ if ($local eq 'scarce' && defined $ent && $b > $ent + $eps);
+            # Pool use (stage 3.4): busy work above the entitlement in an observation with the LPAR's own pool at the maximum then
+            # in force, kept apart for each uninterrupted period at one maximum (see _exposure_evaluate_window).
+            $acc->{aboveFull}{ $record->{span} }++ if ($record && $record->{full} && defined $ent && $b > $ent + $eps);
             # Reduction protection (stage 3.3): competition implies scarcity, and so
             # a classified minute.
             if ($competition)
@@ -43133,7 +43297,7 @@ sub _exposure_evaluate_window
         foreach my $pool (keys %$minutes)
         {
             my $use = $pool_use{$pool} //= { observed => 0, full => 0, days => {}, longest => 0, run => 0, last => undef,
-                                             values => '', sizes => {}, size => undef,
+                                             values => '', sizes => {}, size => undef, spans => [],
                                              # For the reduction candidate (v10 B6): credible readings by day and their daily peaks.
                                              window => [ $window_start, $window_end ], dayCredible => {}, dayPeak => {}, aboveMaximum => 0 };
             foreach my $minute (sort { $a <=> $b } keys %{ $minutes->{$pool} })
@@ -43142,6 +43306,21 @@ sub _exposure_evaluate_window
                 next unless (defined $record->{value} && defined $record->{size} && $record->{size} > 0);
                 $use->{observed}++;
                 $use->{spacing}{ $minute - $use->{lastObserved} }++ if (defined $use->{lastObserved} && $minute - $use->{lastObserved} <= 3600);
+                # A reading with another maximum starts a new span: what was seen at one maximum says nothing of use against
+                # another, and a pool that returns to an earlier maximum starts again. A gap in the observations starts none.
+                my $span = $use->{spans}[-1];
+                # A maximum is set in whole processing units: a smaller difference is the reading, not a change.
+                unless ($span && abs($span->{maximum} - $record->{size}) < $POOL_MAXIMUM_STEP)
+                {
+                    $span = { maximum => $record->{size} + 0, from => $minute, after => $use->{lastObserved}, observed => 0, full => 0, days => {},
+                              longest => 0, frameScarce => 0, bands => {} };
+                    push @{ $use->{spans} }, $span;
+                    @{$use}{qw(run last)} = (0, undef);
+                }
+                $span->{observed}++;
+                $span->{maximum} = $record->{size} + 0;             # the latest reading of it
+                $span->{to} = $minute;
+                $record->{span} = $#{ $use->{spans} };
                 $use->{lastObserved} = $minute;
                 $use->{values} .= pack('f<', $record->{value});
                 $use->{sizes}{ $record->{size} + 0 } = 1;
@@ -43162,20 +43341,24 @@ sub _exposure_evaluate_window
                                 <= _exposure_tolerance($rule{localScarceAbsCores}, $rule{localScarceRel}, $record->{size}) + 1e-9) ? 'atMaximum'
                              : ($record->{value} < 0.5 * $record->{size}) ? 'low'
                              : ($record->{value} < 0.8 * $record->{size}) ? 'medium' : 'high';
-                    $use->{bands}{$band}++;
+                    $span->{bands}{$band}++;
                 }
                 next unless ($record->{size} - $record->{value}
                     <= _exposure_tolerance($rule{localScarceAbsCores}, $rule{localScarceRel}, $record->{size}) + 1e-9);
                 $pool_full{$pool}++;
                 $use->{full}++;
                 $use->{days}{$day} = 1;
+                $span->{full}++;
+                $span->{days}{$day} = 1;
+                $record->{full} = 1;
                 # The frame without spare cores in the same minute: a larger pool maximum alone would not have helped.
                 my $layer = $physical->{$minute};
-                $use->{fullFrameScarce}++ if ($layer && defined $layer->{idle} && $layer->{idle}
+                $span->{frameScarce}++ if ($layer && defined $layer->{idle} && $layer->{idle}
                     <= _exposure_tolerance($rule{physicalScarceAbsCores}, $rule{physicalScarceRel}, $layer->{size}) + 1e-9);
                 $use->{run} = (defined $use->{last} && $minute == $use->{last} + 60) ? $use->{run} + 1 : 1;      # consecutive minutes only
                 $use->{last} = $minute;
                 $use->{longest} = $use->{run} if ($use->{run} > $use->{longest});
+                $span->{longest} = $use->{run} if ($use->{run} > $span->{longest});
             }
         }
         foreach my $layer (values %$physical)

@@ -16,17 +16,18 @@ open my $fh, '<', $SRC or die "cannot read $SRC: $!\n";
 my $src = do { local $/; <$fh> };
 close $fh;
 my $code = '';
-for my $constant (qw($POOL_TRIAL_MIN_MINUTES $POOL_TRIAL_MIN_DAYS))
+for my $constant (qw($POOL_TRIAL_MIN_MINUTES $POOL_TRIAL_MIN_DAYS $POOL_MAXIMUM_STEP))
 {
     $src =~ /^(my \Q$constant\E\s*=.*?;)/m or die "could not extract $constant\n";
     $code .= "$1\n";
 }
-for my $name (qw(_share_text _thousands _pool_use_findings _pool_use_resolve _pool_use_report _pool_quantile _pool_units_text _evidence_count_text _rationale_wrap))
+for my $name (qw(_share_text _thousands _pool_use_findings _pool_use_resolve _pool_use_report _pool_quantile _pool_units_text _evidence_count_text _rationale_wrap
+                 _pool_use_period _pool_day_text _evidence_hours_text _pool_coverage_text _pool_last_full_text _pool_earlier_text))
 {
     $src =~ /^(sub \Q$name\E\s*\{.*?^\})/ms or die "could not extract $name\n";
     $code .= "$1\n\n";
 }
-eval "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(max min);\nmy \$FLOAT_EPSILON = 1e-9;\nour \$PLAN_LAYOUT = 0;\n$code\n1;"
+eval "package UUT;\nuse Scalar::Util qw(looks_like_number);\nuse List::Util qw(max min);\nmy \$FLOAT_EPSILON = 1e-9;\nour \$PLAN_LAYOUT = 0;\nuse Time::Piece qw(gmtime);\nsub _pool_iso { return gmtime(\$_[0])->datetime . 'Z'; }\n$code\n1;"
     or die "harness eval failed: $@\n";
 
 # A pool accumulator as _exposure_evaluate_window keeps it.
@@ -34,7 +35,10 @@ my $pool = sub
 {
     my ($size, $full, $days, $longest, @values) = @_;
     return { observed => scalar(@values), full => $full, days => { map { $_ => 1 } 1 .. $days }, longest => $longest,
-             values => pack('f<*', @values), sizes => { $size => 1 }, size => $size };
+             values => pack('f<*', @values), sizes => { $size => 1 }, size => $size, window => [ 0, 10 * 86400 ],
+             # One maximum throughout: one span of the ten days.
+             spans => [ { maximum => $size, from => 0, to => 10 * 86400 - 60, observed => scalar(@values), full => $full, days => { map { $_ => 1 } 1 .. $days },
+                          longest => $longest, frameScarce => 0, bands => {} } ] };
 };
 # A tracker with busy work above entitlement while its pool was full: minutes per day.
 my $tracker = sub
@@ -43,7 +47,7 @@ my $tracker = sub
     my $day = 0;
     return { vm => $vm, pool => $pool_id, population => $population,
              profiles => [ { none => 'G3-95W15', online => 'O3-95W15', batch => 'B3-95W15' }->{$population} ],
-             daily => { map { (++$day => { expected => 1440, aboveLocalFull => $_ }) } @per_day } };
+             daily => { map { (++$day => { expected => 1440, aboveFull => { 0 => $_ } }) } @per_day } };
 };
 my @busy = ((2.0) x 900, (3.5) x 60, (4.0) x 40);
 
@@ -68,15 +72,15 @@ ok(!exists $found->{0}, 'the default pool is left to the frame check');
 
 my $report = UUT::_pool_use_report(undef, $found, []);
 is(scalar(@{ $report->{Actions} }), 1, 'one action');
-like($report->{Actions}[0], qr/^Pool 7: trial increase of the pool maximum from 4 to 5 processing units, then re-measure\. The pool was at its maximum of 4 in 40 minutes \(4% of the time observed\) on 3 days, with busy work above entitlement on 2 LPARs in their profile hours \(lpA, lpD\)\. A trial, not a measured requirement\. Check licensing\.$/,
+like($report->{Actions}[0], qr/^Pool 7: trial increase of the pool maximum from 4 to 5 processing units, then re-measure\. The pool was at its maximum of 4 in 40 minutes \(4% of the time observed\) on 3 days, last on 1970-01-04, with busy work above entitlement on 2 LPARs in their profile hours \(lpA, lpD\)\. A trial, not a measured requirement\. Check licensing\.$/,
     'the trial is one processing unit, labelled as a trial');
 like($report->{Members}{lpA}, qr/^Pool 7 was at its maximum with this LPAR's busy work above its entitlement on 20 minutes over 2 days: a trial increase of the pool to 5 is recommended\.$/,
     'the pressured LPAR carries the sentence for its action');
 ok(!exists $report->{Members}{lpB}, 'an LPAR that was not pressured carries nothing');
-is(scalar(grep { /^Pool 9 was at its maximum of 2 in 30 minutes \(6% of the time observed\) on 3 days; no LPAR's busy work was above its entitlement then often enough to act on: no change\. Busy work was above entitlement in those minutes on 1 LPAR \(most: lpC, 3 minutes on 1 day\)\.$/ } @{ $report->{Observed} }), 1,
+is(scalar(grep { /^Pool 9 was at its maximum of 2 in 30 minutes \(6% of the time observed\) on 3 days, last on 1970-01-04; no LPAR's busy work was above its entitlement then often enough to act on: no change\. Busy work was above entitlement in those minutes on 1 LPAR \(most: lpC, 3 minutes on 1 day\)\.$/ } @{ $report->{Observed} }), 1,
     'a full pool without recurring pressure is observed, not changed; the few minutes are still stated');
 is_deeply([ map { $_->{vm} } @{ $found->{7}{Seldom} } ], ['lpB'], 'fewer minutes than a trial needs are kept as evidence');
-is(scalar(grep { /^Pool 11 .* too seldom to act on\.$/ } @{ $report->{Observed} }), 1, 'a pool seldom full is observed');
+is(scalar(grep { /^Pool 11 .* too seldom to act on \(3% of 10 days observed\)\.$/ } @{ $report->{Observed} }), 1, 'a pool seldom full is observed');
 is(scalar(grep { /Pool 12/ } @{ $report->{Observed} }, @{ $report->{Actions} }), 0, 'an open pool is not mentioned');
 is_deeply([ sort { $a <=> $b } keys %{ $report->{Covered} } ], [ 7, 9, 11, 12 ], 'every assessed pool is marked as covered');
 
@@ -108,7 +112,7 @@ ok(!%{ $report->{Members} }, 'and no LPAR carries the trial sentence');
 # Pool full and frame without spare cores in the same minutes: both are named.
 {
     my $use = $pool->(4, 40, 3, 25, @busy);
-    $use->{fullFrameScarce} = 12;
+    $use->{spans}[0]{frameScarce} = 12;
     my $both = UUT::_pool_use_findings({ 7 => $use }, [ $tracker->('lpA', 7, 'none', 12, 8, 0) ]);
     is($both->{7}{FullFrameScarce}, 12, 'frame-scarce minutes among the full minutes are carried');
     like(UUT::_pool_use_report(undef, $both, [])->{Actions}[0],
@@ -123,7 +127,7 @@ UUT::_pool_use_report($log, $found, []);
 close $log;
 like($buffer, qr/^Pool Use$/m, 'section heading');
 like($buffer, qr/^\s+7\s+4\s+2\.00\s+3\.50\s+4\.00\s+4\.00\s+40 minutes on 3 days \(longest 25\)$/m, 'pool row: maximum, median, P95, P99, peak, fullness');
-like($buffer, qr/^\s+12\s+8\s+2\.00\s+2\.00\s+2\.00\s+2\.00\s+never$/m, 'an open pool row');
+like($buffer, qr/^\s+12\s+8\s+2\.00\s+2\.00\s+2\.00\s+2\.00\s+never \(3% of 10 days observed\)$/m, 'an open pool row, with how much of the period was observed');
 like($buffer, qr/Reduction candidates are in the section that follows\./, 'reductions are left to their own section');
 like(join(' ', split(' ', $buffer)), qr/Pressure on capped LPARs is not evaluated by this check \(which is not a finding that there is none\)/, 'capped LPARs: not evaluated, not absent');
 

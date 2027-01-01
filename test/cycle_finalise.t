@@ -38,7 +38,7 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
                      _structural_shown_value _pool_units_text _pool_prerequisites _structural_csv_tags _rationale_wrap _pool_reduction_parts _cycle_action_lines _rationale_present _rationale_contents_wrap _rationale_working _rationale_title_table _rationale_group_table _rationale_phrase_table _rationale_purpose_table _rationale_detail_purpose _rationale_table _rationale_table_rows _rationale_layout _rationale_layout_file _rationale_align_labels _rationale_fit_prose quote_csv
                      _cycle_finalise_frame _cycle_finalise_lines _cycle_rewrite_csv _csv_title _csv_role_label _csv_capped_label _planner_csv_header
                      _frame_shared_capacity _cycle_footprint_frame _cycle_footprint_lines _cycle_group_totals _cycle_group_lines _cycle_role_lines _footprint_workload _unallocated_text _table_with_label _cycle_attention_lines _cycle_frame_attention _days_before_end _lpar_present
-                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _percentile_method_text _engine_bin_text _pool_verdict _thousands _pool_use_cells _pool_use_record _cycle_estate_headline
+                     _plain_day _historic_action _cycle_membership _mgsys_name _mgsys_configured_name _days_earlier_text _credible_peak_term_lines _percentile_method_text _engine_bin_text _pool_verdict _thousands _pool_use_cells _pool_use_record _pool_use_basis _pool_epoch _pool_iso _pool_day_text _evidence_hours_text _pool_coverage_text _pool_earlier_text _share_text _evidence_count_text _cycle_estate_headline
                      _pool_whole_units _exposure_tolerance _pool_reduction_members _pool_reduction_candidate _pool_reduction_text
                      _joint_members _joint_check_record _joint_replay _joint_completeness _joint_evidence_for_plan _joint_check_lines _joint_check_pool_lines _joint_check_level_lines _joint_csv_cells _frame_check _frame_allocation _frame_check_lines _frame_check_csv_cells _frame_use_summary _cycle_fixed_takeovers
                      _protected_level_outcome _protected_level_held_pair _protected_level_hold _ha_standby_level_hold _ha_width_after_hold
@@ -51,11 +51,12 @@ foreach my $name (qw(_safe_dig _cycle_canonical _option_differences _ha_peer_pla
 }
 my %constant = map { my ($v) = $src =~ /^my \$$_\s*=\s*([0-9.e-]+);/m or die "$_ not found\n"; ($_ => $v) }
                qw(MIN_ENT_PER_VP STRUCTURAL_ENT_TOLERANCE FLOAT_EPSILON VCPU_RATIO_MAX);
+my ($use_rule) = $src =~ /^my \$POOL_USE_RULE\s*=\s*'([^']+)';/m or die "POOL_USE_RULE not found\n";
 my ($grace) = $src =~ /^my \$PRESENCE_GRACE_DAYS\s*=\s*(\d+);/m or die "PRESENCE_GRACE_DAYS not found\n";
 my ($interval) = $src =~ /^my %EVIDENCE_INTERVAL\s*=\s*(\(.*?\));/m or die "EVIDENCE_INTERVAL not found\n";
 my ($alphas) = $src =~ /^my %PRESSURE_EMA_ALPHAS\s*=\s*(\(.*?\));/m or die "PRESSURE_EMA_ALPHAS not found\n";
 eval "package UUT; use JSON; use POSIX qw(ceil floor); use List::Util qw(sum sum0 min max uniq); use Scalar::Util qw(looks_like_number);\n"
-   . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$PEAK_PROFILE_NAME = 'Peak'; our \$vms_config; our \$RATIONALE_LINE_WIDTH = 118; our \$RATIONALE_UNBREAKABLE = 60; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$apply_seasonality_event; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval; our %PRESSURE_EMA_ALPHAS = $alphas; our \$DEFAULT_AVG_METHOD = 'ema'; our \$DEFAULT_DECAY_LEVEL = 'medium';\n"
+   . join('', map { "our \$$_ = $constant{$_};\n" } sort keys %constant) . "use Time::Piece; our \$PEAK_PROFILE_NAME = 'Peak'; our \$vms_config; our \$RATIONALE_LINE_WIDTH = 118; our \$RATIONALE_UNBREAKABLE = 60; our \$MANDATORY_PEAK_PROFILE_FOR_HINT = 'Peak_P-99W1'; our \$apply_seasonality_event; our \$POOL_USE_RULE = '$use_rule'; our \$PRESENCE_GRACE_DAYS = $grace; our %EVIDENCE_INTERVAL = $interval; our %PRESSURE_EMA_ALPHAS = $alphas; our \$DEFAULT_AVG_METHOD = 'ema'; our \$DEFAULT_DECAY_LEVEL = 'medium';\n"
    . "our %MEMBER_EXPOSURE_RULES = (localScarceAbsCores => 0.10, localScarceRel => 0.02); our %POOL_REDUCTION_RULE = (minDays => 28, minCoverage => 0.99, minDayCoverage => 0.90); our %JOINT_CHECK_RULE = (version => 'joint-check-1', maxReadings => 5000); our %FRAME_USE_RULE = (wholeTolerance => 0.02);\n$code 1;"
    or die "harness eval failed: $@\n";
 
@@ -655,7 +656,8 @@ like(join(' ', map { s/^\s+//r } @$fp_text), qr/FA \| Shared Processor Pool 7 \|
     is(UUT::_pool_verdict({ Default => 1, Pool => 0 }, 1)->{verdict}, 'Default pool', 'verdict Default pool');
     # The utilisation cells: bands of the credible minutes, which add to 100%; blank where nothing was measured, 0 where it was measured as none.
     my $use = UUT::_pool_use_record({ 6 => { Observed => 1000, P50 => 5.28, P95 => 8.13, P99 => 9.63, Peak => 9.94, Full => 0, FullDays => 0, Longest => 0, Cadence => 1,
-                                             Bands => { low => 333, medium => 333, high => 334, atMaximum => 0 }, Verdict => 'open' } }, {});
+                                             Bands => { low => 333, medium => 333, high => 334, atMaximum => 0 }, Verdict => 'open', Maximum => 10, Earlier => [], Period => { Observed => 1000 },
+                                             Current => { maximum => 10, from => 0, to => 86400, observed => 1000, coverage => 0.69, full => 0, days => 0, longest => 0 } } }, {});
     my $c = UUT::_pool_use_cells({ Pool => 6, Maximum => 10, Use => $use->{6}, Evidence => { daysObserved => 85, coverage => 0.9991, peak => 9.94 } }, 12);
     is_deeply([ @{$c}{'Days Observed', 'Coverage %', 'Median Use', 'P95 Use', 'P99 Use', 'Highest Use', 'Peak % of Current Size', 'Peak % of Proposed Size'} ],
               [ 85, '99.9', '5.28', '8.13', '9.63', '9.94', '99.4', '82.8' ], 'measured utilisation, and the peak against the current and the proposed size');
