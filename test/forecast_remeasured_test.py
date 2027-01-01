@@ -21,6 +21,8 @@ import os
 import sys
 import unittest
 
+from forecast_clipping import clipping_parts                                             # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 FORECAST = os.environ.get('NFIT_FORECAST') or os.path.abspath(os.path.join(HERE, '..', '..', 'nfit-forecast', 'nfit-forecast'))
 
@@ -40,7 +42,7 @@ def load():
         if isinstance(n, ast.ClassDef) and n.name == 'NFitForecast':
             nodes += [m for m in n.body if isinstance(m, ast.FunctionDef) and m.name in methods]
     ns = {'ZONE1_EVENT_CALENDAR': {}, 'ZONE1_NOT_READ': {}, 'ZONE1_OTHER_DATES': 'other dates', 'ZONE2_MIN_SEMANTICS_VERSION': 2, 'sys': sys}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), FORECAST, 'exec'), ns)
+    exec(compile(ast.Module(body=clipping_parts(tree, ns) + nodes, type_ignores=[]), FORECAST, 'exec'), ns)
     return ns
 
 

@@ -19,7 +19,7 @@ use warnings;
 use Test::More;
 use Time::Piece; use Time::Seconds; use File::Spec; use Scalar::Util qw(looks_like_number); use List::Util qw(sum0 min max); use JSON::PP;
 our $FLOAT_EPSILON = 1e-9;
-our (@profiles, %seasonal_debug_info, %outlier_warnings, $HISTORY, %SEASONAL_UNVERIFIED_SNAPSHOTS, %SEASONAL_DATES_CHANGED, %EVENT_DATES_WITHHELD, %SEASONAL_PARTIAL_WINDOWS, %SEASONAL_MULTIPLIER_BASIS,
+our (@profiles, %seasonal_debug_info, %outlier_warnings, $HISTORY, %SEASONAL_UNVERIFIED_SNAPSHOTS, %SEASONAL_DATES_CHANGED, %EVENT_DATES_WITHHELD, %SEASONAL_PARTIAL_WINDOWS, %SEASONAL_CLIPPING_RESTATED, %SEASONAL_MULTIPLIER_BASIS,
      $MANDATORY_PEAK_PROFILE_FOR_HINT, $DEFAULT_PERCENTILE, $verbose, $debug);
 @profiles = ({ name => 'P' });
 ($MANDATORY_PEAK_PROFILE_FOR_HINT, $DEFAULT_PERCENTILE, $verbose, $debug) = ('P-99W1', 95, 0, 0);
@@ -28,6 +28,7 @@ sub read_unified_history { return $HISTORY; }
 sub _resolve_layer_a_peak_from_snapshot { my ($r, $vm, $p) = @_; return { value => $r->{HistoricPeak}{$vm}{$p}, layer_a_source => 'synthetic' }; }
 sub _format_layer_a_source_summary { return 'synthetic'; }
 sub _get_warning_for_vm_forecast { return ''; }
+sub _clipping_change { return undef; }            # the hidden demand is known (clipping_as_read.t has the others)
 sub _profile_change { return undef; }             # the profiles are those measured (event_profile_changes.t has the others)
 sub _history_series_change { return undef; }
 

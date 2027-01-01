@@ -20,7 +20,8 @@ my $src = do { local $/; <$fh> };
 close $fh;
 my $code = "package UUT;\nuse Scalar::Util qw(looks_like_number); use List::Util qw(sum0 max min); use JSON;\nuse Time::Piece; use Time::Seconds;\n"
          . "our (%SEASONAL_DATES_CHANGED, %EVENT_DATES_WITHHELD);\nour (\$STRUCTURAL_ENT_TOLERANCE, \$FLOAT_EPSILON, \$MIN_ENT_PER_VP) = (0.005, 1e-9, 0.05);\n";
-foreach my $name (qw(_event_window_changes _stored_occurrence_start _event_date_changes _analysed_month _analysed_months_without_event _event_change_concerns _exclusion_change _occurrence_wholly_measured
+$code .= "our %SEASONAL_CLIPPING_RESTATED;\n" . ($src =~ /^(our %CLIPPING_RULE = .*?\);)\n/ms ? "$1\n" : die "no clipping rule\n");
+foreach my $name (qw(_clipping_as_read _occurrence_entry _event_clipping_as_read _clipping_change _snapshot_clipping_state _remeasure_event_span _event_window_changes _stored_occurrence_start _event_date_changes _analysed_month _analysed_months_without_event _event_change_concerns _exclusion_change _occurrence_wholly_measured
                      _lpars_with_changed_exclusions _lpars_to_measure _exclusion_definitions_fingerprint _exclusion_days_for_vm _expand_date_range _resolve_layer_a_peak_from_snapshot _event_date_change_text _note_event_date_change _event_dates_withheld
                      _event_dates_withheld_rows _event_dates_request _event_changes_reason _event_changes_text _event_changes_marks _event_dates_action_text _explicit_event_windows determine_event_period
                      _get_recurring_monthly_period add_months days_in_month _safe_dig _snapshot_observations_usable

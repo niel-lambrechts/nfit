@@ -18,6 +18,8 @@ import os
 import unittest
 from collections import defaultdict
 
+from forecast_clipping import clipping_parts                                             # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 FORECAST = os.environ.get('NFIT_FORECAST') or os.path.abspath(os.path.join(HERE, '..', '..', 'nfit-forecast', 'nfit-forecast'))
 
@@ -41,7 +43,7 @@ def load():
             nodes += [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == '_build_occurrence_peak_lookup']
     ns = {'ZONE1_EVENT_CALENDAR': {}, 'pd': pd, 'defaultdict': defaultdict, 'ZONE1_NOT_READ': {}, 'ZONE2_MIN_SEMANTICS_VERSION': 2,
           'OUTPUT_PROFILE_DEMAND': 'profile-requirement'}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), FORECAST, 'exec'), ns)
+    exec(compile(ast.Module(body=clipping_parts(tree, ns) + nodes, type_ignores=[]), FORECAST, 'exec'), ns)
     return ns if '_build_occurrence_peak_lookup' in ns else None
 
 

@@ -10,7 +10,7 @@ sub determine_event_period {return (Time::Piece->strptime('2026-10-01','%Y-%m-%d
 sub _safe_dig {my $v=shift; for (@_) {return undef unless ref($v) eq 'HASH'; $v=$v->{$_};} return $v;}
 sub _resolve_layer_a_peak_from_snapshot {my ($r,$vm,$p)=@_; return {value=>$r->{HistoricPeak}{$vm}{$p},layer_a_source=>'legacy_historicpeak_fallback'};}
 sub _format_layer_a_source_summary {return 'synthetic';} sub _get_warning_for_vm_forecast {return '';}
-sub _profile_change {return undef;} sub _history_series_change {return undef;}
+sub _profile_change {return undef;} sub _clipping_change {return undef;} sub _history_series_change {return undef;}
 
 # Production forecast orchestration and combination arithmetic are extracted.
 # Storage, calendar target and peak decoding are synthetic boundary stubs above.

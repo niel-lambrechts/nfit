@@ -22,6 +22,8 @@ import unittest
 from collections import OrderedDict, defaultdict
 from datetime import datetime
 
+from forecast_clipping import clipping_parts                                             # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 FORECAST = os.environ.get('NFIT_FORECAST') or os.path.abspath(os.path.join(HERE, '..', '..', 'nfit-forecast', 'nfit-forecast'))
 
@@ -45,7 +47,7 @@ def load():
             nodes += [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == 'load_full_history_as_dataframe']
     ns = {'ZONE1_EVENT_CALENDAR': {}, 'pd': pd, 'np': np, 'defaultdict': defaultdict, 'datetime': datetime, 'os': os, 'json': json,
           'glob': __import__('glob'), 'sys': __import__('sys'), 'ZONE1_NOT_READ': {}, 'ZONE2_MIN_SEMANTICS_VERSION': 2}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), FORECAST, 'exec'), ns)
+    exec(compile(ast.Module(body=clipping_parts(tree, ns) + nodes, type_ignores=[]), FORECAST, 'exec'), ns)
     return ns if 'backfill_origin' in ns else None
 
 

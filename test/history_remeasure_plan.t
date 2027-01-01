@@ -31,7 +31,8 @@ my $source = $ENV{NFIT_PROFILE} // '../nfit-profile';
 open my $in, '<:encoding(utf8)', $source or die "$source: $!";
 my $program = do { local $/; <$in> };
 my $code = "my %DAILY_COVERAGE_RANK = (complete => 3, 'complete-seeded' => 2, provisional => 1);\n";
-for my $name (qw(_remeasure_differ _remeasure_definition _remeasure_days _remeasure_differences _remeasure_unsupported_days _remeasure_days_text
+$code .= "our %SEASONAL_CLIPPING_RESTATED;\n" . ($program =~ /^(our %CLIPPING_RULE = .*?\);)\n/ms ? "$1\n" : die "no clipping rule\n");
+for my $name (qw(_clipping_as_read _occurrence_entry _event_clipping_as_read _clipping_change _snapshot_clipping_state _remeasure_clipping_view _remeasure_clipping_entry _remeasure_differ _remeasure_definition _remeasure_days _remeasure_differences _remeasure_unsupported_days _remeasure_days_text
     _remeasure_event_span _remeasure_event_lpars _remeasure_event_part _remeasure_event_replace _remeasure_plan _remeasure_report
     _repair_system_refusal _remeasure_unknown_lpars _remeasure_pool_records
     _snapshot_observations_usable _stored_occurrence_start _month_measurement_definitions _safe_dig))
@@ -80,6 +81,37 @@ sub planned
     return $plan;
 }
 my $state = sub { my ($plan, $vm) = @_; return $plan->{lpars}{'2026-02'}{$vm}{state} };
+
+# --- hidden demand of the earlier clipping test (1 January 2027) ---
+{
+    my $clip = sub { my ($marker, %more) = @_; return { G => { isClipped => 1, clippingConfidence => 0.85, capacityLimit => 12, unmetDemandEstimate => 0.5, unclippedPeakEstimate => 2, platformSpecificMarkers => { aix_runq_saturation => $marker }, %more } }; };
+    my %now = (isClipped => 0, clippingConfidence => 0.65, unmetDemandEstimate => 0, unclippedPeakEstimate => 1.5, rule => 'clipping-2',
+               runQueue => { status => 'assessed', p95 => 24, virtualProcessors => 12, smt => 8 });            # 3.00 against the SMT mode alone
+    my $states = { Configuration_States => [ { Start => '2026-01-01T00:00:00Z', End => '2026-02-28T23:59:59Z', Generic => { MaxUsableCPU => 12 }, Platform => { AIX => { VirtualCPUs => 12 } } } ] };
+    my $pair = sub
+    {
+        my ($marker, %of) = @_;
+        my ($stored, $new) = map { my $m = month('2026-02', 1.5); $m->{MonthlyWorkloadAnalysis}{a}{Configuration} = dclone($states); $m } 1, 2;
+        $_->{SeasonalEventSnapshots}{e} = event(1.5, '2026-02-26', '2026-02-27') foreach ($stored, $new);
+        $stored->{SeasonalEventSnapshots}{e}{results}{ClippingInfo}{a} = $clip->($marker) if (!$of{month} || $of{both});
+        $new->{SeasonalEventSnapshots}{e}{results}{ClippingInfo}{a} = $clip->('0.25', %now) if (!$of{month} || $of{both});
+        ($stored->{MonthlyWorkloadAnalysis}{a}{ClippingInfo}, $new->{MonthlyWorkloadAnalysis}{a}{ClippingInfo}) = ($clip->($marker), $clip->('0.25', %now)) if ($of{month});
+        return ({ '2026-02' => $stored }, { '2026-02' => $new });
+    };
+    my $plan = planned($pair->('3.00'));
+    is_deeply([ $state->($plan, 'a'), $plan->{dirty} ], [ 'unchanged', {} ], 'a record that reads as the new measurement is left as it is');
+    is_deeply([ $state->(planned($pair->('3.00', month => 1)), 'a') ], [ 'unchanged' ], '... in the month itself too');
+    is_deeply([ map { "$_->{event} $_->{state}" } @{ planned($pair->('4.00', month => 1, both => 1))->{events} } ], [ 'e measured again' ], 'another run queue is another measurement, though both read as not clipped');
+    is($state->(planned($pair->('4.00', month => 1)), 'a'), 'corrected', '... in the month itself too');
+    $plan = planned($pair->('18.00'));
+    is($state->($plan, 'a'), 'unchanged', 'the daily series are unchanged');
+    is_deeply([ map { "$_->{event} $_->{state} @{ $_->{lpars} }" } @{ $plan->{events} } ], [ 'e measured again a' ], 'an occurrence whose record does not tell is measured again all the same');
+    is($plan->{history}{'2026-02'}{SeasonalEventSnapshots}{e}{results}{ClippingInfo}{a}{G}{rule}, 'clipping-2', 'under the current rule');
+    is($state->(planned($pair->('18.00', month => 1)), 'a'), 'corrected', 'a month whose own record does not tell is measured again');
+    $plan = planned($pair->('18.00'), first => '2026-02-27');
+    is_deeply([ map { "$_->{state}: $_->{text}" } @{ $plan->{events} } ], [ 'hidden demand still not known: it was measured from 2026-02-26 to 2026-02-27, and the staged data hold 2026-02-27 to 2026-04-30' ], 'where it cannot be, that is said');
+    is_deeply($plan->{dirty}, {}, '... and the record stays');
+}
 
 # --- replaced, left, refused ---
 {
