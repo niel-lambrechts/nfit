@@ -135,7 +135,19 @@ close $log;
 like($buffer, qr/^Pool Use$/m, 'section heading');
 like($buffer, qr/^\s+7\s+4\s+2\.00\s+3\.50\s+4\.00\s+4\.00\s+40 minutes on 3 days \(longest 25\)$/m, 'pool row: maximum, median, P95, P99, peak, fullness');
 like($buffer, qr/^\s+12\s+8\s+2\.00\s+2\.00\s+2\.00\s+2\.00\s+never \(3% of 10 days observed\)$/m, 'an open pool row, with how much of the period was observed');
-like($buffer, qr/Reduction candidates are in the section that follows\./, 'reductions are left to their own section');
+my $flat = join(' ', split(' ', $buffer));
+like($flat, qr/Reduction candidates are in the section that follows\./, 'reductions are left to their own section');
+like($flat, qr/Median to Peak are of the whole analysis window, whatever the maximum was then\. The last column counts what was seen at the current maximum only\./, 'which figures are of which period');
+like($flat, qr/recommended only where its LPARs could use more with their VPs and entitlements, and the frame had spare cores/, 'being full with busy LPARs is not enough for a trial');
+# A maximum that was lowered: the window's peak lies above it, and is said to be of the earlier one.
+{
+    my %period = (from => 0, to => 10 * 86400, lastObserved => 10 * 86400 - 60, coverage => 1, observed => 14400, longest => 0, full => 0, days => 0);
+    my %lowered = (Maximum => 8, Observed => 14400, Full => 0, FullDays => 0, Longest => 0, P50 => 3, P95 => 6, P99 => 9, Peak => 9.8, Cadence => 1, Members => {},
+                   Current => { %period, maximum => 8 }, Earlier => [ { %period, maximum => 10, full => 30, days => 2 } ]);
+    my $lines = sub { return join(' ', split(' ', join(' ', @{ UUT::_pool_use_report(undef, { 9 => { @_ } }, [])->{PoolLines}{9} }))); };
+    like($lines->(%lowered), qr/^Measured use \(cores, whole period\): median 3\.00, P95 6\.00, P99 9\.00, peak 9\.80; never at its maximum of 8 since .*The peak of 9\.80 cores was reached under an earlier maximum, above the current one\./, 'a lowered maximum: the peak is no use of it');
+    unlike($lines->(%lowered, Peak => 7.5), qr/was reached under an earlier maximum/, 'not where the peak fits under it');
+}
 like(join(' ', split(' ', $buffer)), qr/Pressure on capped LPARs is not evaluated by this check \(which is not a finding that there is none\)/, 'capped LPARs: not evaluated, not absent');
 
 # A coarse cadence: counts are intervals, no longest run is given, and the resolution is stated.
